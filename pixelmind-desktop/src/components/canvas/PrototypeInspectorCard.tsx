@@ -160,9 +160,10 @@ export const PrototypeInspectorCard: React.FC<PrototypeInspectorCardProps> = ({
                           type="button"
                           className="pm-proto-mini-btn play"
                           onClick={() => onTestTrigger(item)}
-                          title="Chạy thử tương tác này"
+                          title="Chạy thử tương tác này ngay lập tức"
                         >
                           <Play size={10} fill="currentColor" />
+                          <span>Chạy thử</span>
                         </button>
                         <button
                           type="button"
@@ -253,9 +254,10 @@ export const PrototypeInspectorCard: React.FC<PrototypeInspectorCardProps> = ({
                           type="button"
                           className="pm-proto-mini-btn play"
                           onClick={() => onTestTrigger(item)}
-                          title="Chạy thử tương tác này"
+                          title="Chạy thử tương tác này ngay lập tức"
                         >
                           <Play size={10} fill="currentColor" />
+                          <span>Chạy thử</span>
                         </button>
                         <button
                           type="button"
