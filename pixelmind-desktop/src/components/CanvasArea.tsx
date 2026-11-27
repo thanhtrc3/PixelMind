@@ -6594,10 +6594,15 @@ const CanvasArea = ({
           <div className="pm-proto-drag-handle" title="Kéo để di chuyển">
             <GripVertical size={13} />
           </div>
-          <div className="pm-proto-active-pill">
+          <button
+            type="button"
+            className="pm-proto-active-pill-btn"
+            onClick={togglePrototypeMode}
+            title="Đang bật Mô phỏng Prototype — Bấm vào đây để Tắt mô phỏng"
+          >
             <Play size={11} fill="currentColor" />
-            <span>Chế độ Prototype (Click vào phần tử để chạy thử tương tác)</span>
-          </div>
+            <span>Chế độ Prototype (Đang chạy mô phỏng)</span>
+          </button>
           <button
             type="button"
             className="pm-proto-active-reset-btn"
@@ -6606,6 +6611,14 @@ const CanvasArea = ({
           >
             <RotateCcw size={11} />
             <span>Reset trạng thái</span>
+          </button>
+          <button
+            type="button"
+            className="pm-proto-active-close-btn"
+            onClick={togglePrototypeMode}
+            title="Thoát chế độ mô phỏng Prototype"
+          >
+            <X size={12} />
           </button>
         </div>
       )}
