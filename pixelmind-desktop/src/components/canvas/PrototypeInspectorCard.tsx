@@ -115,16 +115,111 @@ export const PrototypeInspectorCard: React.FC<PrototypeInspectorCardProps> = ({
       {/* Content */}
       {isExpanded && (
         <div className="pm-proto-card-body">
-          {!selectedEl ? (
+          {!selectedEl && interactions.length === 0 ? (
             <div className="pm-proto-empty-hint">
-              <span>Chọn một phần tử trên Canvas để gán tương tác (Click ➔ Route, Modal, State).</span>
+              <span>Chưa có tương tác Prototype nào trong dự án. Chọn một phần tử trên Canvas để gán tương tác (Click ➔ Route, Modal, State).</span>
             </div>
+          ) : !selectedEl && interactions.length > 0 ? (
+            <>
+              <div
+                style={{
+                  fontSize: 11,
+                  color: '#c084fc',
+                  background: 'rgba(168, 85, 247, 0.12)',
+                  border: '1px solid rgba(168, 85, 247, 0.3)',
+                  borderRadius: 6,
+                  padding: '7px 10px',
+                  marginBottom: 10,
+                  lineHeight: 1.5,
+                }}
+              >
+                <span>
+                  Đang xem toàn bộ <b>{interactions.length}</b> tương tác Prototype trong dự án. Nhấp vào phần tử bất kỳ trên Canvas để gán hoặc lọc tương tác cho phần tử đó.
+                </span>
+              </div>
+
+              {interactions.map((item) => {
+                const val = validateInteraction(item, availableRoutes)
+                const trigObj = PROTOTYPE_TRIGGERS.find((t) => t.key === item.trigger)
+                const actObj = PROTOTYPE_ACTIONS.find((a) => a.key === item.action)
+
+                return (
+                  <div
+                    key={item.id}
+                    className={`pm-proto-item ${!val.isValid ? 'has-error' : ''}`}
+                  >
+                    <div className="pm-proto-item-hd">
+                      <div className="pm-proto-flow-badge">
+                        <span className="pm-proto-pill trigger">{trigObj?.label || item.trigger}</span>
+                        <ArrowRight size={11} className="pm-proto-arrow" />
+                        <span className="pm-proto-pill action">{actObj?.label || item.action}</span>
+                      </div>
+
+                      <div className="pm-proto-item-actions">
+                        <button
+                          type="button"
+                          className="pm-proto-mini-btn play"
+                          onClick={() => onTestTrigger(item)}
+                          title="Chạy thử tương tác này"
+                        >
+                          <Play size={10} fill="currentColor" />
+                        </button>
+                        <button
+                          type="button"
+                          className="pm-proto-mini-btn delete"
+                          onClick={() => handleDeleteInteraction(item.id)}
+                          title="Xóa tương tác này"
+                        >
+                          <Trash2 size={10} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Chi tiết phần tử nguồn và đích */}
+                    <div className="pm-proto-item-detail">
+                      <div className="pm-proto-target-row">
+                        <span className="label">Phần tử:</span>
+                        <span className="value code">
+                          &lt;{item.sourceTag || 'element'}&gt; {item.sourceText ? `"${item.sourceText}"` : ''}
+                        </span>
+                      </div>
+                      {item.action === 'route' && (
+                        <div className="pm-proto-target-row">
+                          <span className="label">Đích:</span>
+                          <span className="value code">{item.target || '/'}</span>
+                        </div>
+                      )}
+                      {(item.action === 'modal' || item.action === 'toggle_state') && (
+                        <div className="pm-proto-target-row">
+                          <span className="label">Selector:</span>
+                          <span className="value code">{item.target || '(Trống)'}</span>
+                        </div>
+                      )}
+                      {item.action === 'toast' && (
+                        <div className="pm-proto-target-row">
+                          <span className="label">Thông báo:</span>
+                          <span className="value">{item.toastText || item.target || 'Thành công'}</span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Cảnh báo lỗi target gãy */}
+                    {!val.isValid && val.error && (
+                      <div className="pm-proto-error-banner">
+                        <AlertTriangle size={11} />
+                        <span>{val.error.message}</span>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </>
           ) : (
             <>
               {/* Danh sách các tương tác của phần tử */}
               {elementInteractions.length === 0 && !isAdding && (
                 <div className="pm-proto-empty-element">
-                  <span>Chưa có tương tác nào cho phần tử &lt;{selectedEl.tagName.toLowerCase()}&gt;.</span>
+                  <span>Chưa có tương tác nào cho phần tử &lt;{selectedEl?.tagName.toLowerCase() || 'element'}&gt;.</span>
                   <button
                     type="button"
                     className="pm-proto-add-btn"
