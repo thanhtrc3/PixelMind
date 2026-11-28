@@ -925,6 +925,14 @@ const CanvasArea = ({
     }
   }, [url, running, iframeKey])
 
+  // D2-15: Chỉ cho phép ghim khi dự án đang chạy; tự động tắt chế độ ghim nếu dự án dừng
+  useEffect(() => {
+    if (!running || !isServerReady) {
+      setIsAnnotateMode(false)
+      setActiveAnnotationPinId(null)
+    }
+  }, [running, isServerReady])
+
   // Tải Design Tokens của dự án để dùng làm mẫu chọn màu & tỷ lệ
   useEffect(() => {
     let isMounted = true
@@ -1918,6 +1926,10 @@ const CanvasArea = ({
       else if (key === 'R') setTool('rect')
       else if (key === 'T') setTool('text')
       else if (key === 'C') {
+        if (!running || !isServerReady) {
+          showToast('Vui lòng khởi chạy dự án (F5) để sử dụng tính năng Ghim ghi chú', 'warn')
+          return
+        }
         const next = !isAnnotateMode
         setIsAnnotateMode(next)
         if (next) setIsInspectMode(false)
@@ -6516,22 +6528,24 @@ const CanvasArea = ({
                   </div>
                 )}
 
-      {/* D2-15: Lớp hiển thị Ghim phản hồi / Ghi chú (Annotation Pins) */}
-      <AnnotationOverlay
-        annotations={annotations}
-        currentRoute={livePathname || currentRoute || '/'}
-        isAnnotateMode={isAnnotateMode}
-        showResolved={showResolvedAnnotations}
-        activePinId={activeAnnotationPinId}
-        onSelectPin={setActiveAnnotationPinId}
-        onCreatePin={handleCreateAnnotation}
-        onUpdatePin={handleUpdateAnnotation}
-        onToggleResolve={handleToggleResolveAnnotation}
-        onDeletePin={handleDeleteAnnotation}
-        containerRef={frameContentRef}
-        iframeRef={iframeRef}
-        stageRef={stageRef}
-      />
+      {/* D2-15: Lớp hiển thị Ghim phản hồi / Ghi chú (Chỉ hiển thị khi dự án đang chạy) */}
+      {running && isServerReady && (
+        <AnnotationOverlay
+          annotations={annotations}
+          currentRoute={livePathname || currentRoute || '/'}
+          isAnnotateMode={isAnnotateMode}
+          showResolved={showResolvedAnnotations}
+          activePinId={activeAnnotationPinId}
+          onSelectPin={setActiveAnnotationPinId}
+          onCreatePin={handleCreateAnnotation}
+          onUpdatePin={handleUpdateAnnotation}
+          onToggleResolve={handleToggleResolveAnnotation}
+          onDeletePin={handleDeleteAnnotation}
+          containerRef={frameContentRef}
+          iframeRef={iframeRef}
+          stageRef={stageRef}
+        />
+      )}
     </>
   )
 
@@ -6724,6 +6738,10 @@ const CanvasArea = ({
             <button
               className={`canvas__seg-btn ${isAnnotateMode ? 'active accent' : ''}`}
               onClick={() => {
+                if (!running || !isServerReady) {
+                  showToast('Vui lòng khởi chạy dự án (F5) để sử dụng tính năng Ghim ghi chú', 'warn')
+                  return
+                }
                 const next = !isAnnotateMode
                 setIsAnnotateMode(next)
                 if (next) {
