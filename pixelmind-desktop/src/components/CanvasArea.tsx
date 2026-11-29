@@ -23,9 +23,11 @@ import {
   ChevronUp,
   ClipboardPaste,
   Code2,
+  Columns3,
   Copy,
   ExternalLink,
   Globe,
+  GripVertical,
   Hand,
   Hash,
   Image as ImageIcon,
@@ -60,15 +62,60 @@ import {
   ZoomOut,
   Underline as UnderlineIcon,
   Strikethrough as StrikethroughIcon,
+  Pipette,
+  MessageSquarePlus,
+  Camera,
+  FileText,
+  Workflow,
 } from 'lucide-react'
+import { AnnotationOverlay } from './canvas/AnnotationOverlay'
+import { ExportPngModal } from './canvas/ExportPngModal'
+import { ExportPdfModal } from './canvas/ExportPdfModal'
+import { PrototypeInspectorCard } from './canvas/PrototypeInspectorCard'
+import type { AnnotationPin } from '../../shared/annotation'
+import {
+  type PrototypeInteraction,
+  validateInteraction,
+  getInteractionsForElement,
+} from '../../shared/prototype'
+import { calculateCaptureRect, type CaptureScope } from '../../shared/capture'
+import type { PdfMarginType, PdfPageSize, PdfExportResult } from '../../shared/pdf'
 import type { ParsedError } from '../lib/errorParser'
 import type { CanvasSettings } from '../lib/canvasSettings'
 import { formatBytes } from '../lib/format'
 import VisualErrorCard from './VisualErrorCard'
 import DesignTokensDialog from './DesignTokensDialog'
 import MutationDiffDialog from './MutationDiffDialog'
+import CanvasSplitSlider from './canvas/CanvasSplitSlider'
+import { MultiViewportStage } from './canvas/MultiViewportStage'
+import { SmartGuidesOverlay } from './canvas/SmartGuidesOverlay'
+import EyedropperResultModal from './canvas/EyedropperResultModal'
+import {
+  pickColorWithEyeDropper,
+  normalizeHex,
+  hexToRgba,
+  type ColorPickResult,
+} from '../lib/colorUtils'
+import {
+  collectCandidateRects,
+  calculateMoveSnap,
+  calculateResizeSnap,
+  type RectBox,
+  type SmartGuideLine,
+} from '../lib/smartSnapping'
+import {
+  PSEUDO_STATES,
+  extractPseudoStyles,
+  applyPseudoStateToElement,
+  restoreElementFromPseudoState,
+  type PseudoStateKey,
+  type PseudoSnapshot,
+} from '../lib/pseudoStates'
+import AISidecar from './AISidecar'
 import SavePartModal from './ide/SavePartModal'
-import type { DesignTokens, ProjectPage } from '@shared/types'
+import CssVariablesCard from './canvas/CssVariablesCard'
+import { extractElementCssVariables } from '../lib/cssVariables'
+import type { DesignTokens, ProjectPage, ColorToken } from '@shared/types'
 import type {
   ElementMutationTarget,
   InsertPlacement,
@@ -86,7 +133,7 @@ import type { ReferenceAsset } from './WorkspaceSidebar'
 import type { AiSelectedElement } from '../lib/aiMock'
 
 export type CanvasMode = 'reference' | 'live' | 'compare' | 'overlay' | 'diff'
-export type ViewportKey = 'responsive' | 'mobile' | 'tablet' | 'desktop' | 'wide'
+export type ViewportKey = 'responsive' | 'mobile' | 'tablet' | 'desktop' | 'wide' | 'multi'
 export type ToolKey = 'select' | 'pan' | 'rect' | 'text' | 'comment' | 'measure'
 export type HandleDirection = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
 
@@ -125,6 +172,7 @@ const VIEWPORTS: ViewportConfig[] = [
   { key: 'tablet', label: 'Tablet', icon: Tablet, w: 768, h: 1024 },
   { key: 'desktop', label: 'Desktop', icon: Monitor, w: 1440, h: 900 },
   { key: 'wide', label: 'Rộng', icon: MonitorUp, w: 1920, h: 1080 },
+  { key: 'multi', label: 'Song song', icon: Columns3, w: 2650, h: 1050 },
 ]
 
 
@@ -245,6 +293,7 @@ interface CanvasAreaProps {
   running: boolean
   canvasSettings: CanvasSettings
   projectName: string
+  projectId?: string
   projectPath?: string
   error?: ParsedError | null
   installing?: boolean
@@ -274,6 +323,26 @@ interface CanvasAreaProps {
   onOpenAssets?: () => void
   /** Kích hoạt mở DesignTokensDialog từ thanh công cụ bên ngoài */
   openTokensToken?: number
+  /** Chế độ xem ảnh mẫu toàn màn hình */
+  showReference?: boolean
+  onToggleReference?: (show: boolean) => void
+  /** Ảnh overlay thiết kế */
+  overlayImage?: string | null
+  overlayVisible?: boolean
+  overlayOpacity?: number
+  onToggleOverlay?: (visible: boolean) => void
+  onOverlayOpacityChange?: (opacity: number) => void
+  /** Chế độ Split Slider so sánh Before / After (D2-01) */
+  isSplitCompare?: boolean
+  splitPosition?: number
+  onToggleSplitCompare?: (enabled: boolean) => void
+  onSplitPositionChange?: (pos: number) => void
+  /** D2-04 — Bật/tắt viền xanh bao quanh phần tử khi rê chuột (Hover Outline) */
+  hoverOutline?: boolean
+  /** D2-05 — Đồng bộ lựa chọn Canvas với cây Layers */
+  syncCanvasToTree?: boolean
+  /** D2-06 — Bật/tắt lưới chấm nền trên vùng Canvas */
+  canvasGrid?: boolean
 }
 
 const COLOR_SWATCHES = [
@@ -400,6 +469,7 @@ const CanvasArea = ({
   running,
   canvasSettings,
   projectName,
+  projectId,
   projectPath,
   error,
   installing = false,
@@ -420,8 +490,22 @@ const CanvasArea = ({
   reloadToken = 0,
   referenceAsset = null,
   onClearReference,
-  onOpenAssets,
+  onOpenAssets: _onOpenAssets,
   openTokensToken = 0,
+  showReference: propShowReference,
+  onToggleReference: propOnToggleReference,
+  overlayImage: propOverlayImage,
+  overlayVisible: propOverlayVisible,
+  overlayOpacity: propOverlayOpacity,
+  onToggleOverlay: _propOnToggleOverlay,
+  onOverlayOpacityChange: _propOnOverlayOpacityChange,
+  isSplitCompare: propIsSplitCompare,
+  splitPosition: propSplitPosition,
+  onToggleSplitCompare: propOnToggleSplitCompare,
+  onSplitPositionChange: propOnSplitPositionChange,
+  hoverOutline = true,
+  syncCanvasToTree: _syncCanvasToTree = true,
+  canvasGrid = true,
 }: CanvasAreaProps) => {
 
   const [currentLiveUrl, setCurrentLiveUrl] = useState<string | null>(url ?? null)
@@ -433,6 +517,7 @@ const CanvasArea = ({
   }, [url])
 
   const [viewport, setViewport] = useState<ViewportKey>('responsive')
+  const [multiActiveFrame, setMultiActiveFrame] = useState<'mobile' | 'tablet' | 'desktop'>('desktop')
   const [tool, setTool] = useState<ToolKey>('select')
   const [zoom, setZoom] = useState(100)
   const [zoomEditing, setZoomEditing] = useState(false)
@@ -471,56 +556,115 @@ const CanvasArea = ({
     }
   }, [openTokensToken])
 
+  // Lắng nghe yêu cầu đổi viewport từ Breakpoint Manager trong Design Tokens
+  useEffect(() => {
+    const handleSetVpWidth = (e: Event) => {
+      const custom = e as CustomEvent<number>
+      const w = custom.detail
+      if (typeof w === 'number') {
+        if (w <= 640) setViewport('mobile')
+        else if (w <= 1024) setViewport('tablet')
+        else if (w <= 1440) setViewport('desktop')
+        else setViewport('wide')
+      }
+    }
+    window.addEventListener('pm:set-viewport-width', handleSetVpWidth)
+    return () => window.removeEventListener('pm:set-viewport-width', handleSetVpWidth)
+  }, [])
+
   // Chặng 7 — Design Overlay so sánh (Ảnh thiết kế chồng lên canvas iframe với thanh trượt opacity)
-  const [overlayImage, setOverlayImage] = useState<string | null>(() => {
+  const [internalOverlayImage, setInternalOverlayImage] = useState<string | null>(() => {
     try {
       return window.localStorage.getItem('pm.canvasOverlay')
     } catch {
       return null
     }
   })
-  const [overlayVisible, setOverlayVisible] = useState(true)
-  const [overlayOpacity, setOverlayOpacity] = useState(50)
-  const overlayFileInputRef = useRef<HTMLInputElement>(null)
+  const [internalOverlayVisible, setInternalOverlayVisible] = useState(true)
+  const [internalOverlayOpacity] = useState(50)
+
+  const effectiveOverlayImage = propOverlayImage !== undefined ? propOverlayImage : internalOverlayImage
+  const effectiveOverlayVisible = propOverlayVisible !== undefined ? propOverlayVisible : internalOverlayVisible
+  const effectiveOverlayOpacity = propOverlayOpacity !== undefined ? propOverlayOpacity : internalOverlayOpacity
 
   useEffect(() => {
     const handleOverlayUpdated = () => {
       try {
         const img = window.localStorage.getItem('pm.canvasOverlay')
-        setOverlayImage(img)
-        if (img) setOverlayVisible(true)
-      } catch { }
+        setInternalOverlayImage(img)
+        if (img) setInternalOverlayVisible(true)
+      } catch {}
     }
     window.addEventListener('pm:overlay-updated', handleOverlayUpdated)
     return () => window.removeEventListener('pm:overlay-updated', handleOverlayUpdated)
   }, [])
 
-  const handleOverlayFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => {
-      const b64 = reader.result as string
-      try {
-        window.localStorage.setItem('pm.canvasOverlay', b64)
-      } catch { }
-      setOverlayImage(b64)
-      setOverlayVisible(true)
+  // D2-01 — Split slider so sánh Live với ảnh mẫu (Before / After)
+  const [internalSplitCompare, setInternalSplitCompare] = useState(false)
+  const [internalSplitPosition, setInternalSplitPosition] = useState(50)
+
+  const effectiveIsSplitCompare = propIsSplitCompare !== undefined ? propIsSplitCompare : internalSplitCompare
+  const effectiveSplitPosition = propSplitPosition !== undefined ? propSplitPosition : internalSplitPosition
+
+  const setSplitCompareState = (enabled: boolean) => {
+    if (propOnToggleSplitCompare) {
+      propOnToggleSplitCompare(enabled)
+    } else {
+      setInternalSplitCompare(enabled)
     }
-    reader.readAsDataURL(file)
   }
 
-  const handleClearOverlay = () => {
-    try {
-      window.localStorage.removeItem('pm.canvasOverlay')
-    } catch { }
-    setOverlayImage(null)
+  const updateSplitPosition = (pos: number) => {
+    if (propOnSplitPositionChange) {
+      propOnSplitPositionChange(pos)
+    } else {
+      setInternalSplitPosition(pos)
+    }
   }
 
   // ─── STATE SOI PHẦN TỬ THẬT (VISUAL INSPECTOR) ───
   const [isInspectMode, setIsInspectMode] = useState(false)
   const [hoverEl, setHoverEl] = useState<HoverElementInfo | null>(null)
   const [selectedEl, setSelectedEl] = useState<RealElementInfo | null>(null)
+  // D2-03 — Gắn AI Sidecar vào phần tử đang chọn
+  const [isSidecarOpen, setIsSidecarOpen] = useState(false)
+  const preAiStylesRef = useRef<{
+    styles: Record<string, string>
+    textSnippet?: string
+  } | null>(null)
+
+  // Tự động đóng AI Sidecar khi bỏ chọn phần tử
+  useEffect(() => {
+    if (!selectedEl) {
+      setIsSidecarOpen(false)
+      preAiStylesRef.current = null
+    }
+  }, [selectedEl])
+
+  // D2-04 — Tự động xóa khung viền hover ngay khi setting hoverOutline bị tắt
+  useEffect(() => {
+    if (!hoverOutline) {
+      setHoverEl(null)
+    }
+  }, [hoverOutline])
+
+  // Tính toán vị trí hiển thị nổi của AI Sidecar bám sát phần tử đang chọn
+  const sidecarPos = useMemo(() => {
+    if (!selectedEl) return { x: 100, y: 100 }
+    const rect = selectedEl.rect
+    let x = rect.left
+    let y = rect.top + rect.height + 8
+    const stageW = stageRef.current?.clientWidth || 1200
+    const stageH = stageRef.current?.clientHeight || 800
+
+    if (x + 310 > stageW) {
+      x = Math.max(12, stageW - 320)
+    }
+    if (y + 320 > stageH) {
+      y = Math.max(12, rect.top - 320)
+    }
+    return { x: Math.max(12, x), y: Math.max(12, y) }
+  }, [selectedEl])
   // Nhiều phần tử được chọn cùng lúc (Shift + Click hoặc kéo vùng chọn trên canvas)
   const [multiSelection, setMultiSelection] = useState<RealElementInfo[]>([])
   const multiSelectionRef = useRef<RealElementInfo[]>([])
@@ -537,9 +681,43 @@ const CanvasArea = ({
   const sidebarDragRef = useRef({ startX: 0, startWidth: 380 })
 
   // Phân hệ 2: Tabs & Two-Way Code Sync & Modified Styles
-  const [inspectorTab, setInspectorTab] = useState<'design' | 'code' | 'attrs'>('design')
+  const [inspectorTab, setInspectorTab] = useState<'design' | 'code' | 'attrs' | 'proto'>('design')
   const [modifiedStyles, setModifiedStyles] = useState<Record<string, string>>({})
   const [isMovingEl, setIsMovingEl] = useState(false)
+  // D2-07 — Smart guides & snapping khi kéo Move / Resize
+  const [smartGuides, setSmartGuides] = useState<SmartGuideLine[]>([])
+  const candidateRectsRef = useRef<RectBox[]>([])
+  // D2-11 — State Switcher (Giả lập trạng thái :hover, :focus, :active, :disabled)
+  const [activePseudoState, setActivePseudoState] = useState<PseudoStateKey>('default')
+  const pseudoSnapshotRef = useRef<PseudoSnapshot | null>(null)
+  const lastSelectedUidRef = useRef<string | undefined>(undefined)
+  // D2-12 — Eyedropper (Ống hút màu trên Canvas)
+  const [eyedropperResult, setEyedropperResult] = useState<ColorPickResult | null>(null)
+  const [eyedropperError, setEyedropperError] = useState<string | null>(null)
+  const [isPickingColor, setIsPickingColor] = useState(false)
+  const handlePickColorRef = useRef<(targetProperty?: 'color' | 'backgroundColor' | 'borderColor') => Promise<void>>(() => Promise.resolve())
+
+  // ─── D2-15: ANNOTATION PINS (GHIM PHẢN HỒI / GHI CHÚ TRÊN CANVAS) ───
+  const [annotations, setAnnotations] = useState<AnnotationPin[]>([])
+  const [isAnnotateMode, setIsAnnotateMode] = useState(false)
+  const [showResolvedAnnotations, setShowResolvedAnnotations] = useState(true)
+  const [activeAnnotationPinId, setActiveAnnotationPinId] = useState<string | null>(null)
+  const frameContentRef = useRef<HTMLDivElement>(null)
+
+  const loadAnnotations = useCallback(async () => {
+    if (!projectPath || !api.annotations?.list) return
+    try {
+      const list = await api.annotations.list(projectPath)
+      setAnnotations(list)
+    } catch (err) {
+      console.error('[Annotation] Lỗi nạp ghi chú:', err)
+    }
+  }, [projectPath])
+
+  useEffect(() => {
+    void loadAnnotations()
+  }, [loadAnnotations])
+
   const [dropTargetHover, setDropTargetHover] = useState<{
     uid: string
     tagName: string
@@ -591,13 +769,33 @@ const CanvasArea = ({
   const [isDirtyBuffer, setIsDirtyBuffer] = useState(editorBuffer.isDirty())
   const initialTextRef = useRef<string>('')
   const currentRouteRef = useRef<string>('/')
+  const [livePathname, setLivePathname] = useState<string>(currentRoute || '/')
+
+  useEffect(() => {
+    if (currentRoute) {
+      setLivePathname(currentRoute)
+      currentRouteRef.current = currentRoute
+    }
+  }, [currentRoute])
+
   const [isTokensDialogOpen, setIsTokensDialogOpen] = useState(false)
   const [isPageFlowOpen, setIsPageFlowOpen] = useState(false)
   const [projectTokens, setProjectTokens] = useState<DesignTokens | null>(null)
   const [isToolbarCollapsed, setIsToolbarCollapsed] = useState(false)
 
   // ─── CHẾ ĐỘ XEM ẢNH MẪU (REFERENCE VIEW) ───
-  const [showReference, setShowReference] = useState(false)
+  const [internalShowReference, setInternalShowReference] = useState(false)
+  const effectiveShowReference = propShowReference !== undefined ? propShowReference : internalShowReference
+
+  const toggleReference = (open: boolean | ((prev: boolean) => boolean)) => {
+    const next = typeof open === 'function' ? open(effectiveShowReference) : open
+    if (propOnToggleReference) {
+      propOnToggleReference(next)
+    } else {
+      setInternalShowReference(next)
+    }
+  }
+
   const [referenceZoom, setReferenceZoom] = useState(100)
   const [referencePan, setReferencePan] = useState({ x: 0, y: 0 })
   const [referenceSize, setReferenceSize] = useState<{ w: number; h: number } | null>(null)
@@ -607,23 +805,23 @@ const CanvasArea = ({
 
   useEffect(() => {
     if (!referenceAsset) {
-      setShowReference(false)
+      toggleReference(false)
       return
     }
-    setShowReference(true)
+    toggleReference(true)
     setReferenceSize(null)
     setReferenceZoom(100)
     setReferencePan({ x: 0, y: 0 })
   }, [referenceAsset])
 
   useEffect(() => {
-    if (!showReference) return
+    if (!effectiveShowReference) return
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowReference(false)
+      if (e.key === 'Escape') toggleReference(false)
     }
     window.addEventListener('keydown', handleEscape)
     return () => window.removeEventListener('keydown', handleEscape)
-  }, [showReference])
+  }, [effectiveShowReference])
 
   const fitReference = (size = referenceSize) => {
     const container = referenceCanvasRef.current
@@ -734,6 +932,14 @@ const CanvasArea = ({
     }
   }, [url, running, iframeKey])
 
+  // D2-15: Chỉ cho phép ghim khi dự án đang chạy; tự động tắt chế độ ghim nếu dự án dừng
+  useEffect(() => {
+    if (!running || !isServerReady) {
+      setIsAnnotateMode(false)
+      setActiveAnnotationPinId(null)
+    }
+  }, [running, isServerReady])
+
   // Tải Design Tokens của dự án để dùng làm mẫu chọn màu & tỷ lệ
   useEffect(() => {
     let isMounted = true
@@ -811,6 +1017,454 @@ const CanvasArea = ({
     },
     [],
   )
+
+  // ─── D2-15: CÁC THAO TÁC ANNOTATION PINS (THÊM / SỬA / RESOLVE / XÓA) ───
+  const handleCreateAnnotation = useCallback(
+    async (input: {
+      xPercent: number
+      yPercent: number
+      targetUid?: string
+      targetSelector?: string
+      elementOffsetX?: number
+      elementOffsetY?: number
+      documentX?: number
+      documentY?: number
+      route?: string
+    }) => {
+      if (!projectPath || !api.annotations?.add) {
+        showToast('Cần mở dự án để tạo ghi chú', 'err')
+        return
+      }
+      const activeRoute = input.route || livePathname || currentRoute || '/'
+      const res = await api.annotations.add(projectPath, {
+        xPercent: input.xPercent,
+        yPercent: input.yPercent,
+        route: activeRoute,
+        content: '',
+        targetUid: input.targetUid,
+        targetSelector: input.targetSelector,
+        elementOffsetX: input.elementOffsetX,
+        elementOffsetY: input.elementOffsetY,
+        documentX: input.documentX,
+        documentY: input.documentY,
+      })
+      if (res.ok && res.annotation) {
+        setAnnotations((prev) => [res.annotation!, ...prev])
+        setActiveAnnotationPinId(res.annotation.id)
+        showToast('Đã tạo ghim ghi chú mới', 'ok')
+      } else {
+        showToast(res.error || 'Không thể tạo ghi chú', 'err')
+      }
+    },
+    [projectPath, livePathname, currentRoute, showToast]
+  )
+
+  const handleUpdateAnnotation = useCallback(
+    async (pinId: string, content: string) => {
+      if (!projectPath || !api.annotations?.update) return
+      const res = await api.annotations.update(projectPath, pinId, { content })
+      if (res.ok && res.annotation) {
+        setAnnotations((prev) =>
+          prev.map((p) => (p.id === pinId ? res.annotation! : p))
+        )
+        showToast('Đã lưu nội dung ghi chú', 'ok')
+      }
+    },
+    [projectPath, showToast]
+  )
+
+  const handleToggleResolveAnnotation = useCallback(
+    async (pinId: string, resolved: boolean) => {
+      if (!projectPath || !api.annotations?.update) return
+      const res = await api.annotations.update(projectPath, pinId, { resolved })
+      if (res.ok && res.annotation) {
+        setAnnotations((prev) =>
+          prev.map((p) => (p.id === pinId ? res.annotation! : p))
+        )
+        showToast(resolved ? 'Đã đánh dấu xử lý ghi chú' : 'Đã mở lại ghi chú', 'ok')
+      }
+    },
+    [projectPath, showToast]
+  )
+
+  const handleDeleteAnnotation = useCallback(
+    async (pinId: string) => {
+      if (!projectPath || !api.annotations?.delete) return
+      const res = await api.annotations.delete(projectPath, pinId)
+      if (res.ok) {
+        setAnnotations((prev) => prev.filter((p) => p.id !== pinId))
+        if (activeAnnotationPinId === pinId) {
+          setActiveAnnotationPinId(null)
+        }
+        showToast('Đã xóa ghi chú', 'ok')
+      }
+    },
+    [projectPath, activeAnnotationPinId, showToast]
+  )
+
+  // ─── D2-16: XUẤT ẢNH PNG (CAPTURE PNG) ───
+  const [isExportPngModalOpen, setIsExportPngModalOpen] = useState(false)
+
+  const handleCapturePng = useCallback(
+    async (scope: CaptureScope): Promise<string | null> => {
+      const iframeEl = iframeRef.current
+      if (!iframeEl) return null
+
+      const liveUrl = iframeEl.contentWindow?.location?.href || currentLiveUrl || safeCanvasUrl
+      const activeVp = VIEWPORTS.find((v) => v.key === viewport) ?? VIEWPORTS[0]
+      const vpW = iframeEl.clientWidth || activeVp.w || 1440
+      const vpH = iframeEl.clientHeight || activeVp.h || 900
+
+      // Ưu tiên 1: Chụp độc lập qua offscreen window (chuẩn D2-16 sạch tuyệt đối, không dính UI PixelMind hay modal)
+      if (api.capture?.screenshot && liveUrl && /^https?:\/\//i.test(liveUrl)) {
+        try {
+          const shot = await api.capture.screenshot({
+            url: liveUrl,
+            scope,
+            viewport: { width: vpW, height: vpH },
+            elementRect: selectedEl?.rect,
+          })
+          if (shot) return shot
+        } catch (err) {
+          console.warn('[handleCapturePng] offscreen capture failed, falling back:', err)
+        }
+      }
+
+      // Ưu tiên 2: Fallback bằng captureRect nhưng tạm ẩn modal trong tích tắc để không bị đè vào ảnh
+      if (!api.window?.captureRect) return null
+
+      const modalBackdrop = document.querySelector('.pm-modal-backdrop') as HTMLElement | null
+      if (modalBackdrop) {
+        modalBackdrop.style.visibility = 'hidden'
+      }
+
+      // Đợi repaint để khung modal biến mất khỏi màn hình trước khi chụp
+      await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)))
+
+      try {
+        const iframeBounds = iframeEl.getBoundingClientRect()
+        const doc = iframeEl.contentDocument || iframeEl.contentWindow?.document
+
+        let fullPageSize: { width: number; height: number } | undefined
+        if (scope === 'fullPage' && doc) {
+          const scrollW = Math.max(doc.documentElement.scrollWidth, doc.body?.scrollWidth || 0, iframeEl.clientWidth)
+          const scrollH = Math.max(doc.documentElement.scrollHeight, doc.body?.scrollHeight || 0, iframeEl.clientHeight)
+          fullPageSize = { width: scrollW, height: scrollH }
+        }
+
+        const targetRect = calculateCaptureRect({
+          scope,
+          iframeBounds,
+          elementRect: selectedEl?.rect,
+          iframeClientSize: {
+            width: iframeEl.clientWidth || iframeEl.offsetWidth,
+            height: iframeEl.clientHeight || iframeEl.offsetHeight,
+          },
+          fullPageSize,
+        })
+
+        return await api.window.captureRect(targetRect)
+      } finally {
+        if (modalBackdrop) {
+          modalBackdrop.style.visibility = ''
+        }
+      }
+    },
+    [selectedEl, safeCanvasUrl, currentLiveUrl, viewport]
+  )
+
+  const handleSaveCapturedPng = useCallback(
+    async (dataUrl: string, filename: string) => {
+      if (api.capture?.savePng) {
+        return await api.capture.savePng(dataUrl, filename)
+      }
+      return { canceled: true, error: 'Chức năng lưu file không khả dụng' }
+    },
+    []
+  )
+
+  const handleCopyCapturedPng = useCallback(
+    async (dataUrl: string) => {
+      if (api.capture?.copyPng) {
+        return await api.capture.copyPng(dataUrl)
+      }
+      return { success: false, error: 'Chức năng chép ảnh không khả dụng' }
+    },
+    []
+  )
+
+  // ─── D2-17: XUẤT TRANG RA PDF (EXPORT PDF) ───
+  const [isExportPdfModalOpen, setIsExportPdfModalOpen] = useState(false)
+
+  const handleExportPdf = useCallback(
+    async (options: {
+      pageSize: PdfPageSize
+      landscape: boolean
+      printBackground: boolean
+      marginType: PdfMarginType
+    }): Promise<PdfExportResult> => {
+      if (!api.pdf?.exportPdf) {
+        return { canceled: false, error: 'Chức năng xuất PDF không khả dụng' }
+      }
+
+      const liveDoc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
+      const html = liveDoc?.documentElement?.outerHTML
+
+      return await api.pdf.exportPdf({
+        url: currentLiveUrl || url || undefined,
+        html,
+        projectName,
+        route: currentRoute || '/',
+        options,
+      })
+    },
+    [currentLiveUrl, url, projectName, currentRoute]
+  )
+
+  // ─── D2-20: PROTOTYPE INTERACTION STATE MACHINE ───
+  const [prototypeInteractions, setPrototypeInteractions] = useState<PrototypeInteraction[]>([])
+  const [isPrototypeMode, setIsPrototypeMode] = useState(false)
+  const isPrototypeModeRef = useRef(false)
+  isPrototypeModeRef.current = isPrototypeMode
+  const prototypeInteractionsRef = useRef<PrototypeInteraction[]>([])
+  prototypeInteractionsRef.current = prototypeInteractions
+  const initialRouteRef = useRef<string>('/')
+  const prototypeHistoryRef = useRef<Array<{ element: HTMLElement; prevDisplay: string; prevClass: string }>>([])
+
+  // Tải danh sách tương tác Prototype khi đổi dự án
+  useEffect(() => {
+    if (!projectPath || !api.prototype?.list) {
+      setPrototypeInteractions([])
+      return
+    }
+    let active = true
+    api.prototype
+      .list(projectPath)
+      .then((res) => {
+        if (active && Array.isArray(res)) {
+          setPrototypeInteractions(res)
+        }
+      })
+      .catch((err) => {
+        console.warn('Lỗi tải danh sách prototype:', err)
+      })
+    return () => {
+      active = false
+    }
+  }, [projectPath])
+
+  // Lưu tương tác Prototype
+  const handleSavePrototypeInteractions = useCallback(
+    (nextInteractions: PrototypeInteraction[]) => {
+      setPrototypeInteractions(nextInteractions)
+      if (projectPath && api.prototype?.save) {
+        api.prototype
+          .save(projectPath, nextInteractions)
+          .then((res) => {
+            if (res && !res.ok) {
+              showToast(res.error || 'Lỗi lưu tương tác Prototype', 'err')
+            }
+          })
+          .catch((err) => {
+            showToast(`Lỗi lưu tương tác Prototype: ${err?.message || err}`, 'err')
+          })
+      }
+    },
+    [projectPath, showToast]
+  )
+
+  // Thực thi tương tác Prototype
+  const executeInteraction = useCallback(
+    (interaction: PrototypeInteraction) => {
+      const availableRoutes = pages?.map((p) => p.route).filter(Boolean) || []
+      if (!availableRoutes.includes('/')) availableRoutes.unshift('/')
+
+      const val = validateInteraction(interaction, availableRoutes)
+      if (!val.isValid && val.error) {
+        showToast(`Target lỗi: ${val.error.message}`, 'err')
+        return
+      }
+
+      switch (interaction.action) {
+        case 'route': {
+          if (interaction.target) {
+            showToast(`Prototype: Điều hướng sang route "${interaction.target}"`, 'info')
+            onOpenPage?.(interaction.target)
+          }
+          break
+        }
+        case 'modal': {
+          if (!interaction.target) break
+          try {
+            const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
+            if (!doc) {
+              showToast('Không thể truy cập tài liệu Canvas để hiển thị Modal', 'err')
+              return
+            }
+            const targetEl = doc.querySelector(interaction.target) as HTMLElement | null
+            if (!targetEl) {
+              showToast(`Target lỗi: Không tìm thấy selector "${interaction.target}" trên DOM`, 'err')
+              return
+            }
+            prototypeHistoryRef.current.push({
+              element: targetEl,
+              prevDisplay: targetEl.style.display,
+              prevClass: targetEl.className,
+            })
+            if (targetEl.classList.contains('hidden')) {
+              targetEl.classList.remove('hidden')
+            }
+            targetEl.classList.add('is-open', 'active', 'show')
+            if (window.getComputedStyle(targetEl).display === 'none') {
+              targetEl.style.display = 'block'
+            }
+            showToast(`Prototype: Đã mở Modal "${interaction.target}"`, 'ok')
+          } catch (err: any) {
+            showToast(`Target lỗi: ${err?.message || err}`, 'err')
+          }
+          break
+        }
+        case 'toggle_state': {
+          if (!interaction.target) break
+          try {
+            const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
+            if (!doc) return
+            const targetEl = doc.querySelector(interaction.target) as HTMLElement | null
+            if (!targetEl) {
+              showToast(`Target lỗi: Không tìm thấy selector "${interaction.target}" trên DOM`, 'err')
+              return
+            }
+            const stateClass = interaction.stateClass || 'is-active'
+            prototypeHistoryRef.current.push({
+              element: targetEl,
+              prevDisplay: targetEl.style.display,
+              prevClass: targetEl.className,
+            })
+            targetEl.classList.toggle(stateClass)
+            showToast(`Prototype: Đã toggle class "${stateClass}" trên "${interaction.target}"`, 'ok')
+          } catch (err: any) {
+            showToast(`Target lỗi: ${err?.message || err}`, 'err')
+          }
+          break
+        }
+        case 'toast': {
+          showToast(interaction.toastText || 'Prototype: Đã kích hoạt phản hồi tương tác!', 'ok')
+          break
+        }
+        case 'back': {
+          if (initialRouteRef.current && currentRouteRef.current !== initialRouteRef.current) {
+            onOpenPage?.(initialRouteRef.current)
+            showToast(`Prototype: Quay lại trang ban đầu (${initialRouteRef.current})`, 'info')
+          } else {
+            showToast('Prototype: Đang ở trang gốc', 'info')
+          }
+          break
+        }
+      }
+    },
+    [pages, showToast, onOpenPage]
+  )
+
+  // Reset trạng thái Prototype
+  const handleResetPrototypeState = useCallback(() => {
+    // 1. Khôi phục các phần tử DOM đã bị thay đổi trong quá trình mô phỏng
+    for (const item of prototypeHistoryRef.current) {
+      try {
+        if (item.element) {
+          item.element.style.display = item.prevDisplay
+          item.element.className = item.prevClass
+        }
+      } catch {
+        // bỏ qua phần tử đã detach
+      }
+    }
+    prototypeHistoryRef.current = []
+
+    // 2. Quay về route ban đầu
+    if (initialRouteRef.current && onOpenPage && currentRouteRef.current !== initialRouteRef.current) {
+      onOpenPage(initialRouteRef.current)
+    }
+
+    showToast('Đã reset trạng thái mô phỏng Prototype về ban đầu', 'ok')
+  }, [onOpenPage, showToast])
+
+  // Bật/tắt chế độ mô phỏng Prototype
+  const togglePrototypeMode = useCallback(() => {
+    setIsPrototypeMode((prev) => {
+      const next = !prev
+      if (next) {
+        initialRouteRef.current = currentRoute || '/'
+        showToast('Đã BẬT chế độ Mô phỏng Prototype (Click vào phần tử để chạy tương tác)', 'info')
+      } else {
+        showToast('Đã TẮT chế độ Mô phỏng Prototype', 'info')
+      }
+      return next
+    })
+  }, [currentRoute, showToast])
+
+  // D2-20: Tọa độ thanh chỉ báo Prototype nổi (người dùng có thể kéo thả linh hoạt toàn màn hình)
+  const [protoIndicatorPos, setProtoIndicatorPos] = useState<{ x: number; y: number } | null>(null)
+  const [isProtoDragging, setIsProtoDragging] = useState(false)
+  const protoIndicatorRef = useRef<HTMLDivElement | null>(null)
+
+  const handleProtoIndicatorMouseDown = useCallback((e: React.MouseEvent) => {
+    // Không kích hoạt kéo thả nếu người dùng bấm vào các nút bên trong (như nút Reset)
+    if ((e.target as HTMLElement).closest('button')) {
+      return
+    }
+    e.preventDefault()
+    e.stopPropagation()
+
+    const el = protoIndicatorRef.current
+    if (!el) return
+
+    const elRect = el.getBoundingClientRect()
+    const offsetX = e.clientX - elRect.left
+    const offsetY = e.clientY - elRect.top
+
+    setIsProtoDragging(true)
+
+    let currentX = elRect.left
+    let currentY = elRect.top
+    let rafId: number | null = null
+
+    const onMouseMove = (ev: MouseEvent) => {
+      // Kéo thả toàn màn hình, không bị giới hạn trong khung canvas hay dự án thiết kế
+      const minVisible = 40
+      const maxX = window.innerWidth - minVisible
+      const maxY = window.innerHeight - 30
+
+      currentX = Math.max(-elRect.width + minVisible, Math.min(maxX, ev.clientX - offsetX))
+      currentY = Math.max(0, Math.min(maxY, ev.clientY - offsetY))
+
+      // Sử dụng requestAnimationFrame và cập nhật trực tiếp DOM để đạt 144 FPS mượt mà tuyệt đối
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null
+          if (protoIndicatorRef.current) {
+            protoIndicatorRef.current.style.left = `${currentX}px`
+            protoIndicatorRef.current.style.top = `${currentY}px`
+            protoIndicatorRef.current.style.bottom = 'auto'
+            protoIndicatorRef.current.style.transform = 'none'
+          }
+        })
+      }
+    }
+
+    const onMouseUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      setIsProtoDragging(false)
+      setProtoIndicatorPos({ x: currentX, y: currentY })
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', onMouseUp)
+    }
+
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', onMouseUp)
+  }, [])
 
   const handleStartPartLasso = useCallback(() => {
     setIsSelectingForPart(true)
@@ -1253,6 +1907,13 @@ const CanvasArea = ({
           }
           return
         }
+        if (e.key === 'k' || e.key === 'K') {
+          if (selectedEl && !pendingMutation && !hasDialog) {
+            e.preventDefault()
+            setIsSidecarOpen((open) => !open)
+            return
+          }
+        }
         if (e.key === 'c' || e.key === 'C') {
           if ((selectedEl || multiSelection.length > 0) && !hasDialog) {
             e.preventDefault()
@@ -1275,6 +1936,14 @@ const CanvasArea = ({
         return
       }
 
+      if (e.shiftKey && (e.key === 'a' || e.key === 'A')) {
+        if (selectedEl && !pendingMutation && !hasDialog) {
+          e.preventDefault()
+          setIsSidecarOpen((open) => !open)
+          return
+        }
+      }
+
       if (e.code === 'Space' && !e.repeat) {
         spacePressedRef.current = true
         if (stageRef.current) stageRef.current.style.cursor = 'grab'
@@ -1285,10 +1954,26 @@ const CanvasArea = ({
       else if (key === 'H') setTool('pan')
       else if (key === 'R') setTool('rect')
       else if (key === 'T') setTool('text')
-      else if (key === 'C') setTool('comment')
+      else if (key === 'C') {
+        if (!running || !isServerReady) {
+          showToast('Vui lòng khởi chạy dự án (F5) để sử dụng tính năng Ghim ghi chú', 'warn')
+          return
+        }
+        const next = !isAnnotateMode
+        setIsAnnotateMode(next)
+        if (next) setIsInspectMode(false)
+        showToast(
+          next ? 'Đã bật chế độ Ghim ghi chú (Click Canvas để đặt ghim)' : 'Đã tắt chế độ Ghim ghi chú',
+          next ? 'ok' : 'info',
+          'Phím C'
+        )
+      }
       else if (key === 'M') setTool('measure')
       else if (key === 'F') zoomToFit()
-      else if (key === 'I') {
+      else if (key === 'E') {
+        e.preventDefault()
+        void handlePickColorRef.current()
+      } else if (key === 'I') {
         const next = !isInspectMode
         setIsInspectMode(next)
         if (!next) {
@@ -1303,6 +1988,24 @@ const CanvasArea = ({
           next ? 'Phím I' : undefined,
         )
       } else if (e.key === 'Escape') {
+        if (activeAnnotationPinId) {
+          setActiveAnnotationPinId(null)
+          return
+        }
+        if (isAnnotateMode) {
+          setIsAnnotateMode(false)
+          showToast('Đã tắt chế độ Ghim ghi chú', 'info')
+          return
+        }
+        if (eyedropperResult || eyedropperError) {
+          setEyedropperResult(null)
+          setEyedropperError(null)
+          return
+        }
+        if (isSidecarOpen) {
+          setIsSidecarOpen(false)
+          return
+        }
         if (isSelectingForPartRef.current) {
           setIsSelectingForPart(false)
           showToast('Đã huỷ khoanh vùng lưu Part', 'info')
@@ -1333,7 +2036,7 @@ const CanvasArea = ({
       window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('keyup', handleKeyUp)
     }
-  }, [isInspectMode, selectedEl, multiSelection.length, zoomToFit, showToast, sourceLoc?.fullPath, projectPath, pendingMutation, isPageFlowOpen])
+  }, [isInspectMode, isSidecarOpen, selectedEl, multiSelection.length, zoomToFit, showToast, sourceLoc?.fullPath, projectPath, pendingMutation, isPageFlowOpen, eyedropperResult, eyedropperError, isAnnotateMode, activeAnnotationPinId])
 
   // Xử lý zoom bằng bánh lăn chuột (Ctrl + Wheel)
   const handleWheel = (e: React.WheelEvent) => {
@@ -1710,6 +2413,7 @@ const CanvasArea = ({
         if (pathname) {
           currentRouteRef.current = pathname
           setActiveCommentRoute(normalizeCommentRoute(pathname))
+          setLivePathname(pathname)
         }
         // Chuyển trang: vùng chọn, thước đo và menu ghi chú của trang cũ không còn ý nghĩa
         if (pathname && pathname !== previousRoute) {
@@ -1944,7 +2648,11 @@ const CanvasArea = ({
           })
         })()
       } else if (e.data.type === 'PM_HOVER_ELEMENT') {
-        setHoverEl(e.data.payload)
+        if (!hoverOutline) {
+          if (hoverEl) setHoverEl(null)
+        } else {
+          setHoverEl(e.data.payload)
+        }
       } else if (e.data.type === 'PM_SELECT_ELEMENT') {
         if (e.data.payload) {
           const payload = e.data.payload as RealElementInfo
@@ -1961,6 +2669,21 @@ const CanvasArea = ({
           }
           if (payload.currentPath) {
             currentRouteRef.current = payload.currentPath
+            setLivePathname(payload.currentPath)
+          }
+          // D2-20: Nếu đang ở chế độ mô phỏng Prototype và phần tử có trigger click
+          if (isPrototypeModeRef.current) {
+            const matched = getInteractionsForElement(
+              prototypeInteractionsRef.current,
+              payload.uid,
+              payload.domPath
+            ).filter((item) => item.trigger === 'click')
+
+            if (matched.length > 0) {
+              for (const it of matched) {
+                executeInteraction(it)
+              }
+            }
           }
           if (!e.data.isReset && !originalStyles) {
             setOriginalStyles({
@@ -1988,6 +2711,7 @@ const CanvasArea = ({
           setSelectedEl(primary)
           if (primary.currentPath) {
             currentRouteRef.current = primary.currentPath
+            setLivePathname(primary.currentPath)
           }
           if (!originalStyles) {
             setOriginalStyles({
@@ -2436,7 +3160,7 @@ const CanvasArea = ({
           )
 
           const nextStyles = { ...item.computedStyles, ...styles }
-          if (!options?.skipHistory) {
+          if (!options?.skipHistory && activePseudoState === 'default') {
             editorBuffer.pushAction({
               type: options?.actionType || 'STYLE',
               description,
@@ -2473,6 +3197,25 @@ const CanvasArea = ({
         return
       }
 
+      // Cập nhật trực tiếp DOM của phần tử đang chọn để thay đổi hiển thị ngay lập tức
+      if (styles) {
+        const toCssProperty = (key: string) =>
+          key.startsWith('--') ? key : key.replace(/([A-Z])/g, '-$1').toLowerCase()
+        const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
+        const el = selectedEl.uid
+          ? (doc?.querySelector(`[data-pm-uid="${selectedEl.uid}"]`) as HTMLElement | null)
+          : selectedEl.domPath
+          ? (doc?.querySelector(selectedEl.domPath) as HTMLElement | null)
+          : null
+        if (el) {
+          for (const [key, value] of Object.entries(styles)) {
+            const property = toCssProperty(key)
+            if (!value) el.style.removeProperty(property)
+            else el.style.setProperty(property, value)
+          }
+        }
+      }
+
       if (iframeRef.current?.contentWindow) {
         iframeRef.current.contentWindow.postMessage(
           {
@@ -2495,7 +3238,9 @@ const CanvasArea = ({
         )
       }
 
-      api.inspect.applyStyle({ styles, textContent }).catch(() => { })
+      if (activePseudoState === 'default') {
+        api.inspect.applyStyle({ styles, textContent }).catch(() => { })
+      }
 
       const beforeSnapshot: ElementSnapshot = {
         styles: { ...selectedEl.computedStyles },
@@ -2518,7 +3263,7 @@ const CanvasArea = ({
         }
       })
 
-      if (!options?.skipHistory) {
+      if (!options?.skipHistory && activePseudoState === 'default') {
         editorBuffer.pushAction({
           type: options?.actionType || (textContent !== undefined ? 'TEXT' : 'STYLE'),
           description: options?.description || `Chỉnh sửa <${selectedEl.tagName.toLowerCase()}>`,
@@ -2570,11 +3315,88 @@ const CanvasArea = ({
     return () => window.removeEventListener('pm:apply-token-style', handleApplyTokenStyle)
   }, [selectedEl, handleApplyLiveChange])
 
+  // D2-14 — Trích xuất danh sách biến CSS (--*) áp dụng lên phần tử đang chọn
+  const elementCssVariables = useMemo(() => {
+    if (!selectedEl) return []
+    try {
+      const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
+      if (!doc) return []
+      const target = selectedEl.uid
+        ? doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`)
+        : (selectedEl.selector ? doc.querySelector(selectedEl.selector) : null)
+      return extractElementCssVariables(target as HTMLElement, doc)
+    } catch {
+      return []
+    }
+  }, [selectedEl, selectedEl?.computedStyles, iframeKey])
+
+  // D2-14 — Gán / Chỉnh sửa / Xóa biến CSS của phần tử
+  const handleApplyVariableChange = useCallback(
+    (varName: string, value: string, isDelete?: boolean) => {
+      if (!selectedEl) return
+      try {
+        const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
+        const target = selectedEl.uid
+          ? doc?.querySelector(`[data-pm-uid="${selectedEl.uid}"]`)
+          : (selectedEl.selector ? doc?.querySelector(selectedEl.selector) : null)
+
+        if (target instanceof HTMLElement) {
+          if (isDelete) {
+            target.style.removeProperty(varName)
+          } else {
+            target.style.setProperty(varName, value)
+          }
+        }
+      } catch {}
+
+      handleApplyLiveChange(
+        { [varName]: isDelete ? '' : value },
+        undefined,
+        {
+          description: isDelete ? `Xóa biến CSS ${varName}` : `Gán biến CSS: ${varName} = ${value}`,
+          actionType: 'STYLE',
+        }
+      )
+      showToast(
+        isDelete ? `Đã xóa biến ${varName}` : `Đã gán biến ${varName}: ${value}`,
+        'ok',
+        sourceLoc ? `${sourceLoc.filePath}:${sourceLoc.lineNumber}` : undefined
+      )
+    },
+    [selectedEl, handleApplyLiveChange, showToast, sourceLoc]
+  )
+
+  // D2-14 — Gán Token / Biến CSS thay thế giá trị viết cứng
+  const handleApplyPropertyToken = useCallback(
+    (propertyName: string, tokenVarReference: string) => {
+      if (!selectedEl) return
+      handleApplyLiveChange(
+        { [propertyName]: tokenVarReference },
+        undefined,
+        {
+          description: `Gán token cho ${propertyName}: ${tokenVarReference}`,
+          actionType: 'STYLE',
+        }
+      )
+      showToast(
+        `Đã gán ${tokenVarReference} vào ${propertyName}`,
+        'ok',
+        sourceLoc ? `${sourceLoc.filePath}:${sourceLoc.lineNumber}` : undefined
+      )
+    },
+    [selectedEl, handleApplyLiveChange, showToast, sourceLoc]
+  )
+
   // ─── KÉO CO GIÃN 8 ĐIỂM NEO PHẦN TỬ THẬT ───
   const handleStartElementResize = (e: React.MouseEvent, handle: HandleDirection) => {
     e.preventDefault()
     e.stopPropagation()
     if (!selectedEl) return
+
+    const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
+    const parentRect = selectedEl.parent?.rect || null
+    const containerSize = { width: currentVp.w, height: currentVp.h }
+    candidateRectsRef.current = collectCandidateRects(doc, selectedEl.uid, parentRect, containerSize)
 
     resizeStartRef.current = {
       startX: e.clientX,
@@ -2622,6 +3444,22 @@ const CanvasArea = ({
         newTop = resizingEl.startTop + (resizingEl.startHeight - newHeight)
       }
 
+      // D2-07: Tính snapping và smart guides khi co giãn
+      const bypass = e.altKey || e.ctrlKey
+      const snap = calculateResizeSnap(
+        resizingEl.handle,
+        { left: newLeft, top: newTop, width: newWidth, height: newHeight },
+        candidateRectsRef.current,
+        6,
+        bypass
+      )
+
+      newWidth = snap.width
+      newHeight = snap.height
+      newTop = snap.top
+      newLeft = snap.left
+      setSmartGuides(snap.guides)
+
       setSelectedEl((prev) => {
         if (!prev) return null
         return {
@@ -2653,6 +3491,7 @@ const CanvasArea = ({
 
     const handleMouseUp = () => {
       setResizingEl(null)
+      setSmartGuides([])
       const initial = resizeStartRef.current
       if (!selectedEl || !initial.startWidth) return
 
@@ -2706,6 +3545,7 @@ const CanvasArea = ({
     return () => {
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
+      setSmartGuides([])
     }
   }, [resizingEl, zoom, handleApplyLiveChange, selectedEl, sourceLoc])
 
@@ -2726,11 +3566,15 @@ const CanvasArea = ({
     const curLeft = parseInt(selectedEl.computedStyles.left || '0', 10) || 0
     const curTop = parseInt(selectedEl.computedStyles.top || '0', 10) || 0
 
+    const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
+    const parentRect = selectedEl.parent?.rect || null
+    const containerSize = { width: currentVp.w, height: currentVp.h }
+    candidateRectsRef.current = collectCandidateRects(doc, selectedEl.uid, parentRect, containerSize)
+
     let domOldParentUid = selectedEl.parent?.uid || ''
     let domOldIndex = -1
     let liveParentRect = selectedEl.parent?.rect ? { ...selectedEl.parent.rect } : null
     try {
-      const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
       if (doc && selectedEl.uid) {
         const el = doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`)
         if (el && el.parentElement) {
@@ -2803,6 +3647,7 @@ const CanvasArea = ({
       // Cách A (tự động): Kéo chuột ra khỏi khung cha hoặc đi vào một khung chứa anh em (vd: <nav>, <div>) → chế độ đổi khung cha
       if (e.shiftKey || (!isAbsolute && (isOutsideParent || isOverSiblingContainer))) {
         dragModeRef.current = 'reparent'
+        setSmartGuides([])
         // Khôi phục vị trí tạm thời trước khi thả vào khung mới để tránh dính offset cũ
         if (lastFreeMoveRef.current) {
           lastFreeMoveRef.current = null
@@ -2853,20 +3698,33 @@ const CanvasArea = ({
         return
       }
 
-      // Kéo trong khung cha: di chuyển tự do nhưng bị giới hạn (clamp) nằm gọn trong viền khung cha
+      // Kéo trong khung cha: di chuyển tự do nhưng bị giới hạn (clamp) nằm gọn trong viền khung cha + D2-07 Smart Snapping
       dragModeRef.current = 'move'
       setDropTargetHover(null)
 
       const beforeRect = moveStartRef.current.beforeRect
       let clampedDx = dx
       let clampedDy = dy
+      if (beforeRect) {
+        const proposedRect = {
+          left: beforeRect.left + dx,
+          top: beforeRect.top + dy,
+          width: beforeRect.width,
+          height: beforeRect.height,
+        }
+        const bypass = e.altKey || e.ctrlKey
+        const snap = calculateMoveSnap(proposedRect, candidateRectsRef.current, 6, bypass)
+        setSmartGuides(snap.guides)
+        clampedDx = snap.left - beforeRect.left
+        clampedDy = snap.top - beforeRect.top
+      }
       if (pRect && beforeRect) {
         const minDx = Math.min(0, pRect.left - beforeRect.left)
         const maxDx = Math.max(0, pRect.left + pRect.width - (beforeRect.left + beforeRect.width))
         const minDy = Math.min(0, pRect.top - beforeRect.top)
         const maxDy = Math.max(0, pRect.top + pRect.height - (beforeRect.top + beforeRect.height))
-        clampedDx = Math.max(minDx, Math.min(maxDx, dx))
-        clampedDy = Math.max(minDy, Math.min(maxDy, dy))
+        clampedDx = Math.max(minDx, Math.min(maxDx, clampedDx))
+        clampedDy = Math.max(minDy, Math.min(maxDy, clampedDy))
       }
 
       const nextPos = isAbsolute ? curPos : 'relative'
@@ -2923,6 +3781,7 @@ const CanvasArea = ({
 
     const handleMouseUp = (e: MouseEvent) => {
       setIsMovingEl(false)
+      setSmartGuides([])
       setDropTargetHover(null)
       const initial = moveStartRef.current
       const currentEl = selectedElRef.current
@@ -3034,6 +3893,7 @@ const CanvasArea = ({
     return () => {
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
+      setSmartGuides([])
     }
   }, [isMovingEl, zoom, sourceLoc])
 
@@ -3189,6 +4049,127 @@ const CanvasArea = ({
       setIsSyncingCode(false)
     }
   }
+
+  // ─── D2-03: AI SIDECAR CALLBACKS (PREVIEW, UNDO, CODE SYNC) ───
+  const handleAiPreview = useCallback((change: { styles?: Record<string, string>; textContent?: string }) => {
+    if (!selectedEl) return
+    if (!preAiStylesRef.current) {
+      preAiStylesRef.current = {
+        styles: { ...(selectedEl.computedStyles as unknown as Record<string, string>) },
+        textSnippet: selectedEl.textSnippet,
+      }
+    }
+
+    if (iframeRef.current?.contentWindow) {
+      iframeRef.current.contentWindow.postMessage(
+        {
+          type: 'PM_APPLY_STYLE',
+          payload: {
+            target: {
+              tagName: selectedEl.tagName,
+              id: selectedEl.id,
+              className: selectedEl.className,
+              domPath: selectedEl.domPath,
+              uid: selectedEl.uid,
+              selector: selectedEl.selector,
+              textSnippet: selectedEl.textSnippet,
+            },
+            styles: change.styles || {},
+            textContent: change.textContent,
+          },
+        },
+        '*'
+      )
+    }
+
+    setSelectedEl((prev) => {
+      if (!prev) return null
+      return {
+        ...prev,
+        textSnippet: change.textContent ?? prev.textSnippet ?? '',
+        computedStyles: {
+          ...prev.computedStyles,
+          ...(change.styles || {}),
+        } as any,
+      }
+    })
+  }, [selectedEl])
+
+  const handleAiUndo = useCallback(() => {
+    if (!selectedEl || !preAiStylesRef.current) return
+    const backup = preAiStylesRef.current
+
+    if (iframeRef.current?.contentWindow) {
+      iframeRef.current.contentWindow.postMessage(
+        {
+          type: 'PM_APPLY_STYLE',
+          payload: {
+            target: {
+              tagName: selectedEl.tagName,
+              id: selectedEl.id,
+              className: selectedEl.className,
+              domPath: selectedEl.domPath,
+              uid: selectedEl.uid,
+              selector: selectedEl.selector,
+              textSnippet: selectedEl.textSnippet,
+            },
+            styles: backup.styles,
+            textContent: backup.textSnippet,
+          },
+        },
+        '*'
+      )
+    }
+
+    setSelectedEl((prev) => {
+      if (!prev) return null
+      return {
+        ...prev,
+        textSnippet: backup.textSnippet ?? prev.textSnippet ?? '',
+        computedStyles: {
+          ...prev.computedStyles,
+          ...backup.styles,
+        } as any,
+      }
+    })
+
+    preAiStylesRef.current = null
+  }, [selectedEl])
+
+  const handleAiSyncCode = useCallback(async (change: { styles?: Record<string, string>; textContent?: string }): Promise<boolean> => {
+    if (!selectedEl) {
+      showToast('Không có phần tử nào đang chọn!', 'err')
+      return false
+    }
+    if (!sourceLoc?.fullPath) {
+      showToast('Chưa xác định được tệp mã nguồn tương ứng của phần tử!', 'err')
+      return false
+    }
+
+    try {
+      const res = await api.inspect.syncCode({
+        fullPath: sourceLoc.fullPath,
+        oldText: selectedEl.textSnippet,
+        newText: change.textContent ?? selectedEl.textSnippet,
+        styles: change.styles || {},
+        tagName: selectedEl.tagName,
+        lineNumber: sourceLoc.lineNumber,
+        projectPath: projectPath || undefined,
+      })
+
+      if (res?.success) {
+        showToast(`Đã đồng bộ code thành công vào ${sourceLoc.filePath}!`, 'ok')
+        preAiStylesRef.current = null
+        return true
+      } else {
+        showToast(`Lỗi khi lưu mã nguồn: ${res?.error || 'Không xác định'}`, 'err')
+        return false
+      }
+    } catch (err) {
+      showToast(`Không thể lưu vào tệp mã nguồn: ${(err as Error).message}`, 'err')
+      return false
+    }
+  }, [selectedEl, sourceLoc, projectPath, showToast])
 
   // ─── HỘP CÔNG CỤ: CẦU NỐI DOM ↔ MÃ NGUỒN ───
   const sendToolboxMessage = useCallback(
@@ -4956,6 +5937,7 @@ const CanvasArea = ({
     return () => {
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
+      setSmartGuides([])
     }
   }, [isResizingSidebar])
 
@@ -5046,6 +6028,180 @@ const CanvasArea = ({
     navigator.clipboard.writeText(selectedEl.className)
     showToast('Đã sao chép danh sách class!')
   }
+
+  // D2-11 — State Switcher: Giả lập trạng thái tương tác (:hover, :focus, :active, :disabled)
+  const handleTogglePseudoState = useCallback((targetState: PseudoStateKey) => {
+    if (!selectedEl) return
+    const win = iframeRef.current?.contentWindow
+    const doc = win?.document || iframeRef.current?.contentDocument
+    if (!doc) return
+
+    const el = (selectedEl.uid ? doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`) : null) as HTMLElement | null
+      || (selectedEl.selector ? doc.querySelector(selectedEl.selector) : null) as HTMLElement | null
+
+    // 1. Nếu đang có snapshot trước đó, khôi phục lại phần tử trước
+    if (pseudoSnapshotRef.current && el) {
+      restoreElementFromPseudoState(el, pseudoSnapshotRef.current)
+    }
+
+    // 2. Nếu bấm lại chính state đang bật hoặc bấm 'default' -> trở về Normal
+    if (targetState === 'default' || targetState === activePseudoState) {
+      if (pseudoSnapshotRef.current) {
+        setSelectedEl((prev) =>
+          prev ? { ...prev, computedStyles: { ...prev.computedStyles, ...pseudoSnapshotRef.current!.originalStyles } } : prev
+        )
+        pseudoSnapshotRef.current = null
+      }
+      setActivePseudoState('default')
+      return
+    }
+
+    if (!el) return
+
+    // 3. Lưu snapshot trước khi áp dụng pseudo state mới
+    const snapshot: PseudoSnapshot = pseudoSnapshotRef.current || {
+      uid: selectedEl.uid,
+      selector: selectedEl.selector,
+      inlineCssText: el.style.cssText,
+      originalStyles: { ...selectedEl.computedStyles },
+      hadDisabledAttr: el.hasAttribute('disabled'),
+    }
+    pseudoSnapshotRef.current = snapshot
+
+    // 4. Trích xuất CSS rules tương ứng với pseudo state
+    const pseudoStyles = extractPseudoStyles(doc, el, targetState)
+
+    // 5. Áp dụng lên DOM phần tử
+    applyPseudoStateToElement(el, targetState, pseudoStyles)
+
+    // 6. Cập nhật state & computedStyles để Inspector hiển thị đúng
+    setActivePseudoState(targetState)
+    setSelectedEl((prev) =>
+      prev ? { ...prev, computedStyles: { ...prev.computedStyles, ...pseudoStyles } } : prev
+    )
+  }, [selectedEl, activePseudoState])
+
+  // Tự động hoàn nguyên trạng thái khi bỏ chọn hoặc đổi sang phần tử khác
+  useEffect(() => {
+    const currentUid = selectedEl?.uid || selectedEl?.domPath
+    if (lastSelectedUidRef.current !== currentUid) {
+      if (pseudoSnapshotRef.current) {
+        try {
+          const doc = iframeRef.current?.contentDocument
+          if (doc) {
+            const el = (pseudoSnapshotRef.current.uid
+              ? doc.querySelector(`[data-pm-uid="${pseudoSnapshotRef.current.uid}"]`)
+              : null) as HTMLElement | null
+              || (pseudoSnapshotRef.current.selector
+                ? doc.querySelector(pseudoSnapshotRef.current.selector)
+                : null) as HTMLElement | null
+            if (el) {
+              restoreElementFromPseudoState(el, pseudoSnapshotRef.current)
+            }
+          }
+        } catch { }
+        pseudoSnapshotRef.current = null
+        setActivePseudoState('default')
+      }
+      lastSelectedUidRef.current = currentUid
+    }
+  }, [selectedEl?.uid, selectedEl?.domPath])
+
+  // Hoàn nguyên trạng thái khi chuyển route hoặc reload iframe
+  useEffect(() => {
+    if (pseudoSnapshotRef.current) {
+      try {
+        const doc = iframeRef.current?.contentDocument
+        if (doc) {
+          const el = (pseudoSnapshotRef.current.uid
+            ? doc.querySelector(`[data-pm-uid="${pseudoSnapshotRef.current.uid}"]`)
+            : null) as HTMLElement | null
+          if (el) {
+            restoreElementFromPseudoState(el, pseudoSnapshotRef.current)
+          }
+        }
+      } catch { }
+      pseudoSnapshotRef.current = null
+    }
+    setActivePseudoState('default')
+  }, [currentRoute, reloadToken])
+
+  // D2-12 — Lưu màu hút được thành Design Token của dự án
+  const handleSaveColorToken = useCallback(
+    async (name: string, value: string) => {
+      if (!projectPath) {
+        showToast('Cần mở dự án để lưu Design Token', 'err')
+        return
+      }
+      const currentTokens: DesignTokens = projectTokens || {
+        colors: [],
+        spacing: [],
+        typography: [],
+        radius: [],
+        breakpoints: [],
+      }
+      const newColorToken: ColorToken = {
+        id: 'c_picked_' + Math.random().toString(36).slice(2, 9),
+        name: name.trim(),
+        value: value.trim(),
+        category: 'brand',
+      }
+      const updatedTokens: DesignTokens = {
+        ...currentTokens,
+        colors: [...(currentTokens.colors || []), newColorToken],
+      }
+
+      try {
+        if (api?.tokens?.save) {
+          await api.tokens.save({ projectPath, tokens: updatedTokens })
+        }
+        setProjectTokens(updatedTokens)
+        showToast(`Đã lưu token màu "${name}" thành công!`, 'ok')
+      } catch {
+        showToast('Lỗi khi lưu Design Token vào tệp dự án', 'err')
+      }
+    },
+    [projectPath, projectTokens, showToast]
+  )
+
+  // D2-12 — Hút màu trực tiếp qua Eyedropper API
+  const handlePickColor = useCallback(
+    async (targetProperty?: 'color' | 'backgroundColor' | 'borderColor') => {
+      setIsPickingColor(true)
+      setEyedropperError(null)
+      try {
+        const res = await pickColorWithEyeDropper()
+        if (!res) {
+          // Người dùng nhấn Esc hoặc click hủy
+          return
+        }
+
+        if (targetProperty && selectedEl) {
+          // Nếu gọi từ nút hút màu cạnh thuộc tính trong Inspector
+          handleApplyLiveChange(
+            { [targetProperty]: res.hex },
+            undefined,
+            { description: `Hút màu ${res.hex} vào ${targetProperty}` }
+          )
+          showToast(`Đã áp dụng màu ${res.hex.toUpperCase()} vào ${targetProperty}!`, 'ok')
+        } else {
+          // Nếu kích hoạt từ Toolbar hoặc phím tắt E
+          setEyedropperResult(res)
+        }
+      } catch (err: any) {
+        if (err?.name === 'NotAllowedError' || err?.message === 'PERMISSION_DENIED') {
+          setEyedropperError('PERMISSION_DENIED')
+        } else {
+          setEyedropperError('UNSUPPORTED')
+        }
+      } finally {
+        setIsPickingColor(false)
+      }
+    },
+    [selectedEl, handleApplyLiveChange, showToast]
+  )
+
+  handlePickColorRef.current = handlePickColor
 
   // ─── GRID VISUAL EDITOR: trạng thái & thao tác ───
   const isFlexLayout = selectedEl?.computedStyles.display === 'flex'
@@ -5163,7 +6319,7 @@ const CanvasArea = ({
           <button
             className="canvas__tool-btn"
             title="Quay lại giao diện Live (Esc)"
-            onClick={() => setShowReference(false)}
+            onClick={() => toggleReference(false)}
           >
             <Monitor size={13} />
           </button>
@@ -5171,7 +6327,7 @@ const CanvasArea = ({
             className="canvas__tool-btn canvas__tool-btn--danger"
             title="Bỏ ảnh mẫu"
             onClick={() => {
-              setShowReference(false)
+              toggleReference(false)
               onClearReference?.()
             }}
           >
@@ -5181,7 +6337,7 @@ const CanvasArea = ({
 
         <div
           ref={referenceCanvasRef}
-          className={`canvas__reference-canvas ${isReferenceDragging ? 'is-dragging' : ''}`}
+          className={`canvas__reference-canvas ${!canvasGrid ? 'no-grid' : ''} ${isReferenceDragging ? 'is-dragging' : ''}`}
           onWheel={handleReferenceWheel}
           onMouseDown={handleReferenceMouseDown}
           onMouseMove={handleReferenceMouseMove}
@@ -5210,27 +6366,8 @@ const CanvasArea = ({
     )
   }
 
-  const renderFrameContent = () => (
+  const renderInspectOverlays = () => (
     <>
-      {/* Chặng 7 — Overlay so sánh ảnh thiết kế gốc lên canvas */}
-      {overlayImage && overlayVisible && (
-        <div
-          className="canvas__design-overlay"
-          style={{
-            position: 'absolute',
-            inset: 0,
-            backgroundImage: `url(${overlayImage})`,
-            backgroundSize: 'contain',
-            backgroundRepeat: 'no-repeat',
-            backgroundPosition: 'top center',
-            opacity: overlayOpacity / 100,
-            pointerEvents: 'none',
-            zIndex: 35,
-            transition: 'opacity 0.1s ease',
-          }}
-        />
-      )}
-
       {(isPanActive ||
         isPanning ||
         tool === 'rect' ||
@@ -5253,43 +6390,8 @@ const CanvasArea = ({
         />
       )}
 
-      {/* Đường căn thông minh (Smart Guides) khi bật trong Cài đặt Canvas */}
-      {isInspectMode && canvasSettings.smartGuides !== false && selectedEl && (
-        <>
-          <div
-            className="canvas__smart-guide canvas__smart-guide--h"
-            style={{
-              position: 'absolute',
-              top: selectedEl.rect.top,
-              left: 0,
-              right: 0,
-              height: 0,
-              borderTop: '1px dashed rgba(244, 63, 94, 0.55)',
-              pointerEvents: 'none',
-              zIndex: 37,
-            }}
-          />
-          <div
-            className="canvas__smart-guide canvas__smart-guide--v"
-            style={{
-              position: 'absolute',
-              left: selectedEl.rect.left,
-              top: 0,
-              bottom: 0,
-              width: 0,
-              borderLeft: '1px dashed rgba(244, 63, 94, 0.55)',
-              pointerEvents: 'none',
-              zIndex: 37,
-            }}
-          />
-        </>
-      )}
-
-      {/* Khung viền hover phần tử khi soi */}
-      {isInspectMode &&
-        canvasSettings.hoverOutline !== false &&
-        hoverEl &&
-        (!selectedEl || hoverEl.uid !== selectedEl.uid) && (
+      {/* D2-04: Khung viền hover phần tử khi soi (chỉ hiển thị khi hoverOutline bật) */}
+      {isInspectMode && hoverOutline && hoverEl && (!selectedEl || hoverEl.uid !== selectedEl.uid) && (
         <div
           className="canvas__inspect-hover"
           style={{
@@ -5312,6 +6414,189 @@ const CanvasArea = ({
           </span>
         </div>
       )}
+
+      {/* Khung viền phần tử ĐÃ CHỌN (Selection Box) */}
+      {isInspectMode && selectedEl && (
+        <div
+          className="canvas__inspect-selected"
+          style={{
+            top: selectedEl.rect.top,
+            left: selectedEl.rect.left,
+            width: selectedEl.rect.width,
+            height: selectedEl.rect.height,
+          }}
+        >
+          {/* Nút kéo di chuyển vị trí phần tử */}
+          <div
+            className="canvas__inspect-move-bar"
+            style={selectedEl.rect.top < 26 ? { top: 2, right: 2 } : undefined}
+            onMouseDown={handleStartElementMove}
+            title="Bấm giữ và kéo để di chuyển vị trí phần tử"
+          >
+            <Move size={12} strokeWidth={2.4} />
+          </div>
+
+          {/* D2-03: Nút mở AI Sidecar trên góc khung viền chọn */}
+          <button
+            type="button"
+            className={`canvas__inspect-ai-btn ${isSidecarOpen ? 'active' : ''}`}
+            style={selectedEl.rect.top < 26 ? { top: 2, right: 28 } : undefined}
+            onClick={(e) => {
+              e.stopPropagation()
+              setIsSidecarOpen((open) => !open)
+            }}
+            title={
+              isSidecarOpen
+                ? 'Đóng trợ lý AI (Esc)'
+                : 'Nhờ AI sửa phần tử này (Ctrl+K hoặc Shift+A)'
+            }
+          >
+            <Sparkles size={11} />
+            <span>AI</span>
+          </button>
+
+          {/* D2-11: Nút bật/tắt nhanh trạng thái :hover ngay trên khung viền chọn */}
+          <button
+            type="button"
+            className={`canvas__inspect-state-btn ${activePseudoState !== 'default' ? 'is-active' : ''}`}
+            style={selectedEl.rect.top < 26 ? { top: 2, right: 62 } : undefined}
+            onClick={(e) => {
+              e.stopPropagation()
+              handleTogglePseudoState(activePseudoState === 'hover' ? 'default' : 'hover')
+            }}
+            title={activePseudoState !== 'default' ? `Đang giả lập :${activePseudoState} (Bấm để về Normal)` : 'Bật giả lập :hover'}
+          >
+            <span>{activePseudoState !== 'default' ? `:${activePseudoState}` : ':hov'}</span>
+          </button>
+
+          <span
+            className="canvas__inspect-selected-tag"
+            style={
+              selectedEl.rect.top < 24
+                ? { top: 2, left: 2, borderRadius: 3, boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }
+                : undefined
+            }
+          >
+            {selectedEl.tagName}
+            {selectedEl.id ? `#${selectedEl.id}` : ''}
+          </span>
+          <span className="canvas__inspect-selected-size">
+            {Math.round(selectedEl.rect.width)} × {Math.round(selectedEl.rect.height)}
+          </span>
+
+          {RESIZE_HANDLES.map((h) => (
+            <span
+              key={h.key}
+              className={`canvas__inspect-handle ${h.key}`}
+              onMouseDown={(e) => handleStartElementResize(e, h.key)}
+              title={`Kéo để thay đổi kích thước (${h.label})`}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* D2-03: Component AI Sidecar gắn vào phần tử đang chọn */}
+      {isInspectMode && isSidecarOpen && selectedEl && (
+        <AISidecar
+          x={sidecarPos.x}
+          y={sidecarPos.y}
+          label={`<${selectedEl.tagName.toLowerCase()}${selectedEl.id ? `#${selectedEl.id}` : ''}>`}
+          detail={
+            sourceLoc
+              ? `${sourceLoc.filePath}:${sourceLoc.lineNumber}`
+              : selectedEl.className
+              ? `.${selectedEl.className.split(' ').filter(Boolean).slice(0, 3).join('.')}`
+              : selectedEl.selector
+          }
+          projectId={projectId}
+          projectPath={projectPath}
+          projectName={projectName}
+          currentRoute={currentRoute}
+          selectedEl={selectedEl}
+          sourceLoc={sourceLoc}
+          initialExpanded={true}
+          onClose={() => setIsSidecarOpen(false)}
+          onOpenPanel={() => onOpenAIPanel?.()}
+          onShowToast={(kind, text) => showToast(text, kind === 'err' ? 'err' : kind === 'ok' ? 'ok' : 'info')}
+          onPreview={handleAiPreview}
+          onUndo={handleAiUndo}
+          onSyncCode={handleAiSyncCode}
+        />
+      )}
+
+      {/* D2-07: Smart guides và snapping khi kéo Move / Resize */}
+      {isInspectMode && smartGuides.length > 0 && (
+        <SmartGuidesOverlay guides={smartGuides} />
+      )}
+    </>
+  )
+
+  const renderFrameContent = () => (
+    <>
+      {/* Chặng 7 & D2-01 — Split slider so sánh Live với ảnh mẫu */}
+      {effectiveIsSplitCompare && (referenceAsset?.dataUrl || effectiveOverlayImage) ? (
+        <CanvasSplitSlider
+          imageSrc={referenceAsset?.dataUrl || effectiveOverlayImage!}
+          imageName={referenceAsset?.name || 'Ảnh thiết kế'}
+          splitPosition={effectiveSplitPosition}
+          onSplitChange={updateSplitPosition}
+          onClose={() => setSplitCompareState(false)}
+        />
+      ) : (
+        effectiveOverlayImage && effectiveOverlayVisible && (
+          <div
+            className="canvas__design-overlay"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              backgroundImage: `url(${effectiveOverlayImage})`,
+              backgroundSize: 'contain',
+              backgroundRepeat: 'no-repeat',
+              backgroundPosition: 'top center',
+              opacity: effectiveOverlayOpacity / 100,
+              pointerEvents: 'none',
+              zIndex: 35,
+              transition: 'opacity 0.1s ease',
+            }}
+          />
+        )
+      )}
+
+      {(isPanActive || isPanning) && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            zIndex: 50,
+            cursor: isPanning ? 'grabbing' : 'grab',
+          }}
+        />
+      )}
+
+                {/* D2-04: Khung viền hover phần tử khi soi (chỉ hiển thị khi hoverOutline bật) */}
+                {isInspectMode && hoverOutline && hoverEl && (!selectedEl || hoverEl.uid !== selectedEl.uid) && (
+                  <div
+                    className="canvas__inspect-hover"
+                    style={{
+                      top: hoverEl.rect.top,
+                      left: hoverEl.rect.left,
+                      width: hoverEl.rect.width,
+                      height: hoverEl.rect.height,
+                    }}
+                  >
+                    <span
+                      className="canvas__inspect-hover-tag"
+                      style={
+                        hoverEl.rect.top < 24
+                          ? { top: 2, left: 2, borderRadius: 3, boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }
+                          : undefined
+                      }
+                    >
+                      {hoverEl.tagName}
+                      {hoverEl.className ? `.${hoverEl.className.split(/\s+/)[0]}` : ''} · {Math.round(hoverEl.rect.width)} × {Math.round(hoverEl.rect.height)}
+                    </span>
+                  </div>
+                )}
 
       {/* Khung viền chỉ báo Khung cha (Chỉ hiển thị khi đang kéo chuột di chuyển để định hướng) */}
       {isInspectMode && isMovingEl && selectedEl && selectedEl.parent && (
@@ -5525,20 +6810,53 @@ const CanvasArea = ({
               <Move size={12} strokeWidth={2.4} />
             </div>
 
-            <span
-              className="canvas__inspect-selected-tag"
-              style={
-                selectedEl.rect.top < 24
-                  ? { top: 2, left: 2, borderRadius: 3, boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }
-                  : undefined
-              }
-            >
-              {selectedEl.tagName}
-              {selectedEl.id ? `#${selectedEl.id}` : ''}
-            </span>
-            <span className="canvas__inspect-selected-size">
-              {Math.round(selectedEl.rect.width)} × {Math.round(selectedEl.rect.height)}
-            </span>
+                      {/* D2-03: Nút mở AI Sidecar trên góc khung viền chọn */}
+                      <button
+                        type="button"
+                        className={`canvas__inspect-ai-btn ${isSidecarOpen ? 'active' : ''}`}
+                        style={selectedEl.rect.top < 26 ? { top: 2, right: 28 } : undefined}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setIsSidecarOpen((open) => !open)
+                        }}
+                        title={
+                          isSidecarOpen
+                            ? 'Đóng trợ lý AI (Esc)'
+                            : 'Nhờ AI sửa phần tử này (Ctrl+K hoặc Shift+A)'
+                        }
+                      >
+                        <Sparkles size={11} />
+                        <span>AI</span>
+                      </button>
+
+                      {/* D2-11: Nút bật/tắt nhanh trạng thái :hover ngay trên khung viền chọn */}
+                      <button
+                        type="button"
+                        className={`canvas__inspect-state-btn ${activePseudoState !== 'default' ? 'is-active' : ''}`}
+                        style={selectedEl.rect.top < 26 ? { top: 2, right: 62 } : undefined}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handleTogglePseudoState(activePseudoState === 'hover' ? 'default' : 'hover')
+                        }}
+                        title={activePseudoState !== 'default' ? `Đang giả lập :${activePseudoState} (Bấm để về Normal)` : 'Bật giả lập :hover'}
+                      >
+                        <span>{activePseudoState !== 'default' ? `:${activePseudoState}` : ':hov'}</span>
+                      </button>
+
+                      <span
+                        className="canvas__inspect-selected-tag"
+                        style={
+                          selectedEl.rect.top < 24
+                            ? { top: 2, left: 2, borderRadius: 3, boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }
+                            : undefined
+                        }
+                      >
+                        {selectedEl.tagName}
+                        {selectedEl.id ? `#${selectedEl.id}` : ''}
+                      </span>
+                      <span className="canvas__inspect-selected-size">
+                        {Math.round(selectedEl.rect.width)} × {Math.round(selectedEl.rect.height)}
+                      </span>
 
             {RESIZE_HANDLES.map((h) => (
               <span
@@ -5551,6 +6869,40 @@ const CanvasArea = ({
           </div>
         )
       })()}
+
+      {/* D2-03: Component AI Sidecar gắn vào phần tử đang chọn */}
+      {isInspectMode && isSidecarOpen && selectedEl && (
+        <AISidecar
+          x={sidecarPos.x}
+          y={sidecarPos.y}
+          label={`<${selectedEl.tagName.toLowerCase()}${selectedEl.id ? `#${selectedEl.id}` : ''}>`}
+          detail={
+            sourceLoc
+              ? `${sourceLoc.filePath}:${sourceLoc.lineNumber}`
+              : selectedEl.className
+              ? `.${selectedEl.className.split(' ').filter(Boolean).slice(0, 3).join('.')}`
+              : selectedEl.selector
+          }
+          projectId={projectId}
+          projectPath={projectPath}
+          projectName={projectName}
+          currentRoute={currentRoute}
+          selectedEl={selectedEl}
+          sourceLoc={sourceLoc}
+          initialExpanded={true}
+          onClose={() => setIsSidecarOpen(false)}
+          onOpenPanel={() => onOpenAIPanel?.()}
+          onShowToast={(kind, text) => showToast(text, kind === 'err' ? 'err' : kind === 'ok' ? 'ok' : 'info')}
+          onPreview={handleAiPreview}
+          onUndo={handleAiUndo}
+          onSyncCode={handleAiSyncCode}
+        />
+      )}
+
+      {/* D2-07: Smart guides và snapping khi kéo Move / Resize */}
+      {isInspectMode && smartGuides.length > 0 && (
+        <SmartGuidesOverlay guides={smartGuides} />
+      )}
 
       {error ? (
         <div style={{ height: '100%', overflowY: 'auto' }}>
@@ -5660,7 +7012,6 @@ const CanvasArea = ({
           }}
           onLoad={() => {
             if (iframeLoadedOnceRef.current) {
-              // Iframe vừa tải lại tài liệu → uid cũ không còn giá trị.
               docEpochRef.current += 1
               editorBuffer.setDocumentEpoch(docEpochRef.current)
               setSelectedEl(null)
@@ -5674,7 +7025,6 @@ const CanvasArea = ({
                 const href = win.location.href
                 const pathname = win.location.pathname || '/'
                 if (href && href.startsWith('chrome-error://')) {
-                  // Máy chủ vừa khởi động lại khi lưu tệp → đợi kết nối sẵn sàng rồi tự nạp lại
                   if (running) {
                     setIsServerReady(false)
                     window.setTimeout(() => {
@@ -5764,6 +7114,25 @@ const CanvasArea = ({
             </button>
           )}
         </div>
+      )}
+
+      {/* D2-15: Lớp hiển thị Ghim phản hồi / Ghi chú (Chỉ hiển thị khi dự án đang chạy) */}
+      {running && isServerReady && (
+        <AnnotationOverlay
+          annotations={annotations}
+          currentRoute={livePathname || currentRoute || '/'}
+          isAnnotateMode={isAnnotateMode}
+          showResolved={showResolvedAnnotations}
+          activePinId={activeAnnotationPinId}
+          onSelectPin={setActiveAnnotationPinId}
+          onCreatePin={handleCreateAnnotation}
+          onUpdatePin={handleUpdateAnnotation}
+          onToggleResolve={handleToggleResolveAnnotation}
+          onDeletePin={handleDeleteAnnotation}
+          containerRef={frameContentRef}
+          iframeRef={iframeRef}
+          stageRef={stageRef}
+        />
       )}
 
       {/* Các thẻ Ghi chú gắn trực tiếp lên toạ độ trang web hiện tại (chỉ hiển thị đúng trang đã ghim) */}
@@ -5898,15 +7267,70 @@ const CanvasArea = ({
       )}
 
       {/* Lớp Drag Shield toàn màn hình */}
-      {(resizingEl || isResizingSidebar || isMovingEl) && (
+      {(resizingEl || isResizingSidebar || isMovingEl || isProtoDragging) && (
         <div
           style={{
             position: 'fixed',
             inset: 0,
             zIndex: 9999,
-            cursor: isMovingEl ? 'move' : resizingEl ? `${resizingEl.handle}-resize` : 'col-resize',
+            cursor: isProtoDragging ? 'grabbing' : isMovingEl ? 'move' : resizingEl ? `${resizingEl.handle}-resize` : 'col-resize',
           }}
         />
+      )}
+
+      {/* D2-20: Floating draggable indicator khi ở chế độ Mô phỏng Prototype (kéo thả toàn màn hình) */}
+      {isPrototypeMode && (
+        <div
+          ref={protoIndicatorRef}
+          className={`pm-proto-active-indicator ${isProtoDragging ? 'is-dragging' : ''}`}
+          style={
+            protoIndicatorPos
+              ? {
+                  position: 'fixed',
+                  left: protoIndicatorPos.x,
+                  top: protoIndicatorPos.y,
+                  transform: 'none',
+                }
+              : {
+                  position: 'fixed',
+                  bottom: 32,
+                  left: '50%',
+                  transform: 'translateX(-50%)',
+                }
+          }
+          onMouseDown={handleProtoIndicatorMouseDown}
+          title="Nhấn giữ và kéo để di chuyển bảng điều khiển này đến bất kỳ vị trí nào"
+        >
+          <div className="pm-proto-drag-handle" title="Kéo để di chuyển">
+            <GripVertical size={13} />
+          </div>
+          <button
+            type="button"
+            className="pm-proto-active-pill-btn"
+            onClick={togglePrototypeMode}
+            title="Đang bật Mô phỏng Prototype — Bấm vào đây để Tắt mô phỏng"
+          >
+            <Play size={11} fill="currentColor" />
+            <span>Chế độ Prototype (Đang chạy mô phỏng)</span>
+          </button>
+          <button
+            type="button"
+            className="pm-proto-active-reset-btn"
+            onClick={handleResetPrototypeState}
+            title="Reset trạng thái về ban đầu"
+          >
+            <RotateCcw size={11} />
+            <span>Reset trạng thái</span>
+          </button>
+          <button
+            type="button"
+            className="pm-proto-active-close-btn"
+            onClick={togglePrototypeMode}
+            title="Thoát chế độ mô phỏng Prototype"
+          >
+            <X size={12} />
+          </button>
+        </div>
       )}
 
       {/* ═══════════════════════════════════════════════
@@ -5997,12 +7421,121 @@ const CanvasArea = ({
               </button>
             ))}
 
+            {/* D2-12: Nút Ống hút màu (Eyedropper) */}
+            <button
+              className={`canvas__seg-btn icon-only ${isPickingColor || eyedropperResult ? 'active' : ''}`}
+              onClick={() => handlePickColor()}
+              title="Ống hút màu trên Canvas (Phím tắt: E)"
+            >
+              <Pipette size={13} />
+            </button>
+
+            {/* D2-15: Nút Ghim phản hồi / Ghi chú (Annotation pins) */}
+            <button
+              className={`canvas__seg-btn ${isAnnotateMode ? 'active accent' : ''}`}
+              onClick={() => {
+                if (!running || !isServerReady) {
+                  showToast('Vui lòng khởi chạy dự án (F5) để sử dụng tính năng Ghim ghi chú', 'warn')
+                  return
+                }
+                const next = !isAnnotateMode
+                setIsAnnotateMode(next)
+                if (next) {
+                  setIsInspectMode(false)
+                }
+                showToast(
+                  next ? 'Đã bật chế độ Ghim ghi chú (Click Canvas để đặt ghim)' : 'Đã tắt chế độ Ghim ghi chú',
+                  next ? 'ok' : 'info',
+                  'Phím C'
+                )
+              }}
+              title="Ghim phản hồi / Ghi chú trên Canvas (Phím tắt: C)"
+              style={{
+                height: 24,
+                padding: '0 8px',
+                gap: 5,
+                borderRadius: 6,
+                fontWeight: 650,
+                background: isAnnotateMode ? '#8b5cf6' : 'var(--panel-2)',
+                color: isAnnotateMode ? '#ffffff' : 'var(--text)',
+                border: '1px solid var(--line)',
+                display: 'inline-flex',
+                alignItems: 'center',
+              }}
+            >
+              <MessageSquarePlus size={13} />
+              {annotations.length > 0 && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    background: isAnnotateMode ? '#ffffff' : '#8b5cf6',
+                    color: isAnnotateMode ? '#8b5cf6' : '#ffffff',
+                    borderRadius: 8,
+                    padding: '0 5px',
+                    fontWeight: 700,
+                  }}
+                >
+                  {annotations.filter((p) => !p.resolved).length}
+                </span>
+              )}
+            </button>
+
+            {annotations.length > 0 && (
+              <button
+                className={`canvas__seg-btn icon-only ${showResolvedAnnotations ? 'active' : ''}`}
+                onClick={() => setShowResolvedAnnotations((v) => !v)}
+                title={showResolvedAnnotations ? 'Đang hiện cả ghi chú đã xử lý (Bấm để ẩn)' : 'Đang ẩn ghi chú đã xử lý (Bấm để hiện)'}
+              >
+                <CheckCircle2 size={12} />
+              </button>
+            )}
+
             <button
               className={`canvas__seg-btn icon-only ${isPageFlowOpen ? 'active' : ''}`}
               onClick={() => setIsPageFlowOpen((open) => !open)}
               title={isPageFlowOpen ? 'Đóng không gian Đa màn hình liên kết' : 'Không gian Đa màn hình liên kết (Multi-Page Canvas)'}
             >
               <Network size={13} />
+            </button>
+
+            {/* D2-16: Nút Xuất ảnh PNG */}
+            <button
+              className={`canvas__seg-btn icon-only ${isExportPngModalOpen ? 'active' : ''}`}
+              onClick={() => setIsExportPngModalOpen(true)}
+              title="Xuất ảnh PNG sắc nét (Chụp Viewport, Toàn bộ trang hoặc Phần tử)"
+            >
+              <Camera size={13} />
+            </button>
+
+            {/* D2-17: Nút Xuất PDF */}
+            <button
+              className={`canvas__seg-btn icon-only ${isExportPdfModalOpen ? 'active' : ''}`}
+              onClick={() => setIsExportPdfModalOpen(true)}
+              title="Xuất giao diện ra file PDF (Khổ giấy A4, A3, Letter)"
+            >
+              <FileText size={13} />
+            </button>
+
+            {/* D2-20: Nút Mô phỏng Prototype */}
+            <button
+              className={`canvas__seg-btn icon-only ${isPrototypeMode ? 'active' : ''}`}
+              style={
+                isPrototypeMode
+                  ? {
+                      background: 'rgba(168, 85, 247, 0.25)',
+                      borderColor: '#a855f7',
+                      color: '#d8b4fe',
+                    }
+                  : undefined
+              }
+              onClick={togglePrototypeMode}
+              title={
+                isPrototypeMode
+                  ? 'Đang bật Mô phỏng Prototype (Bấm để tắt)'
+                  : 'Bật chế độ Mô phỏng Prototype (Test luồng tương tác)'
+              }
+            >
+              <Workflow size={13} />
             </button>
           </div>
 
@@ -6029,96 +7562,6 @@ const CanvasArea = ({
                 <span>{v.label}</span>
               </button>
             ))}
-          </div>
-
-          <div className="canvas__tools-spacer" />
-
-          {/* Nhóm 3: Overlay So sánh Thiết kế (Chặng 7) */}
-          <div className="canvas__seg" style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-            <input
-              type="file"
-              ref={overlayFileInputRef}
-              accept="image/*"
-              style={{ display: 'none' }}
-              onChange={handleOverlayFileSelect}
-            />
-            <button
-              className={`canvas__seg-btn ${overlayImage && overlayVisible ? 'active' : ''}`}
-              onClick={() => {
-                if (!overlayImage) {
-                  overlayFileInputRef.current?.click()
-                } else {
-                  setOverlayVisible((v) => !v)
-                }
-              }}
-              title={
-                overlayImage
-                  ? overlayVisible
-                    ? 'Ẩn ảnh thiết kế overlay (Click để ẩn/hiện)'
-                    : 'Hiện ảnh thiết kế overlay'
-                  : 'Tải ảnh thiết kế lên để so sánh overlay trực tiếp trên canvas'
-              }
-            >
-              <Layers size={12} />
-              <span>Overlay{overlayImage ? (overlayVisible ? ` ${overlayOpacity}%` : ' (Tắt)') : ''}</span>
-            </button>
-            {overlayImage && overlayVisible && (
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '0 4px' }}>
-                <input
-                  type="range"
-                  min="0"
-                  max="100"
-                  value={overlayOpacity}
-                  onChange={(e) => setOverlayOpacity(Number(e.target.value))}
-                  style={{ width: 64, accentColor: 'var(--accent)', cursor: 'pointer', height: 4 }}
-                  title={`Độ mờ đục: ${overlayOpacity}% (Kéo để so sánh trước/sau)`}
-                />
-              </div>
-            )}
-            {overlayImage && (
-              <>
-                <button
-                  className="canvas__tool-btn"
-                  title="Chọn ảnh thiết kế khác"
-                  onClick={() => overlayFileInputRef.current?.click()}
-                  style={{ width: 22, height: 22 }}
-                >
-                  <SlidersHorizontal size={11} />
-                </button>
-                <button
-                  className="canvas__tool-btn"
-                  title="Xoá ảnh overlay thiết kế"
-                  onClick={handleClearOverlay}
-                  style={{ width: 22, height: 22, color: 'var(--text-3)' }}
-                >
-                  <X size={11} />
-                </button>
-              </>
-            )}
-            <button
-              className={`canvas__tool-btn ${showReference ? 'active' : ''}`}
-              style={{ width: 'auto', padding: '0 8px', gap: 4, display: 'inline-flex' }}
-              title={
-                referenceAsset
-                  ? showReference
-                    ? 'Quay lại giao diện Live'
-                    : `Xem ảnh mẫu: ${referenceAsset.name}`
-                  : 'Chọn ảnh mẫu trong tab Assets'
-              }
-              onClick={() => {
-                if (!referenceAsset) {
-                  onOpenAssets?.()
-                  return
-                }
-                setShowReference((open) => !open)
-              }}
-            >
-              <ImageIcon
-                size={13}
-                style={{ color: referenceAsset ? 'var(--accent, #6d5df5)' : undefined }}
-              />
-              <span style={{ fontSize: 11, fontWeight: 600 }}>Ảnh mẫu</span>
-            </button>
           </div>
 
           <div className="canvas__tools-spacer" />
@@ -6214,7 +7657,7 @@ const CanvasArea = ({
       <div className="canvas__body">
         {/* SÂN KHẤU VÔ CỰC (Bên trái) */}
         <div
-          className={`canvas__stage tool-${tool} ${isPanning ? 'is-panning' : ''}`}
+          className={`canvas__stage ${!canvasGrid ? 'no-grid' : ''} tool-${tool} ${isPanning ? 'is-panning' : ''}`}
           ref={stageRef}
           onWheel={handleWheel}
           onMouseDown={handleMouseDown}
@@ -6246,54 +7689,73 @@ const CanvasArea = ({
                 }
             }
           >
-            <div
-              className={viewport === 'responsive' ? undefined : 'canvas__frame-wrap'}
-              style={viewport === 'responsive' ? { width: '100%', height: '100%' } : { width: currentVp.w }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              {viewport !== 'responsive' ? (
-                <div key="frame-bar" className="canvas__frame-bar">
-                  <div className="canvas__frame-dots">
-                    <span className="dot red" />
-                    <span className="dot yellow" />
-                    <span className="dot green" />
-                  </div>
-                  <span className="canvas__frame-url" title={currentLiveUrl || url || ''}>
-                    {(currentLiveUrl || url) ? (currentLiveUrl || url)!.replace(/^https?:\/\//, '') : 'localhost:Chưa khởi động'}
-                  </span>
-                  <span className="canvas__frame-size">
-                    {currentVp.w} × {currentVp.h}
-                  </span>
-                </div>
-              ) : null}
-
+            {viewport === 'multi' ? (
+              <MultiViewportStage
+                safeCanvasUrl={safeCanvasUrl}
+                projectName={projectName}
+                running={running}
+                isServerReady={isServerReady}
+                globalIframeKey={iframeKey}
+                activeFrame={multiActiveFrame}
+                onSelectActiveFrame={setMultiActiveFrame}
+                onFocusSingle={(vp) => {
+                  setViewport(vp)
+                  zoomToFit(VIEWPORTS.find((v) => v.key === vp))
+                }}
+                primaryIframeRef={iframeRef}
+                renderPrimaryOverlays={renderInspectOverlays}
+              />
+            ) : (
               <div
-                key="canvas-frame-content"
-                className={
-                  viewport === 'responsive'
-                    ? 'canvas__frame-content canvas__frame-content--responsive'
-                    : 'canvas__frame-content'
-                }
-                style={{
-                  width: viewport === 'responsive' ? '100%' : undefined,
-                  height: viewport === 'responsive' ? '100%' : currentVp.h,
-                  position: 'relative',
-                  overflow: 'hidden',
-                }}
-                onDragOver={(e) => {
-                  if (toolboxDrag.current()) {
-                    e.preventDefault()
-                    e.dataTransfer.dropEffect = 'copy'
-                  }
-                }}
+                className={viewport === 'responsive' ? undefined : 'canvas__frame-wrap'}
+                style={viewport === 'responsive' ? { width: '100%', height: '100%' } : { width: currentVp.w }}
+                onClick={(e) => e.stopPropagation()}
               >
-                {renderFrameContent()}
+                {viewport !== 'responsive' ? (
+                  <div key="frame-bar" className="canvas__frame-bar">
+                    <div className="canvas__frame-dots">
+                      <span className="dot red" />
+                      <span className="dot yellow" />
+                      <span className="dot green" />
+                    </div>
+                    <span className="canvas__frame-url" title={currentLiveUrl || url || ''}>
+                      {(currentLiveUrl || url) ? (currentLiveUrl || url)!.replace(/^https?:\/\//, '') : 'localhost:Chưa khởi động'}
+                    </span>
+                    <span className="canvas__frame-size">
+                      {currentVp.w} × {currentVp.h}
+                    </span>
+                  </div>
+                ) : null}
+
+                <div
+                  ref={frameContentRef}
+                  key="canvas-frame-content"
+                  className={
+                    viewport === 'responsive'
+                      ? 'canvas__frame-content canvas__frame-content--responsive'
+                      : 'canvas__frame-content'
+                  }
+                  style={{
+                    width: viewport === 'responsive' ? '100%' : undefined,
+                    height: viewport === 'responsive' ? '100%' : currentVp.h,
+                    position: 'relative',
+                    overflow: 'hidden',
+                  }}
+                  onDragOver={(e) => {
+                    if (toolboxDrag.current()) {
+                      e.preventDefault()
+                      e.dataTransfer.dropEffect = 'copy'
+                    }
+                  }}
+                >
+                  {renderFrameContent()}
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           {/* Lớp xem ảnh mẫu phủ kín stage nhưng KHÔNG unmount iframe Live bên dưới. */}
-          {!isPageFlowOpen && showReference && referenceAsset && renderReferenceView()}
+          {!isPageFlowOpen && effectiveShowReference && referenceAsset && renderReferenceView()}
 
           {/* Khung xem trước khi đang kéo vẽ Hình chữ nhật (R) hoặc Văn bản (T) */}
           {toolDraw && (toolDraw.tool === 'rect' || toolDraw.tool === 'text') && (
@@ -7191,6 +8653,16 @@ const CanvasArea = ({
                 <SlidersHorizontal size={12} />
                 <span>Thuộc tính</span>
               </button>
+              <button
+                className={`canvas__inspector-tab-btn ${inspectorTab === 'proto' ? 'active' : ''}`}
+                onClick={() => setInspectorTab('proto')}
+              >
+                <Workflow size={12} />
+                <span>
+                  Prototype
+                  {prototypeInteractions.length > 0 ? ` (${prototypeInteractions.length})` : ''}
+                </span>
+              </button>
             </div>
 
             {selectedEl ? (
@@ -7211,6 +8683,29 @@ const CanvasArea = ({
                           <span style={{ fontSize: 11, color: '#a78bfa', fontFamily: 'monospace' }}>
                             {selectedEl.computedStyles.width} × {selectedEl.computedStyles.height}
                           </span>
+                          <button
+                            type="button"
+                            className="pm-ibtn"
+                            style={{
+                              marginLeft: 'auto',
+                              height: 22,
+                              fontSize: 11,
+                              padding: '0 7px',
+                              width: 'auto',
+                              gap: 4,
+                              display: 'inline-flex',
+                              background: 'linear-gradient(135deg, rgba(99,102,241,0.25) 0%, rgba(168,85,247,0.25) 100%)',
+                              border: '1px solid rgba(168,85,247,0.4)',
+                              borderRadius: 4,
+                              color: '#c4b5fd',
+                              fontWeight: 600,
+                            }}
+                            onClick={() => setIsSidecarOpen((open) => !open)}
+                            title="Mở AI Sidecar cho phần tử này (Ctrl+K hoặc Shift+A)"
+                          >
+                            <Sparkles size={11} style={{ color: '#fde047' }} />
+                            <span>AI Sửa</span>
+                          </button>
                         </div>
 
                         {/* Phân cấp DOM Path */}
@@ -7267,6 +8762,7 @@ const CanvasArea = ({
                                   fontSize: 10.5,
                                   color: '#cbd5e1',
                                   fontFamily: 'monospace',
+                                  lineHeight: 1.2,
                                 }}
                               >
                                 .{cls}
@@ -7278,6 +8774,31 @@ const CanvasArea = ({
                             Không có class CSS riêng
                           </span>
                         )}
+
+                        {/* D2-11 — State Switcher (Giả lập trạng thái tương tác) */}
+                        <div className="canvas__inspector-state-switcher">
+                          <div className="canvas__inspector-state-label">
+                            <span>Giả lập trạng thái:</span>
+                            {activePseudoState !== 'default' && (
+                              <span className="canvas__inspector-state-badge">
+                                Active: :{activePseudoState}
+                              </span>
+                            )}
+                          </div>
+                          <div className="canvas__inspector-state-btns">
+                            {PSEUDO_STATES.map((s) => (
+                              <button
+                                key={s.key}
+                                type="button"
+                                className={`canvas__inspector-state-btn ${activePseudoState === s.key ? 'is-active' : ''}`}
+                                title={s.title}
+                                onClick={() => handleTogglePseudoState(s.key)}
+                              >
+                                {s.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       </div>
 
                       {/* 1. NỘI DUNG VĂN BẢN TRỰC TIẾP */}
@@ -8603,6 +10124,14 @@ const CanvasArea = ({
                             <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#ffffff' }}>
                               {selectedEl.computedStyles.color}
                             </span>
+                            <button
+                              type="button"
+                              className="canvas__inspector-pipette-btn"
+                              title="Hút màu trực tiếp từ màn hình vào Màu chữ (E)"
+                              onClick={() => handlePickColor('color')}
+                            >
+                              <Pipette size={11} />
+                            </button>
                           </div>
                           <div className="canvas__swatch-row">
                             {COLOR_SWATCHES.map((hex) => (
@@ -8667,6 +10196,14 @@ const CanvasArea = ({
                             <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#ffffff' }}>
                               {selectedEl.computedStyles.backgroundColor || 'transparent'}
                             </span>
+                            <button
+                              type="button"
+                              className="canvas__inspector-pipette-btn"
+                              title="Hút màu trực tiếp từ màn hình vào Màu nền (E)"
+                              onClick={() => handlePickColor('backgroundColor')}
+                            >
+                              <Pipette size={11} />
+                            </button>
                           </div>
                           <div className="canvas__swatch-row">
                             {COLOR_SWATCHES.map((hex) => (
@@ -8805,6 +10342,14 @@ const CanvasArea = ({
                                 <span style={{ fontFamily: 'monospace', fontSize: 10, color: '#ffffff' }}>
                                   {selectedEl.computedStyles.borderColor || '#6d5df5'}
                                 </span>
+                                <button
+                                  type="button"
+                                  className="canvas__inspector-pipette-btn"
+                                  title="Hút màu trực tiếp từ màn hình vào Màu viền (E)"
+                                  onClick={() => handlePickColor('borderColor')}
+                                >
+                                  <Pipette size={11} />
+                                </button>
                               </div>
                             </div>
                           </div>
@@ -8885,6 +10430,27 @@ const CanvasArea = ({
                           ))}
                         </div>
                       </div>
+
+                      {/* D2-14: Biến CSS theo phần tử trong Inspector */}
+                      <CssVariablesCard
+                        variables={elementCssVariables}
+                        designTokens={projectTokens}
+                        computedStyles={selectedEl.computedStyles}
+                        onApplyVariable={handleApplyVariableChange}
+                        onApplyPropertyToken={handleApplyPropertyToken}
+                        onOpenDesignTokensDialog={() => setIsTokensDialogOpen(true)}
+                      />
+
+                      {/* D2-20: Tương tác Prototype theo phần tử */}
+                      <PrototypeInspectorCard
+                        selectedEl={selectedEl}
+                        projectPath={projectPath}
+                        pages={pages}
+                        interactions={prototypeInteractions}
+                        onSaveInteractions={handleSavePrototypeInteractions}
+                        onTestTrigger={executeInteraction}
+                        showToast={showToast}
+                      />
                     </>
                   ) : inspectorTab === 'code' ? (
                     /* TAB 2: ĐỒNG BỘ MÃ NGUỒN THẬT (TWO-WAY CODE SYNC) */
@@ -8972,6 +10538,19 @@ const CanvasArea = ({
                           Khi bạn bấm nút <b>Lưu thay đổi vào mã nguồn thật</b>, PixelMind sẽ ghi trực tiếp vào tệp mã nguồn (.cshtml, .tsx, .jsx, .html, .vue, .svelte, .py, .php...) trên máy tính. Máy chủ phát triển sẽ lập tức nhận diện tệp thay đổi và cập nhật giao diện vĩnh viễn!
                         </p>
                       </div>
+                    </div>
+                  ) : inspectorTab === 'proto' ? (
+                    /* TAB 4: TƯƠNG TÁC PROTOTYPE (D2-20) */
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <PrototypeInspectorCard
+                        selectedEl={selectedEl}
+                        projectPath={projectPath}
+                        pages={pages}
+                        interactions={prototypeInteractions}
+                        onSaveInteractions={handleSavePrototypeInteractions}
+                        onTestTrigger={executeInteraction}
+                        showToast={showToast}
+                      />
                     </div>
                   ) : (
                     /* TAB 3: THUỘC TÍNH PHẦN TỬ (HỘP CÔNG CỤ) */
@@ -9224,6 +10803,18 @@ const CanvasArea = ({
 
                 </div>
               </>
+            ) : inspectorTab === 'proto' ? (
+              <div style={{ padding: '12px' }}>
+                <PrototypeInspectorCard
+                  selectedEl={null}
+                  projectPath={projectPath}
+                  pages={pages}
+                  interactions={prototypeInteractions}
+                  onSaveInteractions={handleSavePrototypeInteractions}
+                  onTestTrigger={executeInteraction}
+                  showToast={showToast}
+                />
+              </div>
             ) : (
               <div className="canvas__inspector-empty-wrap">
                 <div className="canvas__inspector-empty-hero">
@@ -9291,6 +10882,34 @@ const CanvasArea = ({
           onClose={() => setIsTokensDialogOpen(false)}
           showToast={showToast}
           onTokensUpdated={(t) => setProjectTokens(t)}
+        />
+      )}
+
+      {/* D2-12 — Eyedropper (Hộp thoại kết quả hút màu & hướng dẫn cấp quyền) */}
+      {(eyedropperResult || eyedropperError) && (
+        <EyedropperResultModal
+          result={eyedropperResult}
+          error={eyedropperError}
+          hasSelectedElement={Boolean(selectedEl)}
+          onClose={() => {
+            setEyedropperResult(null)
+            setEyedropperError(null)
+          }}
+          onApplyStyle={(prop, val) => {
+            if (selectedEl) {
+              handleApplyLiveChange({ [prop]: val }, undefined, {
+                description: `Hút màu ${val} vào ${prop}`,
+              })
+              showToast(`Đã áp dụng màu ${val.toUpperCase()} vào ${prop}!`, 'ok')
+              setEyedropperResult(null)
+            }
+          }}
+          onSaveToken={handleSaveColorToken}
+          onRetryWithFallback={(color) => {
+            const hex = normalizeHex(color)
+            setEyedropperError(null)
+            setEyedropperResult({ hex, rgba: hexToRgba(hex, 1) })
+          }}
         />
       )}
 
@@ -9562,6 +11181,33 @@ const CanvasArea = ({
           window.dispatchEvent(new CustomEvent('pm:custom-parts-changed'))
         }}
         onShowToast={(kind, text) => showToast(text, kind)}
+      />
+
+      {/* D2-16: Hộp thoại Xuất ảnh PNG */}
+      <ExportPngModal
+        isOpen={isExportPngModalOpen}
+        onClose={() => setIsExportPngModalOpen(false)}
+        projectName={projectName}
+        hasSelectedElement={Boolean(selectedEl)}
+        selectedElementName={
+          selectedEl
+            ? `${selectedEl.tagName.toLowerCase()}${selectedEl.className ? '.' + selectedEl.className.split(/\s+/)[0] : ''}`
+            : undefined
+        }
+        onCapture={handleCapturePng}
+        onSavePng={handleSaveCapturedPng}
+        onCopyPng={handleCopyCapturedPng}
+        showToast={showToast}
+      />
+
+      {/* D2-17: Hộp thoại Xuất file PDF */}
+      <ExportPdfModal
+        isOpen={isExportPdfModalOpen}
+        onClose={() => setIsExportPdfModalOpen(false)}
+        projectName={projectName}
+        currentRoute={currentRoute ?? undefined}
+        onExportPdf={handleExportPdf}
+        showToast={showToast}
       />
 
     </div>

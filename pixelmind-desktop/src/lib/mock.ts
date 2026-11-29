@@ -1043,6 +1043,57 @@ export function createBrowserMock(): PixelMindApi {
         return { success: false, error: 'Bản giả lập không hỗ trợ phân quyền.' }
       },
     },
+    annotations: {
+      async list(_projectPath) {
+        return []
+      },
+      async add(_projectPath, input) {
+        return {
+          ok: true,
+          annotation: {
+            id: `pin_${Date.now()}`,
+            projectPath: _projectPath,
+            route: input.route || '/',
+            xPercent: input.xPercent,
+            yPercent: input.yPercent,
+            author: input.author || 'Bạn',
+            content: input.content,
+            resolved: false,
+            createdAt: new Date().toISOString(),
+          },
+        }
+      },
+      async update(_projectPath, _pinId, _changes) {
+        return { ok: true }
+      },
+      async delete(_projectPath, _pinId) {
+        return { ok: true }
+      },
+    },
+    capture: {
+      async savePng(_dataUrl, _defaultFilename) {
+        return { canceled: false, filePath: 'mock/screenshot.png' }
+      },
+      async copyPng(_dataUrl) {
+        return { success: true }
+      },
+      async screenshot() {
+        return null
+      },
+    },
+    pdf: {
+      async exportPdf(_params) {
+        return { canceled: false, filePath: 'mock/document.pdf', bytes: 1024 }
+      },
+    },
+    prototype: {
+      async list(_projectPath) {
+        return []
+      },
+      async save(_projectPath, interactions) {
+        return { ok: true, count: interactions.length }
+      },
+    },
     deploy: {
       async setToken(_provider, _token) {
         return { success: true }

@@ -39,6 +39,9 @@ import type { AiApi } from './ai'
 import type { A11yScanResult } from './a11y'
 import type { MockApiConfig, MockApiState } from './mockApi'
 import type { DeployProvider, DeployState, DeployLog } from './deploy'
+import type { AnnotationInput, AnnotationPin } from './annotation'
+import type { PdfExportParams, PdfExportResult } from './pdf'
+import type { PrototypeInteraction } from './prototype'
 import type { AuthState, SignInResult } from './auth'
 import type { CloudRole, CloudSyncReport } from './cloud'
 import type {
@@ -481,6 +484,30 @@ export interface PixelMindApi {
     members(): Promise<{ success: boolean; members?: Array<{ email: string; role: CloudRole }>; error?: string }>
     invite(email: string, role: CloudRole): Promise<{ success: boolean; error?: string }>
     setRole(email: string, role: CloudRole): Promise<{ success: boolean; error?: string }>
+  }
+  annotations: {
+    list(projectPath: string): Promise<AnnotationPin[]>
+    add(projectPath: string, input: AnnotationInput): Promise<{ ok: boolean; annotation?: AnnotationPin; error?: string }>
+    update(projectPath: string, pinId: string, changes: Partial<Pick<AnnotationPin, 'content' | 'resolved' | 'color'>>): Promise<{ ok: boolean; annotation?: AnnotationPin; error?: string }>
+    delete(projectPath: string, pinId: string): Promise<{ ok: boolean; error?: string }>
+  }
+  capture?: {
+    savePng(dataUrl: string, defaultFilename?: string): Promise<{ canceled: boolean; filePath?: string; error?: string }>
+    copyPng(dataUrl: string): Promise<{ success: boolean; error?: string }>
+    screenshot?(params: {
+      url?: string
+      html?: string
+      scope: 'viewport' | 'element' | 'fullPage'
+      viewport: { width: number; height: number }
+      elementRect?: { left: number; top: number; width: number; height: number } | null
+    }): Promise<string | null>
+  }
+  pdf?: {
+    exportPdf(params: PdfExportParams): Promise<PdfExportResult>
+  }
+  prototype?: {
+    list(projectPath: string): Promise<PrototypeInteraction[]>
+    save(projectPath: string, interactions: PrototypeInteraction[]): Promise<{ ok: boolean; count: number; error?: string }>
   }
   ai: AiApi
   window?: {

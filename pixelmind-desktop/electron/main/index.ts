@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell, safeStorage } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell, safeStorage, clipboard, nativeImage } from 'electron'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promises as fs } from 'node:fs'
 import { randomUUID } from 'node:crypto'
@@ -24,6 +24,14 @@ import type {
   ZipInspection,
 } from '../../shared/archive'
 import type { ImageApplyOptions, ImageOptimizeOptions } from '../../shared/imageOptimize'
+import {
+  formatPdfFilename,
+  getMarginsForPrint,
+  normalizePdfOptions,
+  calculatePrintScale,
+  type PdfExportParams,
+  type PdfExportResult,
+} from '../../shared/pdf'
 import {
   DEFAULT_DESIGN_TOKENS,
   generateVariablesCss,
@@ -83,6 +91,10 @@ import {
 } from './pages'
 import { runToolboxMutation, scanProjectToolbox, writeToolboxFile } from './toolbox'
 import { deleteCustomPart, listCustomParts, saveCustomPart } from './customParts'
+import { listAnnotations, addAnnotation, updateAnnotation, deleteAnnotation } from './annotations'
+import { listPrototypeInteractions, savePrototypeInteractions } from './prototype'
+import type { PrototypeInteraction } from '../../shared/prototype'
+import type { AnnotationInput, AnnotationPin } from '../../shared/annotation'
 import { MockApiServer, readMockConfig, writeMockConfig } from './mockApi'
 import { emptyMockState, normalizeMockConfig } from '../../shared/mockApi'
 import type { MockApiConfig } from '../../shared/mockApi'
@@ -2132,6 +2144,260 @@ ipcMain.handle(
   },
 )
 
+/* ───────────────────────── IPC: PNG Export (D2-16) ───────────────────────── */
+
+ipcMain.handle('capture:savePng', async (_event, dataUrl: string, defaultFilename?: string) => {
+  if (!mainWindow) return { canceled: true, error: 'Không tìm thấy cửa sổ chính' }
+  try {
+    const filename = defaultFilename || `pixelmind-capture-${Date.now()}.png`
+    const saveRes = await dialog.showSaveDialog(mainWindow, {
+      title: 'Lưu ảnh PNG',
+      defaultPath: filename,
+      filters: [{ name: 'Hình ảnh PNG', extensions: ['png'] }],
+    })
+
+    if (saveRes.canceled || !saveRes.filePath) {
+      return { canceled: true }
+    }
+
+    const base64Data = dataUrl.replace(/^data:image\/\w+;base64,/, '')
+    const buffer = Buffer.from(base64Data, 'base64')
+    await fs.writeFile(saveRes.filePath, buffer)
+    return { canceled: false, filePath: saveRes.filePath }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error('Failed to savePng', msg)
+    return { canceled: false, error: msg }
+  }
+})
+
+ipcMain.handle('capture:copyPng', async (_event, dataUrl: string) => {
+  try {
+    const cb = clipboard as unknown as {
+      writeImage?: (image: unknown) => void
+      write?: (items: unknown[]) => Promise<void>
+    }
+    if (typeof cb.writeImage === 'function') {
+      const img = nativeImage.createFromDataURL(dataUrl)
+      cb.writeImage(img)
+    } else {
+      const base64Data = dataUrl.replace(/^data:image\/\w+;base64,/, '')
+      const buffer = Buffer.from(base64Data, 'base64')
+      const ItemClass = (globalThis as unknown as { ClipboardItem?: new (items: Record<string, unknown>) => unknown }).ClipboardItem
+      if (ItemClass && typeof cb.write === 'function') {
+        const blob = new Blob([buffer], { type: 'image/png' })
+        await cb.write([new ItemClass({ 'image/png': blob })])
+      }
+    }
+    return { success: true }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error('Failed to copyPng', msg)
+    return { success: false, error: msg }
+  }
+})
+
+ipcMain.handle(
+  'capture:screenshot',
+  async (
+    _event,
+    params: {
+      url?: string
+      html?: string
+      scope: 'viewport' | 'element' | 'fullPage'
+      viewport: { width: number; height: number }
+      elementRect?: { left: number; top: number; width: number; height: number } | null
+    }
+  ) => {
+    if (!mainWindow) return null
+    const { url, html, scope, viewport, elementRect } = params
+    if (!url && !html) return null
+
+    let shotWindow: BrowserWindow | null = null
+    try {
+      const vpW = Math.max(320, Math.min(3840, Math.round(viewport.width || 1440)))
+      const vpH = Math.max(240, Math.min(2160, Math.round(viewport.height || 900)))
+
+      shotWindow = new BrowserWindow({
+        show: false,
+        width: vpW,
+        height: vpH,
+        webPreferences: {
+          offscreen: true,
+          nodeIntegration: false,
+          contextIsolation: true,
+        },
+      })
+
+      if (url) {
+        await shotWindow.loadURL(url)
+      } else if (html) {
+        await shotWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+      }
+
+      // Đợi để layout, webfonts, CSS và hình ảnh nạp hoàn chỉnh
+      await new Promise((r) => setTimeout(r, 450))
+
+      if (scope === 'fullPage') {
+        const fullHeight = await shotWindow.webContents.executeJavaScript(
+          `Math.max(document.body.scrollHeight, document.documentElement.scrollHeight, document.body.offsetHeight, ${vpH})`
+        )
+        const fullWidth = await shotWindow.webContents.executeJavaScript(
+          `Math.max(document.body.scrollWidth, document.documentElement.scrollWidth, document.body.offsetWidth, ${vpW})`
+        )
+        const targetH = Math.max(vpH, Math.min(10000, Math.round(fullHeight)))
+        const targetW = Math.max(vpW, Math.min(3840, Math.round(fullWidth)))
+        shotWindow.setContentSize(targetW, targetH)
+        await new Promise((r) => setTimeout(r, 200))
+
+        const img = await shotWindow.webContents.capturePage({
+          x: 0,
+          y: 0,
+          width: targetW,
+          height: targetH,
+        })
+        return img.toDataURL()
+      }
+
+      if (scope === 'element' && elementRect && elementRect.width > 0 && elementRect.height > 0) {
+        const cropX = Math.max(0, Math.min(vpW - 1, Math.round(elementRect.left)))
+        const cropY = Math.max(0, Math.min(vpH - 1, Math.round(elementRect.top)))
+        const cropW = Math.max(1, Math.min(vpW - cropX, Math.round(elementRect.width)))
+        const cropH = Math.max(1, Math.min(vpH - cropY, Math.round(elementRect.height)))
+        const img = await shotWindow.webContents.capturePage({
+          x: cropX,
+          y: cropY,
+          width: cropW,
+          height: cropH,
+        })
+        return img.toDataURL()
+      }
+
+      // Mặc định: Chụp toàn bộ viewport sạch sẽ của trang
+      const img = await shotWindow.webContents.capturePage({
+        x: 0,
+        y: 0,
+        width: vpW,
+        height: vpH,
+      })
+      return img.toDataURL()
+    } catch (err) {
+      console.error('Failed to capture screenshot:', err)
+      return null
+    } finally {
+      if (shotWindow) {
+        shotWindow.destroy()
+      }
+    }
+  }
+)
+
+/* ───────────────────────── IPC: PDF Export (D2-17) ───────────────────────── */
+
+ipcMain.handle('pdf:export', async (_event, params: PdfExportParams): Promise<PdfExportResult> => {
+  if (!mainWindow) return { canceled: true, error: 'Không tìm thấy cửa sổ chính' }
+  const { url, html, projectName, route, options } = params
+  if (!url && !html) {
+    return { canceled: false, error: 'Thiếu đường dẫn hoặc nội dung HTML để xuất PDF' }
+  }
+
+  const norm = normalizePdfOptions(options)
+  const defaultFilename = formatPdfFilename(projectName, route, norm.pageSize, norm.landscape)
+
+  const saveRes = await dialog.showSaveDialog(mainWindow, {
+    title: 'Xuất giao diện ra tệp PDF',
+    defaultPath: defaultFilename,
+    filters: [{ name: 'Tài liệu PDF', extensions: ['pdf'] }],
+  })
+
+  if (saveRes.canceled || !saveRes.filePath) {
+    return { canceled: true }
+  }
+
+  let printWindow: BrowserWindow | null = null
+  try {
+    printWindow = new BrowserWindow({
+      show: false,
+      width: norm.landscape ? 1440 : 1024,
+      height: norm.landscape ? 1024 : 1440,
+      webPreferences: {
+        offscreen: true,
+        nodeIntegration: false,
+        contextIsolation: true,
+      },
+    })
+
+    if (url) {
+      await printWindow.loadURL(url)
+    } else if (html) {
+      await printWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+    }
+
+    // Đợi 500ms để CSS, fonts và layout render hoàn tất
+    await new Promise((r) => setTimeout(r, 500))
+
+    // Tiêm CSS in để chống tràn ngang và đảm bảo màu sắc trung thực
+    await printWindow.webContents.insertCSS(`
+      @media print {
+        html, body {
+          width: 100% !important;
+          min-width: 0 !important;
+          overflow-x: hidden !important;
+        }
+        body {
+          margin: 0 !important;
+          padding: 0 !important;
+        }
+        .container, .container-fluid, header, nav, main {
+          max-width: 100% !important;
+        }
+      }
+    `)
+
+    // Đo độ rộng nội dung trang thực tế để tự động co tỷ lệ (Scale-to-fit)
+    const contentWidth = await printWindow.webContents.executeJavaScript(
+      `Math.max(document.body.scrollWidth, document.documentElement.scrollWidth, document.body.offsetWidth, 1200)`
+    )
+
+    // Tự động tính toán scale vừa vặn khổ giấy, chống cắt mất phần tử góc phải (như nút Đăng Ký)
+    const effectiveScale = calculatePrintScale(
+      norm.pageSize,
+      norm.landscape,
+      norm.marginType,
+      contentWidth,
+      norm.scale
+    )
+
+    const margins = getMarginsForPrint(norm.marginType)
+    const pdfBuffer = await printWindow.webContents.printToPDF({
+      pageSize: norm.pageSize,
+      landscape: norm.landscape,
+      printBackground: norm.printBackground,
+      margins,
+      scale: effectiveScale,
+      preferCSSPageSize: false,
+    })
+
+    await fs.writeFile(saveRes.filePath, pdfBuffer)
+    return {
+      canceled: false,
+      filePath: saveRes.filePath,
+      bytes: pdfBuffer.byteLength,
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    console.error('Failed to export PDF:', msg)
+    return {
+      canceled: false,
+      error: `Không thể ghi tệp PDF: ${msg}`,
+    }
+  } finally {
+    if (printWindow) {
+      printWindow.destroy()
+    }
+  }
+})
+
 /* ───────────────────────── IPC: Inspector & Live DOM Bridge ───────────────────────── */
 
 let inspectModeActive = false
@@ -2964,9 +3230,17 @@ function getInspectorScript(isActive: boolean) {
           for (var k in styles) {
             var val = styles[k];
             if (val === '' || val === null || val === undefined) {
-              targetEl.style.removeProperty(k.replace(/([A-Z])/g, '-$1').toLowerCase());
+              if (k.startsWith('--')) {
+                targetEl.style.removeProperty(k);
+              } else {
+                targetEl.style.removeProperty(k.replace(/([A-Z])/g, '-$1').toLowerCase());
+              }
             } else {
-              targetEl.style[k] = val;
+              if (k.startsWith('--')) {
+                targetEl.style.setProperty(k, String(val));
+              } else {
+                targetEl.style[k] = val;
+              }
             }
           }
         }
@@ -4166,6 +4440,45 @@ ipcMain.handle('toolbox:parts-save', async (_e, input: CustomPartInput) => {
 ipcMain.handle('toolbox:parts-delete', async (_e, id: string, projectPath?: string) => {
   return await deleteCustomPart(app.getPath('userData'), id, projectPath)
 })
+
+/* ───────────────────────── IPC: Annotation Pins (D2-15) ───────────────────────── */
+
+ipcMain.handle('annotation:list', async (_e, projectPath: string) => {
+  return await listAnnotations(projectPath)
+})
+
+ipcMain.handle('annotation:add', async (_e, projectPath: string, input: AnnotationInput) => {
+  return await addAnnotation(projectPath, input)
+})
+
+ipcMain.handle(
+  'annotation:update',
+  async (
+    _e,
+    projectPath: string,
+    pinId: string,
+    changes: Partial<Pick<AnnotationPin, 'content' | 'resolved' | 'color'>>
+  ) => {
+    return await updateAnnotation(projectPath, pinId, changes)
+  }
+)
+
+ipcMain.handle('annotation:delete', async (_e, projectPath: string, pinId: string) => {
+  return await deleteAnnotation(projectPath, pinId)
+})
+
+/* ───────────────────────── IPC: Prototype Interactions (D2-20) ───────────────────────── */
+
+ipcMain.handle('prototype:list', async (_e, projectPath: string) => {
+  return await listPrototypeInteractions(projectPath)
+})
+
+ipcMain.handle(
+  'prototype:save',
+  async (_e, projectPath: string, interactions: PrototypeInteraction[]) => {
+    return await savePrototypeInteractions(projectPath, interactions)
+  }
+)
 
 /* ───────────────────────── IPC: Mock API ───────────────────────── */
 

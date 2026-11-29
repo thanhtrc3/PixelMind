@@ -26,6 +26,9 @@ import type { MockApiConfig, MockApiState } from '../../shared/mockApi'
 import type { DeployProvider, DeployState, DeployLog } from '../../shared/deploy'
 import type { AuthState, SignInResult } from '../../shared/auth'
 import type { CloudRole, CloudSyncReport } from '../../shared/cloud'
+import type { AnnotationInput, AnnotationPin } from '../../shared/annotation'
+import type { PdfExportParams, PdfExportResult } from '../../shared/pdf'
+import type { PrototypeInteraction } from '../../shared/prototype'
 import type {
   ArchiveProgress,
   ZipExportOptions,
@@ -435,6 +438,39 @@ const api: PixelMindApi = {
       ipcRenderer.invoke('cloud:invite', email, role),
     setRole: (email: string, role: CloudRole): Promise<{ success: boolean; error?: string }> =>
       ipcRenderer.invoke('cloud:set-role', email, role),
+  },
+  annotations: {
+    list: (projectPath: string): Promise<AnnotationPin[]> =>
+      ipcRenderer.invoke('annotation:list', projectPath),
+    add: (projectPath: string, input: AnnotationInput): Promise<{ ok: boolean; annotation?: AnnotationPin; error?: string }> =>
+      ipcRenderer.invoke('annotation:add', projectPath, input),
+    update: (projectPath: string, pinId: string, changes: Partial<Pick<AnnotationPin, 'content' | 'resolved' | 'color'>>): Promise<{ ok: boolean; annotation?: AnnotationPin; error?: string }> =>
+      ipcRenderer.invoke('annotation:update', projectPath, pinId, changes),
+    delete: (projectPath: string, pinId: string): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke('annotation:delete', projectPath, pinId),
+  },
+  capture: {
+    savePng: (dataUrl: string, defaultFilename?: string) =>
+      ipcRenderer.invoke('capture:savePng', dataUrl, defaultFilename),
+    copyPng: (dataUrl: string) =>
+      ipcRenderer.invoke('capture:copyPng', dataUrl),
+    screenshot: (params: {
+      url?: string
+      html?: string
+      scope: 'viewport' | 'element' | 'fullPage'
+      viewport: { width: number; height: number }
+      elementRect?: { left: number; top: number; width: number; height: number } | null
+    }) => ipcRenderer.invoke('capture:screenshot', params),
+  },
+  pdf: {
+    exportPdf: (params: PdfExportParams): Promise<PdfExportResult> =>
+      ipcRenderer.invoke('pdf:export', params),
+  },
+  prototype: {
+    list: (projectPath: string): Promise<PrototypeInteraction[]> =>
+      ipcRenderer.invoke('prototype:list', projectPath),
+    save: (projectPath: string, interactions: PrototypeInteraction[]): Promise<{ ok: boolean; count: number; error?: string }> =>
+      ipcRenderer.invoke('prototype:save', projectPath, interactions),
   },
   ai: {
     status: (projectPath?: string) => ipcRenderer.invoke('ai:status', projectPath),
