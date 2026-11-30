@@ -63,16 +63,13 @@ import {
   Underline as UnderlineIcon,
   Strikethrough as StrikethroughIcon,
   Pipette,
-  MessageSquarePlus,
   Camera,
   FileText,
   Workflow,
 } from 'lucide-react'
-import { AnnotationOverlay } from './canvas/AnnotationOverlay'
 import { ExportPngModal } from './canvas/ExportPngModal'
 import { ExportPdfModal } from './canvas/ExportPdfModal'
 import { PrototypeInspectorCard } from './canvas/PrototypeInspectorCard'
-import type { AnnotationPin } from '../../shared/annotation'
 import {
   type PrototypeInteraction,
   validateInteraction,
@@ -698,25 +695,9 @@ const CanvasArea = ({
   const handlePickColorRef = useRef<(targetProperty?: 'color' | 'backgroundColor' | 'borderColor') => Promise<void>>(() => Promise.resolve())
 
   // ─── D2-15: ANNOTATION PINS (GHIM PHẢN HỒI / GHI CHÚ TRÊN CANVAS) ───
-  const [annotations, setAnnotations] = useState<AnnotationPin[]>([])
   const [isAnnotateMode, setIsAnnotateMode] = useState(false)
-  const [showResolvedAnnotations, setShowResolvedAnnotations] = useState(true)
   const [activeAnnotationPinId, setActiveAnnotationPinId] = useState<string | null>(null)
   const frameContentRef = useRef<HTMLDivElement>(null)
-
-  const loadAnnotations = useCallback(async () => {
-    if (!projectPath || !api.annotations?.list) return
-    try {
-      const list = await api.annotations.list(projectPath)
-      setAnnotations(list)
-    } catch (err) {
-      console.error('[Annotation] Lỗi nạp ghi chú:', err)
-    }
-  }, [projectPath])
-
-  useEffect(() => {
-    void loadAnnotations()
-  }, [loadAnnotations])
 
   const [dropTargetHover, setDropTargetHover] = useState<{
     uid: string
@@ -769,7 +750,7 @@ const CanvasArea = ({
   const [isDirtyBuffer, setIsDirtyBuffer] = useState(editorBuffer.isDirty())
   const initialTextRef = useRef<string>('')
   const currentRouteRef = useRef<string>('/')
-  const [livePathname, setLivePathname] = useState<string>(currentRoute || '/')
+  const [, setLivePathname] = useState<string>(currentRoute || '/')
 
   useEffect(() => {
     if (currentRoute) {
@@ -1016,90 +997,6 @@ const CanvasArea = ({
       }, 2400)
     },
     [],
-  )
-
-  // ─── D2-15: CÁC THAO TÁC ANNOTATION PINS (THÊM / SỬA / RESOLVE / XÓA) ───
-  const handleCreateAnnotation = useCallback(
-    async (input: {
-      xPercent: number
-      yPercent: number
-      targetUid?: string
-      targetSelector?: string
-      elementOffsetX?: number
-      elementOffsetY?: number
-      documentX?: number
-      documentY?: number
-      route?: string
-    }) => {
-      if (!projectPath || !api.annotations?.add) {
-        showToast('Cần mở dự án để tạo ghi chú', 'err')
-        return
-      }
-      const activeRoute = input.route || livePathname || currentRoute || '/'
-      const res = await api.annotations.add(projectPath, {
-        xPercent: input.xPercent,
-        yPercent: input.yPercent,
-        route: activeRoute,
-        content: '',
-        targetUid: input.targetUid,
-        targetSelector: input.targetSelector,
-        elementOffsetX: input.elementOffsetX,
-        elementOffsetY: input.elementOffsetY,
-        documentX: input.documentX,
-        documentY: input.documentY,
-      })
-      if (res.ok && res.annotation) {
-        setAnnotations((prev) => [res.annotation!, ...prev])
-        setActiveAnnotationPinId(res.annotation.id)
-        showToast('Đã tạo ghim ghi chú mới', 'ok')
-      } else {
-        showToast(res.error || 'Không thể tạo ghi chú', 'err')
-      }
-    },
-    [projectPath, livePathname, currentRoute, showToast]
-  )
-
-  const handleUpdateAnnotation = useCallback(
-    async (pinId: string, content: string) => {
-      if (!projectPath || !api.annotations?.update) return
-      const res = await api.annotations.update(projectPath, pinId, { content })
-      if (res.ok && res.annotation) {
-        setAnnotations((prev) =>
-          prev.map((p) => (p.id === pinId ? res.annotation! : p))
-        )
-        showToast('Đã lưu nội dung ghi chú', 'ok')
-      }
-    },
-    [projectPath, showToast]
-  )
-
-  const handleToggleResolveAnnotation = useCallback(
-    async (pinId: string, resolved: boolean) => {
-      if (!projectPath || !api.annotations?.update) return
-      const res = await api.annotations.update(projectPath, pinId, { resolved })
-      if (res.ok && res.annotation) {
-        setAnnotations((prev) =>
-          prev.map((p) => (p.id === pinId ? res.annotation! : p))
-        )
-        showToast(resolved ? 'Đã đánh dấu xử lý ghi chú' : 'Đã mở lại ghi chú', 'ok')
-      }
-    },
-    [projectPath, showToast]
-  )
-
-  const handleDeleteAnnotation = useCallback(
-    async (pinId: string) => {
-      if (!projectPath || !api.annotations?.delete) return
-      const res = await api.annotations.delete(projectPath, pinId)
-      if (res.ok) {
-        setAnnotations((prev) => prev.filter((p) => p.id !== pinId))
-        if (activeAnnotationPinId === pinId) {
-          setActiveAnnotationPinId(null)
-        }
-        showToast('Đã xóa ghi chú', 'ok')
-      }
-    },
-    [projectPath, activeAnnotationPinId, showToast]
   )
 
   // ─── D2-16: XUẤT ẢNH PNG (CAPTURE PNG) ───
@@ -1954,20 +1851,7 @@ const CanvasArea = ({
       else if (key === 'H') setTool('pan')
       else if (key === 'R') setTool('rect')
       else if (key === 'T') setTool('text')
-      else if (key === 'C') {
-        if (!running || !isServerReady) {
-          showToast('Vui lòng khởi chạy dự án (F5) để sử dụng tính năng Ghim ghi chú', 'warn')
-          return
-        }
-        const next = !isAnnotateMode
-        setIsAnnotateMode(next)
-        if (next) setIsInspectMode(false)
-        showToast(
-          next ? 'Đã bật chế độ Ghim ghi chú (Click Canvas để đặt ghim)' : 'Đã tắt chế độ Ghim ghi chú',
-          next ? 'ok' : 'info',
-          'Phím C'
-        )
-      }
+      else if (key === 'C') setTool('comment')
       else if (key === 'M') setTool('measure')
       else if (key === 'F') zoomToFit()
       else if (key === 'E') {
@@ -2233,48 +2117,51 @@ const CanvasArea = ({
 
   const insertQuickDomElement = useCallback(
     (tag: 'div' | 'p', htmlSnippet: string, label: string) => {
-      try {
-        const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-        if (doc?.body) {
-          const temp = doc.createElement('div')
-          temp.innerHTML = htmlSnippet
-          const newEl = temp.firstElementChild as HTMLElement | null
-          if (newEl) {
-            const uid = 'pm_' + Math.random().toString(36).slice(2, 9)
-            newEl.setAttribute('data-pm-uid', uid)
-            const host =
-              (selectedEl?.uid
-                ? (doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`) as HTMLElement | null)
-                : null) || doc.body
-            host.appendChild(newEl)
-            const parentUid = host.getAttribute('data-pm-uid') || 'body'
-            const index = Array.prototype.indexOf.call(host.children, newEl)
-            editorBuffer.pushAction({
-              type: 'INSERT',
-              description: label,
-              target: {
-                tagName: tag,
-                uid,
-                domPath: `${host.tagName.toLowerCase()} > ${tag}`,
-              },
-              before: { styles: {} },
-              after: { styles: {} },
-              dom: {
-                kind: 'insert',
-                parentUid,
-                index,
-                uids: [uid],
-                html: newEl.outerHTML,
-              },
-              projectPath,
-              docEpoch: docEpochRef.current,
-            })
-            iframeRef.current?.contentWindow?.postMessage({ type: 'PM_SELECT_BY_UID', uid }, '*')
-          }
+      const targetUid = selectedEl?.uid || 'pm_body'
+      const placement: InsertPlacement = selectedEl?.uid ? 'after' : 'inside'
+      const win = iframeRef.current?.contentWindow
+      if (!win) return
+      const requestId = `tb_q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      const promise = new Promise<any>((resolve) => {
+        const timer = window.setTimeout(() => {
+          toolboxRequestsRef.current.delete(requestId)
+          resolve(null)
+        }, 2500)
+        toolboxRequestsRef.current.set(requestId, (data) => {
+          window.clearTimeout(timer)
+          resolve(data)
+        })
+      })
+      win.postMessage({ type: 'PM_TOOLBOX_INSERT', requestId, html: htmlSnippet, targetUid, placement }, '*')
+      void promise.then((domData) => {
+        const r = domData?.result
+        const uid = r?.uids?.[0] || 'pm_' + Math.random().toString(36).slice(2, 9)
+        editorBuffer.pushAction({
+          type: 'INSERT',
+          description: label,
+          target: {
+            tagName: tag,
+            uid,
+            domPath: selectedEl?.domPath ? `${selectedEl.domPath} > ${tag}` : `body > ${tag}`,
+          },
+          before: { styles: {} },
+          after: { styles: {} },
+          dom: {
+            kind: 'insert',
+            parentUid: r?.parentUid || 'body',
+            index: typeof r?.index === 'number' ? r.index : 0,
+            uids: r?.uids || [uid],
+            html: htmlSnippet,
+          },
+          projectPath,
+          docEpoch: docEpochRef.current,
+        })
+        if (r?.uids?.[0]) {
+          iframeRef.current?.contentWindow?.postMessage({ type: 'PM_SELECT_BY_UID', uid: r.uids[0] }, '*')
         }
-      } catch {}
+      })
     },
-    [projectPath, selectedEl?.uid]
+    [projectPath, selectedEl?.uid, selectedEl?.domPath]
   )
 
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -6562,19 +6449,62 @@ const CanvasArea = ({
         )
       )}
 
-      {(isPanActive || isPanning) && (
+      {(isPanActive ||
+        isPanning ||
+        tool === 'rect' ||
+        tool === 'text' ||
+        tool === 'comment' ||
+        tool === 'measure') && (
         <div
           style={{
             position: 'absolute',
             inset: 0,
             zIndex: 50,
-            cursor: isPanning ? 'grabbing' : 'grab',
+            cursor: isPanActive || isPanning
+              ? isPanning
+                ? 'grabbing'
+                : 'grab'
+              : tool === 'text'
+                ? 'text'
+                : 'crosshair',
           }}
         />
       )}
 
-                {/* D2-04: Khung viền hover phần tử khi soi (chỉ hiển thị khi hoverOutline bật) */}
-                {isInspectMode && hoverOutline && hoverEl && (!selectedEl || hoverEl.uid !== selectedEl.uid) && (
+      {/* Đường căn thông minh (Smart Guides) khi bật trong Cài đặt Canvas */}
+      {isInspectMode && canvasSettings.smartGuides !== false && selectedEl && (
+        <>
+          <div
+            className="canvas__smart-guide canvas__smart-guide--h"
+            style={{
+              position: 'absolute',
+              top: selectedEl.rect.top,
+              left: 0,
+              right: 0,
+              height: 0,
+              borderTop: '1px dashed rgba(244, 63, 94, 0.55)',
+              pointerEvents: 'none',
+              zIndex: 37,
+            }}
+          />
+          <div
+            className="canvas__smart-guide canvas__smart-guide--v"
+            style={{
+              position: 'absolute',
+              left: selectedEl.rect.left,
+              top: 0,
+              bottom: 0,
+              width: 0,
+              borderLeft: '1px dashed rgba(244, 63, 94, 0.55)',
+              pointerEvents: 'none',
+              zIndex: 37,
+            }}
+          />
+        </>
+      )}
+
+      {/* D2-04: Khung viền hover phần tử khi soi (chỉ hiển thị khi hoverOutline bật) */}
+      {isInspectMode && hoverOutline && canvasSettings.hoverOutline !== false && hoverEl && (!selectedEl || hoverEl.uid !== selectedEl.uid) && (
                   <div
                     className="canvas__inspect-hover"
                     style={{
@@ -7116,25 +7046,6 @@ const CanvasArea = ({
         </div>
       )}
 
-      {/* D2-15: Lớp hiển thị Ghim phản hồi / Ghi chú (Chỉ hiển thị khi dự án đang chạy) */}
-      {running && isServerReady && (
-        <AnnotationOverlay
-          annotations={annotations}
-          currentRoute={livePathname || currentRoute || '/'}
-          isAnnotateMode={isAnnotateMode}
-          showResolved={showResolvedAnnotations}
-          activePinId={activeAnnotationPinId}
-          onSelectPin={setActiveAnnotationPinId}
-          onCreatePin={handleCreateAnnotation}
-          onUpdatePin={handleUpdateAnnotation}
-          onToggleResolve={handleToggleResolveAnnotation}
-          onDeletePin={handleDeleteAnnotation}
-          containerRef={frameContentRef}
-          iframeRef={iframeRef}
-          stageRef={stageRef}
-        />
-      )}
-
       {/* Các thẻ Ghi chú gắn trực tiếp lên toạ độ trang web hiện tại (chỉ hiển thị đúng trang đã ghim) */}
       {canvasComments
         .filter((item) => normalizeCommentRoute(item.route) === normalizeCommentRoute(activeCommentRoute))
@@ -7429,66 +7340,6 @@ const CanvasArea = ({
             >
               <Pipette size={13} />
             </button>
-
-            {/* D2-15: Nút Ghim phản hồi / Ghi chú (Annotation pins) */}
-            <button
-              className={`canvas__seg-btn ${isAnnotateMode ? 'active accent' : ''}`}
-              onClick={() => {
-                if (!running || !isServerReady) {
-                  showToast('Vui lòng khởi chạy dự án (F5) để sử dụng tính năng Ghim ghi chú', 'warn')
-                  return
-                }
-                const next = !isAnnotateMode
-                setIsAnnotateMode(next)
-                if (next) {
-                  setIsInspectMode(false)
-                }
-                showToast(
-                  next ? 'Đã bật chế độ Ghim ghi chú (Click Canvas để đặt ghim)' : 'Đã tắt chế độ Ghim ghi chú',
-                  next ? 'ok' : 'info',
-                  'Phím C'
-                )
-              }}
-              title="Ghim phản hồi / Ghi chú trên Canvas (Phím tắt: C)"
-              style={{
-                height: 24,
-                padding: '0 8px',
-                gap: 5,
-                borderRadius: 6,
-                fontWeight: 650,
-                background: isAnnotateMode ? '#8b5cf6' : 'var(--panel-2)',
-                color: isAnnotateMode ? '#ffffff' : 'var(--text)',
-                border: '1px solid var(--line)',
-                display: 'inline-flex',
-                alignItems: 'center',
-              }}
-            >
-              <MessageSquarePlus size={13} />
-              {annotations.length > 0 && (
-                <span
-                  style={{
-                    fontSize: 10,
-                    background: isAnnotateMode ? '#ffffff' : '#8b5cf6',
-                    color: isAnnotateMode ? '#8b5cf6' : '#ffffff',
-                    borderRadius: 8,
-                    padding: '0 5px',
-                    fontWeight: 700,
-                  }}
-                >
-                  {annotations.filter((p) => !p.resolved).length}
-                </span>
-              )}
-            </button>
-
-            {annotations.length > 0 && (
-              <button
-                className={`canvas__seg-btn icon-only ${showResolvedAnnotations ? 'active' : ''}`}
-                onClick={() => setShowResolvedAnnotations((v) => !v)}
-                title={showResolvedAnnotations ? 'Đang hiện cả ghi chú đã xử lý (Bấm để ẩn)' : 'Đang ẩn ghi chú đã xử lý (Bấm để hiện)'}
-              >
-                <CheckCircle2 size={12} />
-              </button>
-            )}
 
             <button
               className={`canvas__seg-btn icon-only ${isPageFlowOpen ? 'active' : ''}`}
