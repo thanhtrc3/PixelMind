@@ -193,18 +193,31 @@ async function uniqueFilePath(dir: string, fileName: string): Promise<string> {
 
 let mainWindow: BrowserWindow | null = null
 
+const mainWebContents = {
+  send(channel: string, payload: unknown): void {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    const wc = mainWindow.webContents
+    if (!wc || wc.isDestroyed()) return
+    try {
+      wc.send(channel, payload)
+    } catch {
+      /* Cửa sổ đang đóng — bỏ qua lỗi gửi IPC để không làm gián đoạn quá trình dọn tiến trình */
+    }
+  },
+}
+
 const runner = new RunnerManager(
-  (log) => mainWindow?.webContents.send('run:log', log),
-  (state) => mainWindow?.webContents.send('run:state', state),
+  (log) => mainWebContents.send('run:log', log),
+  (state) => mainWebContents.send('run:state', state),
 )
 
 const terminalManager = new TerminalManager(
-  (event) => mainWindow?.webContents.send('terminal:data', event),
-  (event) => mainWindow?.webContents.send('terminal:exit', event),
+  (event) => mainWebContents.send('terminal:data', event),
+  (event) => mainWebContents.send('terminal:exit', event),
 )
 
 const mockApi = new MockApiServer()
-mockApi.onChange((state) => mainWindow?.webContents.send('mock:state', state))
+mockApi.onChange((state) => mainWebContents.send('mock:state', state))
 
 const deployStores = new Map<string, ReturnType<typeof createSecretStore>>()
 function getDeployStore(provider: string) {
@@ -217,7 +230,7 @@ function getDeployStore(provider: string) {
   return store
 }
 let deployState: DeployState = idleDeployState()
-const sendDeploy = () => mainWindow?.webContents.send('deploy:state', deployState)
+const sendDeploy = () => mainWebContents.send('deploy:state', deployState)
 
 let supabaseConfig: SupabaseConfig | null = null
 let authService: ReturnType<typeof createAuthService> | null = null
@@ -861,6 +874,7 @@ async function mergeDetected(project: ProjectRecord, fresh: ProjectRecord): Prom
             }
             let pRoute = p.route
             if (isDotnet && pRoute.startsWith('/account/')) pRoute = `/Identity/Account/${pRoute.slice(9)}`
+            if (isDotnet && pRoute === '/' && fp.route.toLowerCase() === '/home') return true
             return pRoute.toLowerCase() === fp.route.toLowerCase() || p.title.toLowerCase() === fp.title.toLowerCase()
           })
           if (!matched) return fp
@@ -879,8 +893,12 @@ async function mergeDetected(project: ProjectRecord, fresh: ProjectRecord): Prom
         })
         /* Giữ các trang thủ công (không gắn với tệp thật). Trang đã có tệp mà không còn
            được quét thấy nghĩa là tệp đã bị xoá/đổi tên → loại khỏi danh sách. */
+        const hasHomePage = isDotnet && updated.some((u) => u.route.toLowerCase() === '/home')
         const extras = project.meta.pages.filter(
-          (p) => !p.filePath && !updated.some((u) => u.route.toLowerCase() === p.route.toLowerCase()),
+          (p) =>
+            !p.filePath &&
+            !(hasHomePage && p.route === '/') &&
+            !updated.some((u) => u.route.toLowerCase() === p.route.toLowerCase()),
         )
         return [...updated, ...extras]
       })(),
@@ -1650,6 +1668,7 @@ ipcMain.handle('project:page-file-preview', async (_e, id: string, route: string
     relativePath: target.relativePath,
     exists: target.exists,
     reason: target.reason,
+    relatedFiles: target.relatedFiles,
   }
 })
 
@@ -2460,19 +2479,20 @@ function getInspectorScript(isActive: boolean) {
 
     var lastSelected = null;
 
-    /* ── CHỌN NHIỀU PHẦN TỬ (MARQUEE + SHIFT + CLICK) ── */
+    /* ── CHỌN NHIỀU PHẦN TỬ (MARQUEE + SHIFT + CLICK) & KÉO TRỰC TIẾP ── */
     var multiSelected = [];
     var suppressClickOnce = false;
     var marqueeState = null;
+    var pendingDrag = null;
 
     function ensureMultiStyle() {
       if (document.getElementById('__pm_multi_style') || !document.head) return;
       var st = document.createElement('style');
       st.id = '__pm_multi_style';
       st.textContent =
-        '[data-pm-multi]{outline:2px solid #6d5df5 !important;outline-offset:-2px !important;}' +
-        '[data-pm-marquee]{position:fixed;z-index:2147483000;border:1.5px solid #6d5df5;' +
-        'background:rgba(109,93,245,0.12);border-radius:2px;pointer-events:none;}';
+        '[data-pm-multi]{outline:1.5px solid #2b7cd3 !important;outline-offset:-1.5px !important;cursor:move !important;}' +
+        '[data-pm-marquee]{position:fixed;z-index:2147483000;border:1.5px solid #2b7cd3;' +
+        'background:rgba(43,124,211,0.12);border-radius:2px;pointer-events:none;}';
       document.head.appendChild(st);
     }
     ensureMultiStyle();
@@ -2558,13 +2578,133 @@ function getInspectorScript(isActive: boolean) {
       return hits;
     }
 
+    function isDirectDraggableLeaf(el) {
+      if (!el || el === document.body || el === document.documentElement) return false;
+      var tag = el.tagName ? el.tagName.toUpperCase() : '';
+      if (
+        tag === 'SECTION' || tag === 'MAIN' || tag === 'HEADER' || tag === 'FOOTER' ||
+        tag === 'NAV' || tag === 'ARTICLE' || tag === 'ASIDE' || tag === 'FORM' ||
+        tag === 'UL' || tag === 'OL'
+      ) {
+        return false;
+      }
+      var r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      if (r.width > window.innerWidth * 0.65 && r.height > window.innerHeight * 0.45) return false;
+      if (el.children.length === 0) return true;
+      return (
+        tag === 'BUTTON' || tag === 'A' || tag === 'INPUT' || tag === 'SELECT' ||
+        tag === 'TEXTAREA' || tag === 'LABEL' || tag === 'IMG' || tag === 'SVG' ||
+        tag === 'H1' || tag === 'H2' || tag === 'H3' || tag === 'H4' || tag === 'H5' || tag === 'H6' ||
+        tag === 'P' || tag === 'SPAN' || tag === 'LI'
+      );
+    }
+
+    function findSelectedHit(target) {
+      if (!target || target === document.body || target === document.documentElement) return null;
+      for (var i = 0; i < multiSelected.length; i++) {
+        var m = multiSelected[i];
+        if (m && m.isConnected && (m === target || m.contains(target))) {
+          return { el: m, inMulti: true };
+        }
+      }
+      if (lastSelected && lastSelected.isConnected && (lastSelected === target || lastSelected.contains(target))) {
+        return { el: lastSelected, inMulti: false };
+      }
+      return null;
+    }
+
     document.addEventListener('mousedown', function(e) {
+      window.parent.postMessage({ type: 'PM_IFRAME_MOUSEDOWN', button: e.button }, '*');
       if (!window.__PM_INSPECT_ACTIVE || e.button !== 0) return;
       suppressClickOnce = false;
+      pendingDrag = null;
+      marqueeState = null;
+
+      if (!e.altKey && !e.shiftKey) {
+        var hit = findSelectedHit(e.target);
+        if (hit) {
+          pendingDrag = {
+            sx: e.clientX,
+            sy: e.clientY,
+            target: hit.el,
+            isMulti: hit.inMulti && multiSelected.length > 1,
+          };
+          return;
+        }
+        if (isDirectDraggableLeaf(e.target)) {
+          pendingDrag = {
+            sx: e.clientX,
+            sy: e.clientY,
+            target: e.target,
+            isMulti: false,
+          };
+          return;
+        }
+      }
+
       marqueeState = { sx: e.clientX, sy: e.clientY, active: false, boxEl: null };
     }, true);
 
     document.addEventListener('mousemove', function(e) {
+      if (pendingDrag) {
+        var pdx = e.clientX - pendingDrag.sx;
+        var pdy = e.clientY - pendingDrag.sy;
+        if (Math.abs(pdx) < 4 && Math.abs(pdy) < 4) return;
+        var drag = pendingDrag;
+        pendingDrag = null;
+        suppressClickOnce = true;
+        if (e.preventDefault) e.preventDefault();
+
+        if (drag.isMulti) {
+          var liveItems = [];
+          for (var mi = 0; mi < multiSelected.length; mi++) {
+            var mel = multiSelected[mi];
+            if (!mel || !mel.isConnected) continue;
+            if (!mel.__PM_ORIGINAL) {
+              mel.__PM_ORIGINAL = { cssText: mel.style.cssText, innerHTML: mel.innerHTML };
+            }
+            liveItems.push(extractElementInfo(mel));
+          }
+          if (liveItems.length >= 2) {
+            window.parent.postMessage({
+              type: 'PM_START_DIRECT_MOVE',
+              payload: {
+                isMulti: true,
+                info: extractElementInfo(drag.target),
+                items: liveItems,
+                startClientX: drag.sx,
+                startClientY: drag.sy,
+                clientX: e.clientX,
+                clientY: e.clientY,
+              }
+            }, '*');
+            return;
+          }
+        }
+
+        setMultiSelected([], true);
+        lastSelected = drag.target;
+        if (!drag.target.__PM_ORIGINAL) {
+          drag.target.__PM_ORIGINAL = {
+            cssText: drag.target.style.cssText,
+            innerHTML: drag.target.innerHTML,
+          };
+        }
+        window.parent.postMessage({
+          type: 'PM_START_DIRECT_MOVE',
+          payload: {
+            isMulti: false,
+            info: extractElementInfo(drag.target),
+            startClientX: drag.sx,
+            startClientY: drag.sy,
+            clientX: e.clientX,
+            clientY: e.clientY,
+          }
+        }, '*');
+        return;
+      }
+
       if (!marqueeState) return;
       var dx = e.clientX - marqueeState.sx;
       var dy = e.clientY - marqueeState.sy;
@@ -2586,6 +2726,10 @@ function getInspectorScript(isActive: boolean) {
     }, true);
 
     document.addEventListener('mouseup', function(e) {
+      if (pendingDrag) {
+        pendingDrag = null;
+        return;
+      }
       if (!marqueeState) return;
       var state = marqueeState;
       marqueeState = null;
@@ -3143,18 +3287,51 @@ function getInspectorScript(isActive: boolean) {
       }, '*');
     }, true);
 
-    window.addEventListener('contextmenu', function(e) {
+    window.addEventListener('dblclick', function(e) {
       if (!window.__PM_INSPECT_ACTIVE) return;
+      var target = e.target;
+      if (!target || target === document.body || target === document.documentElement) return;
+      e.preventDefault();
+      e.stopPropagation();
+      lastSelected = target;
+      if (!target.__PM_ORIGINAL) {
+        target.__PM_ORIGINAL = {
+          cssText: target.style.cssText,
+          innerHTML: target.innerHTML,
+        };
+      }
+      window.parent.postMessage({
+        type: 'PM_ELEMENT_DBLCLICK',
+        payload: extractElementInfo(target)
+      }, '*');
+    }, true);
+
+    window.addEventListener('contextmenu', function(e) {
+      if (e.shiftKey) return;
       e.preventDefault();
       e.stopPropagation();
       var target = e.target;
       if (!target || target === document.documentElement) target = document.body;
+      var hit = findSelectedHit(target);
+      var inMulti = Boolean(hit && hit.inMulti && multiSelected.length > 1);
+      if (inMulti) {
+        target = hit.el;
+      } else {
+        setMultiSelected([], true);
+      }
       lastSelected = target;
+      if (!target.__PM_ORIGINAL) {
+        target.__PM_ORIGINAL = {
+          cssText: target.style.cssText,
+          innerHTML: target.innerHTML,
+        };
+      }
       var info = extractElementInfo(target);
       window.parent.postMessage({
         type: 'PM_ELEMENT_CONTEXTMENU',
         payload: {
           info: info,
+          inMultiSelection: inMulti,
           clientX: e.clientX,
           clientY: e.clientY
         }
@@ -3170,6 +3347,7 @@ function getInspectorScript(isActive: boolean) {
         }
         if (!window.__PM_INSPECT_ACTIVE) {
           marqueeState = null;
+          pendingDrag = null;
           setMultiSelected([], true);
         } else {
           ensureMultiStyle();
@@ -3244,17 +3422,19 @@ function getInspectorScript(isActive: boolean) {
             }
           }
         }
-        if (typeof textContent === 'string' && textContent.length > 0) {
+        if (typeof textContent === 'string') {
           // Chỉ gán textContent nếu phần tử KHÔNG có phần tử con (leaf element)
           if (targetEl.children.length === 0) {
             targetEl.textContent = textContent;
           }
         }
-        var updated = extractElementInfo(targetEl);
-        window.parent.postMessage({
-          type: 'PM_SELECT_ELEMENT',
-          payload: updated
-        }, '*');
+        if (!payload.silent) {
+          var updated = extractElementInfo(targetEl);
+          window.parent.postMessage({
+            type: 'PM_SELECT_ELEMENT',
+            payload: updated
+          }, '*');
+        }
       } else if (e.data.type === 'PM_GET_DOM_TREE') {
         sendDomTree();
       } else if (e.data.type === 'PM_SELECT_BY_UID') {
@@ -3660,13 +3840,31 @@ function getInspectorScript(isActive: boolean) {
       }
     });
 
-    window.addEventListener('scroll', function() {
+    function emitScrollAndSelectionRect() {
+      var selectedRect = null;
+      var selectedUid = null;
+      if (lastSelected && lastSelected.isConnected) {
+        var r = lastSelected.getBoundingClientRect();
+        selectedUid = lastSelected.getAttribute('data-pm-uid') || null;
+        selectedRect = {
+          top: r.top,
+          left: r.left,
+          width: r.width,
+          height: r.height,
+        };
+      }
       window.parent.postMessage({
         type: 'PM_SCROLL',
         scrollX: window.scrollX || window.pageXOffset || 0,
         scrollY: window.scrollY || window.pageYOffset || 0,
+        selectedUid: selectedUid,
+        selectedRect: selectedRect,
       }, '*');
-    }, { passive: true });
+    }
+
+    // capture: true để bắt cả sự kiện cuộn của container con (overflow: auto), không chỉ window.
+    window.addEventListener('scroll', emitScrollAndSelectionRect, { passive: true, capture: true });
+    window.addEventListener('resize', emitScrollAndSelectionRect, { passive: true });
 
     function getReadableLabel(el) {
       if (!el) return '';
@@ -5970,6 +6168,12 @@ if (!gotLock) {
       handleQuitAttempt()
       return
     }
+    runner.stopAll()
+    terminalManager.killAll()
+    void mockApi.stop()
+  })
+
+  app.on('will-quit', () => {
     runner.stopAll()
     terminalManager.killAll()
     void mockApi.stop()
