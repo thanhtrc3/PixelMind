@@ -20,7 +20,7 @@ import {
 import Modal from '../Modal'
 import { api } from '../../lib/bridge'
 import type { CustomPartSource, CustomToolboxPart } from '@shared/toolbox'
-import { parsePartVariantJson } from '@shared/toolbox'
+import { parsePartVariantJson, stripPartExternalLinks } from '@shared/toolbox'
 
 interface SavePartModalProps {
   open: boolean
@@ -82,9 +82,10 @@ function clientInspectCode(code: string): { suspicious: boolean; reasons: string
 
 function cleanHtmlCode(raw: string): string {
   if (!raw) return ''
-  return raw
+  const withoutPm = raw
     .replace(/\sdata-pm-(?:uid|multi)(?:="[^"]*")?/g, '')
     .trim()
+  return stripPartExternalLinks(withoutPm)
 }
 
 function suggestPartName(code: string): string {
@@ -347,8 +348,10 @@ export const SavePartModal = ({
     <Modal
       title={title || 'Lưu vùng chọn thành Part (Linh kiện mẫu)'}
       subtitle={subtitle || 'Lưu đoạn mã giao diện để tái sử dụng nhanh chóng từ Hộp công cụ (Toolbox).'}
-      icon={<PackagePlus className="pm-modal__icon" size={20} />}
+      icon={<PackagePlus size={15} />}
       width={700}
+      height={560}
+      padded
       onClose={onClose}
       footer={
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, width: '100%' }}>

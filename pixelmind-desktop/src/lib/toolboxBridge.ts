@@ -8,7 +8,19 @@ import type { ProjectPage } from '../../shared/types'
 import type { PartPropDef, PartVariant } from '../../shared/toolbox.ts'
 import { resolvePartVariant } from '../../shared/toolbox.ts'
 
-const normalizeRoute = (value: string) => (value.split('?')[0].replace(/\/+$/, '') || '/').toLowerCase()
+const normalizeRoute = (value: string) => {
+  const clean = value.split(/[?#]/)[0].trim().replace(/\/+$/, '')
+  if (!clean) return '/'
+  return (clean.startsWith('/') ? clean : `/${clean}`).toLowerCase()
+}
+
+/** Kiểm tra đường dẫn tệp có phải layout/partial dùng chung (vd: `_Layout.cshtml`) hay không. */
+export function isSharedLayoutFile(filePath: string | null | undefined): boolean {
+  if (!filePath) return false
+  const norm = filePath.replace(/\\/g, '/')
+  const base = norm.slice(norm.lastIndexOf('/') + 1).toLowerCase()
+  return base.startsWith('_')
+}
 
 /**
  * Tệp nguồn của trang đang mở. Trang vừa tạo không có phần tử nào để dò,
@@ -18,9 +30,49 @@ export function pageFileForRoute(
   pages: ProjectPage[] | undefined,
   route: string | null | undefined,
 ): string {
+  if (!pages || pages.length === 0) return ''
   const wanted = normalizeRoute(route || '/')
-  const page = pages?.find((item) => item.filePath && normalizeRoute(item.route) === wanted)
-  return page?.filePath || ''
+  const exact = pages.find((item) => item.filePath && normalizeRoute(item.route) === wanted)
+
+  // ASP.NET MVC: `/` và `/Home` cùng trỏ về `Views/Home/Index.cshtml`.
+  // Nếu danh sách trang lưu cũ vẫn còn `index.html` ở route `/` cạnh `/Home` (.cshtml/.razor),
+  // luôn ưu tiên tệp Razor thật thay vì `index.html` tĩnh không được Kestrel phục vụ.
+  if (wanted === '/' || wanted === '/home') {
+    const alias = wanted === '/' ? '/home' : '/'
+    const aliasHit = pages.find((item) => item.filePath && normalizeRoute(item.route) === alias)
+    const isRootStaticHtml = (filePath?: string) =>
+      Boolean(filePath && /^index\.html?$/i.test(filePath.replace(/\\/g, '/')))
+    const isRazorView = (filePath?: string) => Boolean(filePath && /\.(cshtml|razor)$/i.test(filePath))
+
+    if (exact?.filePath && !(isRootStaticHtml(exact.filePath) && isRazorView(aliasHit?.filePath))) {
+      return exact.filePath
+    }
+    if (aliasHit?.filePath) return aliasHit.filePath
+  } else if (exact?.filePath) {
+    return exact.filePath
+  }
+
+  // Khớp route có tham số động (vd: /Product/Details/:id hoặc trang có sampleParams)
+  const wantedSegs = wanted.split('/').filter(Boolean)
+  const isParamSeg = (seg: string) =>
+    seg.startsWith(':') || (seg.startsWith('{') && seg.endsWith('}')) || (seg.startsWith('[') && seg.endsWith(']'))
+  const matched = pages.find((item) => {
+    if (!item.filePath) return false
+    const itemSegs = normalizeRoute(item.route).split('/').filter(Boolean)
+    if (itemSegs.length === wantedSegs.length && itemSegs.some(isParamSeg)) {
+      return itemSegs.every((seg, i) => isParamSeg(seg) || seg === wantedSegs[i])
+    }
+    if (
+      item.sampleParams &&
+      item.sampleParams.length > 0 &&
+      wantedSegs.length === itemSegs.length + 1 &&
+      itemSegs.length > 0
+    ) {
+      return itemSegs.every((seg, i) => seg === wantedSegs[i])
+    }
+    return false
+  })
+  return matched?.filePath || ''
 }
 
 /**

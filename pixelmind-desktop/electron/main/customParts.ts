@@ -9,17 +9,18 @@
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type {
-  CustomPartDeleteResult,
-  CustomPartInput,
-  CustomPartLanguage,
-  CustomPartListResult,
-  CustomPartSaveResult,
-  CustomPartSource,
-  CustomToolboxPart,
-  PartPropDef,
-  PartVariant,
-} from '../../shared/toolbox'
+import {
+  stripPartExternalLinks,
+  type CustomPartDeleteResult,
+  type CustomPartInput,
+  type CustomPartLanguage,
+  type CustomPartListResult,
+  type CustomPartSaveResult,
+  type CustomPartSource,
+  type CustomToolboxPart,
+  type PartPropDef,
+  type PartVariant,
+} from '../../shared/toolbox.ts'
 
 const STORE_FILE = 'custom-parts.json'
 const MAX_NAME = 80
@@ -385,15 +386,17 @@ export async function saveCustomPart(
     }
   }
 
+  // Tách liên kết chuyển trang / endpoint ngoài để Part lưu xuống luôn độc lập
+  const cleanHtml = stripPartExternalLinks(html)
   const language: CustomPartLanguage = input?.language === 'jsx' ? 'jsx' : 'html'
   const now = Date.now()
-  const preview = input?.preview || generatePartPreviewSvg(html, input?.css)
+  const preview = input?.preview || generatePartPreviewSvg(cleanHtml, input?.css)
 
   const part: CustomToolboxPart = {
     id: `part_${now.toString(36)}_${randomUUID().slice(0, 8)}`,
     name,
     description: description.slice(0, MAX_DESCRIPTION),
-    html,
+    html: cleanHtml,
     css: input?.css?.trim() || undefined,
     js: input?.js?.trim() || undefined,
     preview,

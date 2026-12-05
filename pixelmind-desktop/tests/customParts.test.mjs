@@ -10,6 +10,7 @@ import {
   saveCustomPart,
   deleteCustomPart,
 } from '../electron/main/customParts.ts'
+import { isNavigationScript, stripPartExternalLinks } from '../shared/toolbox.ts'
 
 test('inspectSuspiciousCode detects dangerous scripts and patterns', () => {
   // Safe HTML
@@ -142,5 +143,51 @@ test('tu choi bien the chua ma nguy hiem hoac ten prop sai', async () => {
     props: [{ name: '1 bad', defaultValue: 'x' }],
   })
   assert.equal(badName.success, false)
+})
+
+test('stripPartExternalLinks và saveCustomPart tách sạch liên kết trang/controller, giữ nguyên HTML/CSS/UI', async () => {
+  const raw = [
+    '<div class="nav-wrap">',
+    '  <a href="/Auth/Login" asp-controller="Auth" asp-action="Login" target="_blank" rel="noopener" class="btn-login">Đăng nhập</a>',
+    '  <a href="{{ctaUrl}}" class="btn-dyn">{{label}}</a>',
+    '  <form action="/Product/Create" method="post"><button formaction="/Product/Draft" onclick="window.location.href=\'/home\'">Gửi</button></form>',
+    '  <button routerlink="/cart" hx-get="/api/cart" data-href="/cart" onclick="alert(1)">UI</button>',
+    '  <img src="/img/logo.png" alt="Logo" />',
+    '</div>',
+  ].join('\n')
+
+  const cleaned = stripPartExternalLinks(raw)
+  assert.ok(!cleaned.includes('/Auth/Login'), 'phải trung hoà href dẫn sang trang khác')
+  assert.ok(!cleaned.includes('asp-controller'), 'phải gỡ asp-controller')
+  assert.ok(!cleaned.includes('asp-action'), 'phải gỡ asp-action')
+  assert.ok(!cleaned.includes('target="_blank"'), 'phải gỡ target="_blank" trên link đã trung hoà')
+  assert.ok(cleaned.includes('href="#"'), 'giữ href="#" để bảo toàn style thẻ <a>')
+  assert.ok(cleaned.includes('href="{{ctaUrl}}"'), 'giữ placeholder biến thể {{...}}')
+  assert.ok(!cleaned.includes('/Product/Create'), 'phải trung hoà form action')
+  assert.ok(!cleaned.includes('formaction='), 'phải gỡ formaction')
+  assert.ok(!cleaned.includes('window.location'), 'phải gỡ onclick chuyển trang')
+  assert.ok(!cleaned.includes('routerlink='), 'phải gỡ routerlink')
+  assert.ok(!cleaned.includes('hx-get='), 'phải gỡ hx-get')
+  assert.ok(!cleaned.includes('data-href='), 'phải gỡ data-href')
+  assert.ok(cleaned.includes('onclick="alert(1)"'), 'giữ nguyên handler UI không chuyển trang')
+  assert.ok(cleaned.includes('src="/img/logo.png"'), 'giữ nguyên thẻ ảnh')
+
+  assert.equal(isNavigationScript('window.location.href = "/login"'), true)
+  assert.equal(isNavigationScript('el.classList.toggle("open")'), false)
+
+  const dir = await fs.mkdtemp(join(tmpdir(), 'pm-parts-clean-links-'))
+  try {
+    const saved = await saveCustomPart(dir, {
+      name: 'Nút đăng nhập',
+      html: '<a href="/Auth/Login" asp-action="Login" class="btn-login">Đăng nhập</a>',
+      css: '.btn-login { background: red; }',
+    })
+    assert.equal(saved.success, true)
+    assert.ok(!saved.part.html.includes('/Auth/Login'))
+    assert.ok(!saved.part.html.includes('asp-action'))
+    assert.ok(saved.part.html.includes('href="#"'))
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
 })
 

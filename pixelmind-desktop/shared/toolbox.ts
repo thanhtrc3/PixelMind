@@ -473,3 +473,67 @@ export function parsePartVariantJson(text: string):
   }
   return { ok: true, props: outProps, variants: outVariants }
 }
+
+const PLACEHOLDER_VALUE_RE = /^\s*\{\{\s*[a-zA-Z][\w-]*\s*\}\}\s*$/
+
+const NAV_ATTR_RE =
+  /\s+(?:asp-(?:controller|action|area|page|page-handler|route(?:-[\w-]+)?|fragment|host|protocol|all-route-data)|formaction|routerlink|ng-reflect-router-link|data-(?:href|url|link|navigate|route)|hx-(?:get|post|put|delete|patch|push-url))\s*(?:=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi
+
+const INLINE_NAV_EVENT_RE = /\s+on[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)')/gi
+
+const NAV_JS_EXPR_RE =
+  /\b(?:window\.)?location(?:\.(?:href|assign|replace|pathname))?\b|\bwindow\.open\s*\(|\bhistory\.(?:pushState|replaceState)\s*\(|\bnavigate\s*\(/i
+
+export function isNavigationScript(js: string): boolean {
+  if (!js) return false
+  return /\b(?:window\.)?location(?:\s*=|\.(?:href\s*=|assign\s*\(|replace\s*\())|\bwindow\.open\s*\(/i.test(js)
+}
+
+/**
+ * Tách Part khỏi các liên kết chuyển trang / endpoint cũ (href, action, asp-action,
+ * routerlink, hx-*, onclick chuyển trang…) để Part chỉ giữ HTML/CSS/JS thuần khi tái sử dụng.
+ */
+export function stripPartExternalLinks(html: string): string {
+  if (!html) return ''
+  return html.replace(/<([a-zA-Z][\w:-]*)(\s[^>]*?)?(\s*\/?)>/g, (full, tag: string, rawAttrs = '', close: string) => {
+    if (!rawAttrs) return full
+    const lowerTag = tag.toLowerCase()
+    let attrs = rawAttrs
+
+    attrs = attrs.replace(NAV_ATTR_RE, '')
+
+    attrs = attrs.replace(INLINE_NAV_EVENT_RE, (m: string, dq?: string, sq?: string) => {
+      const body = dq ?? sq ?? ''
+      return NAV_JS_EXPR_RE.test(body) ? '' : m
+    })
+
+    if (lowerTag === 'a' || lowerTag === 'area') {
+      let neutralizedHref = false
+      attrs = attrs.replace(
+        /(\s+href\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i,
+        (m: string, prefix: string, dq?: string, sq?: string, uq?: string) => {
+          const val = (dq ?? sq ?? uq ?? '').trim()
+          if (val === '#' || PLACEHOLDER_VALUE_RE.test(val)) return m
+          neutralizedHref = true
+          return `${prefix}"#"`
+        },
+      )
+      if (neutralizedHref) {
+        attrs = attrs.replace(/\s+(?:target|rel)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      }
+    }
+
+    if (lowerTag === 'form') {
+      attrs = attrs.replace(
+        /(\s+action\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i,
+        (m: string, prefix: string, dq?: string, sq?: string, uq?: string) => {
+          const val = (dq ?? sq ?? uq ?? '').trim()
+          if (val === '#' || PLACEHOLDER_VALUE_RE.test(val)) return m
+          return `${prefix}"#"`
+        },
+      )
+    }
+
+    return `<${tag}${attrs}${close}>`
+  })
+}

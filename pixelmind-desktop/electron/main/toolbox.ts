@@ -203,17 +203,29 @@ function escapeRegExp(value: string): string {
 }
 
 const LAYOUT_OUTLET_RE = /@RenderBody\s*\(\s*\)|<router-view\b|<NuxtPage\b|<router-outlet\b|@yield\s*\(/i
+const OUTLET_LANDMARK_RE = /^(?:main|body|section)$/i
 
-function scoreCandidate(content: string, candidate: Candidate, target: ElementMutationTarget): number {
+function isLayoutOutletRange(content: string, range: ElementRangeInfo): boolean {
+  return !range.selfClosing && LAYOUT_OUTLET_RE.test(content.slice(range.contentStart, range.contentEnd))
+}
+
+function layoutOutletError(verb: string, tagName?: string): string {
+  const tag = tagName ? `thẻ <${tagName.toLowerCase()}>` : 'khung chứa nội dung chính'
+  return `Không thể ${verb} ${tag} vì đang chứa @RenderBody() / router-view của Layout dùng chung.`
+}
+
+function scoreCandidate(
+  content: string,
+  candidate: Candidate,
+  target: ElementMutationTarget,
+  allowLayoutOutlet = false,
+): number {
   const { tag } = candidate
   const tagName = (target.tagName || '').toLowerCase()
   if (tagName && tag.name.toLowerCase() !== tagName) return -1
 
-  // Tuyệt đối không khớp vùng khung chứa @RenderBody() / <router-view> của Layout làm phần tử mục tiêu
-  if (
-    !candidate.range.selfClosing &&
-    LAYOUT_OUTLET_RE.test(content.slice(candidate.range.contentStart, candidate.range.contentEnd))
-  ) {
+  // Mặc định tránh khớp khung chứa @RenderBody() / <router-view> để không bắt nhầm phần tử trang con.
+  if (!allowLayoutOutlet && isLayoutOutletRange(content, candidate.range)) {
     return -1
   }
 
@@ -269,19 +281,42 @@ function scoreCandidate(content: string, candidate: Candidate, target: ElementMu
 function findBestCandidate(
   content: string,
   target: ElementMutationTarget,
+  allowLayoutOutlet = false,
 ): { candidate: Candidate; score: number } | null {
+  const candidates = collectCandidates(content)
   let best: { candidate: Candidate; score: number } | null = null
-  for (const candidate of collectCandidates(content)) {
-    const score = scoreCandidate(content, candidate, target)
+  for (const candidate of candidates) {
+    const score = scoreCandidate(content, candidate, target, false)
     if (score < 0) continue
     if (!best || score > best.score) best = { candidate, score }
   }
-  if (!best) return null
   // Khi không có tagName (ví dụ chèn vào cuối trang) chỉ chấp nhận ứng viên
   // có tín hiệu nhận dạng thật (id/class/text/dòng), tránh bắt nhầm thẻ đầu tiên.
   const minScore = target.tagName ? 8 : 1
-  if (best.score < minScore) return null
-  return best
+  if (best && best.score >= minScore) return best
+
+  if (!allowLayoutOutlet || !target.tagName) return null
+
+  // Lượt phụ: chỉ khớp thẻ bọc @RenderBody() (vd <main>) khi không tìm thấy phần tử thường nào,
+  // để sửa thuộc tính (id/class) hoặc báo rõ lý do bảo vệ thay vì báo "không dò được phần tử".
+  let outletBest: { candidate: Candidate; score: number } | null = null
+  for (const candidate of candidates) {
+    if (!isLayoutOutletRange(content, candidate.range)) continue
+    const score = scoreCandidate(content, candidate, target, true)
+    if (score < 0) continue
+    const strongMatch = OUTLET_LANDMARK_RE.test(candidate.tag.name) || score > 8
+    if (!strongMatch) continue
+    if (
+      !outletBest ||
+      score > outletBest.score ||
+      (score === outletBest.score &&
+        candidate.range.endOffset - candidate.range.startOffset <
+          outletBest.candidate.range.endOffset - outletBest.candidate.range.startOffset)
+    ) {
+      outletBest = { candidate, score }
+    }
+  }
+  return outletBest
 }
 
 /* ─────────────────────── Diff / preview ─────────────────────── */
@@ -388,8 +423,8 @@ function isIgnoredTemplateFile(fullPath: string): boolean {
 
 function getRouteCandidates(currentPath?: string): string[] {
   if (!currentPath) return []
-  const clean = currentPath.split('?')[0].replace(/^\/+|\/+$/g, '')
-  if (!clean || clean === 'home') {
+  const clean = currentPath.split(/[?#]/)[0].replace(/^\/+|\/+$/g, '')
+  if (!clean || clean.toLowerCase() === 'home') {
     return [
       'Views/Home/Index.cshtml',
       'Pages/Index.cshtml',
@@ -406,8 +441,13 @@ function getRouteCandidates(currentPath?: string): string[] {
   const list: string[] = []
   if (parts.length === 1) {
     const name = parts[0]
-    const cap = name.charAt(0).toUpperCase() + name.slice(1)
+    const cap = name
+      .split(/[^A-Za-z0-9]+/)
+      .filter(Boolean)
+      .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
+      .join('') || name.charAt(0).toUpperCase() + name.slice(1)
     list.push(`Views/${cap}/Index.cshtml`)
+    list.push(`Views/${cap}.cshtml`)
     list.push(`Views/Home/${cap}.cshtml`)
     list.push(`Pages/${cap}/Index.cshtml`)
     list.push(`Pages/${cap}.cshtml`)
@@ -416,30 +456,70 @@ function getRouteCandidates(currentPath?: string): string[] {
     list.push(`src/pages/${cap}.vue`)
     list.push(`src/pages/${name}.vue`)
   } else if (parts.length === 2) {
-    const c1 = parts[0].charAt(0).toUpperCase() + parts[0].slice(1)
-    const c2 = parts[1].charAt(0).toUpperCase() + parts[1].slice(1)
+    const toCap = (seg: string) =>
+      seg
+        .split(/[^A-Za-z0-9]+/)
+        .filter(Boolean)
+        .map((s) => s.charAt(0).toUpperCase() + s.slice(1))
+        .join('') || seg.charAt(0).toUpperCase() + seg.slice(1)
+    const c1 = toCap(parts[0])
+    const c2 = toCap(parts[1])
     list.push(`Views/${c1}/${c2}.cshtml`)
     list.push(`Pages/${c1}/${c2}.cshtml`)
     list.push(`src/pages/${c1}/${c2}.tsx`)
+  } else if (parts.length >= 3) {
+    const caps = parts.map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+    list.push(`Areas/${caps[0]}/Views/${caps.slice(1).join('/')}.cshtml`)
+    list.push(`Areas/${caps[0]}/Pages/${caps.slice(1).join('/')}.cshtml`)
+    list.push(`Views/${caps.join('/')}.cshtml`)
+    list.push(`Pages/${caps.join('/')}.cshtml`)
+    // Route chi tiết có ID ở đoạn cuối (vd: /Product/Details/1 -> Views/Product/Details.cshtml)
+    if (parts.length === 3 && (/^\d+$/.test(parts[2]) || /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(parts[2]))) {
+      list.push(`Views/${caps[0]}/${caps[1]}.cshtml`)
+      list.push(`Pages/${caps[0]}/${caps[1]}.cshtml`)
+    }
   }
   // Cùng quy ước route → tệp mà lúc tạo trang PixelMind dùng, để chèn part vào
   // đúng tệp của trang mới thay vì rơi về trang chủ.
   list.push(
     `${clean}/index.html`,
     `${clean}.html`,
+    `${clean}/index.php`,
+    `resources/views/${clean}/index.blade.php`,
+    `resources/views/${clean}.blade.php`,
     `app/${clean}/page.tsx`,
     `app/${clean}/page.jsx`,
     `src/app/${clean}/page.tsx`,
     `src/app/${clean}/page.jsx`,
+    `pages/${clean}/index.tsx`,
+    `pages/${clean}/index.jsx`,
+    `src/pages/${clean}/index.tsx`,
+    `src/pages/${clean}/index.jsx`,
     `pages/${clean}.tsx`,
     `pages/${clean}.jsx`,
     `src/routes/${clean}/+page.svelte`,
     `routes/${clean}/+page.svelte`,
+    `pages/${clean}/index.astro`,
+    `src/pages/${clean}/index.astro`,
     `pages/${clean}.astro`,
     `src/pages/${clean}.astro`,
+    `pages/${clean}/index.vue`,
+    `src/pages/${clean}/index.vue`,
     `pages/${clean}.vue`,
   )
   return list
+}
+
+async function isStaleRootHtmlInAspNet(projectPath: string, fullPath: string): Promise<boolean> {
+  const rel = relative(projectPath, fullPath).replace(/\\/g, '/').toLowerCase()
+  if (rel !== 'index.html' && rel !== 'index.htm') return false
+  for (const candidate of ['Views/Home/Index.cshtml', 'Pages/Index.cshtml']) {
+    try {
+      await fs.access(join(projectPath, candidate))
+      return true
+    } catch {}
+  }
+  return false
 }
 
 async function resolveSourceFile(
@@ -447,16 +527,26 @@ async function resolveSourceFile(
   target: ElementMutationTarget,
   kind: string,
 ): Promise<{ fullPath: string; content: string; range: ElementRangeInfo | null } | null> {
-  if (target.fullPath && isInsideProject(projectPath, target.fullPath) && !isIgnoredTemplateFile(target.fullPath)) {
+  const isSharedTarget = Boolean(target.fullPath && basename(target.fullPath).startsWith('_'))
+  const skipStaleRootHtml = Boolean(
+    kind === 'insert' && target.fullPath && (await isStaleRootHtmlInAspNet(projectPath, target.fullPath)),
+  )
+  // Khi chèn (insert), KHÔNG bao giờ chèn vào layout/partial dùng chung (_Layout.cshtml)
+  // hay tệp `index.html` tĩnh sót ở gốc dự án ASP.NET Core: bỏ qua để dò đúng view theo route.
+  if (
+    target.fullPath &&
+    isInsideProject(projectPath, target.fullPath) &&
+    !isIgnoredTemplateFile(target.fullPath) &&
+    !(kind === 'insert' && isSharedTarget) &&
+    !skipStaleRootHtml
+  ) {
     try {
       const content = await fs.readFile(target.fullPath, 'utf8')
-      const best = findBestCandidate(content, target)
+      const best = findBestCandidate(content, target, kind !== 'insert')
       if (best) {
         return { fullPath: target.fullPath, content, range: best.candidate.range }
       }
       if (kind === 'insert') {
-        // Không chèn part vào layout/view dùng chung: part sẽ lặp lại trên mọi trang.
-        if (basename(target.fullPath).startsWith('_')) return null
         return { fullPath: target.fullPath, content, range: null }
       }
       // Không thấy trong tệp đã dò — tiếp tục quét các tệp khác bên dưới.
@@ -478,11 +568,50 @@ async function resolveSourceFile(
     } catch {}
   }
 
+  // Nếu dự án nằm trong thư mục con (vd: Solution/WebApp/Views/Tests.cshtml) hoặc khác hoa/thường:
+  // dò khớp theo hậu tố đường dẫn trong danh sách tệp mã nguồn.
+  let walkedCodeFiles: string[] | null = null
+  const getWalkedCodeFiles = async (): Promise<string[]> => {
+    if (walkedCodeFiles) return walkedCodeFiles
+    const files = await walkFiles(projectPath, 900)
+    walkedCodeFiles = files.filter((file) => CODE_EXT.has(extname(file).toLowerCase()) && !isIgnoredTemplateFile(file))
+    return walkedCodeFiles
+  }
+
+  if (routeCandidates.length > 0 && !firstExistingRouteFile) {
+    const codeFiles = await getWalkedCodeFiles()
+    const normalizedFiles = codeFiles.map((fullPath) => ({
+      fullPath,
+      relLower: relative(projectPath, fullPath).replace(/\\/g, '/').toLowerCase(),
+    }))
+    for (const rel of routeCandidates) {
+      const needle = rel.replace(/\\/g, '/').toLowerCase()
+      const hit = normalizedFiles.find(
+        (entry) =>
+          !basename(entry.fullPath).startsWith('_') &&
+          (entry.relLower === needle || entry.relLower.endsWith(`/${needle}`)),
+      )
+      if (!hit) continue
+      try {
+        const content = await fs.readFile(hit.fullPath, 'utf8')
+        if (!firstExistingRouteFile) firstExistingRouteFile = { fullPath: hit.fullPath, content }
+        const best = findBestCandidate(content, target)
+        if (best) return { fullPath: hit.fullPath, content, range: best.candidate.range }
+      } catch {}
+    }
+  }
+
   // Nếu là thao tác chèn (insert) và trang hiện tại đã xác định được tệp mã nguồn tương ứng:
   // BẮT BUỘC chèn vào tệp của trang hiện tại (chèn vào container hoặc cuối file).
-  // Tuyệt đối KHÔNG ĐƯỢC quét sang các trang khác (như Product/Add.cshtml)!
+  // Tuyệt đối KHÔNG ĐƯỢC quét sang các trang khác (như Product/Add.cshtml hay _Layout.cshtml)!
   if (kind === 'insert' && firstExistingRouteFile) {
     return { fullPath: firstExistingRouteFile.fullPath, content: firstExistingRouteFile.content, range: null }
+  }
+
+  // Đã biết rõ route (vd: /tests hoặc /Account) nhưng không có tệp tương ứng cho route đó:
+  // TUYỆT ĐỐI không rơi sang trang chủ (Views/Home/Index.cshtml) hay _Layout.cshtml rồi báo "Đã lưu"!
+  if (kind === 'insert' && routeCandidates.length > 0) {
+    return null
   }
 
   // 2. Thử các điểm vào chuẩn (Entry Candidates), ưu tiên đúng phần mở rộng của framework dự án
@@ -520,11 +649,11 @@ async function resolveSourceFile(
   }
 
   // 3. Quét các tệp mã nguồn hợp lệ trong dự án (loại trừ các file hệ thống/metadata)
-  const files = await walkFiles(projectPath, 900)
-  const codeFiles = files.filter((file) => CODE_EXT.has(extname(file).toLowerCase()) && !isIgnoredTemplateFile(file))
+  const codeFiles = await getWalkedCodeFiles()
   let bestFile: { fullPath: string; content: string; range: ElementRangeInfo; score: number } | null = null
 
   for (const fullPath of codeFiles) {
+    if (kind === 'insert' && basename(fullPath).startsWith('_')) continue
     let content: string
     try {
       content = await fs.readFile(fullPath, 'utf8')
@@ -541,23 +670,32 @@ async function resolveSourceFile(
     return { fullPath: bestFile.fullPath, content: bestFile.content, range: bestFile.range }
   }
 
-  if (kind === 'insert') {
-    // Ưu tiên tệp theo route hiện tại
-    for (const rel of routeCandidates) {
-      const fullPath = join(projectPath, rel)
-      if (codeFiles.includes(fullPath)) {
-        try {
-          return { fullPath, content: await fs.readFile(fullPath, 'utf8'), range: null }
-        } catch {}
+  // Lượt cuối cho thao tác ngoài insert: nhận diện thẻ bọc @RenderBody() / router-view (vd <main> trong _Layout)
+  // để sửa id/class hoặc trả thông báo bảo vệ rõ ràng thay vì báo không tìm thấy.
+  if (kind !== 'insert' && target.tagName) {
+    let outletFile: { fullPath: string; content: string; range: ElementRangeInfo; score: number } | null = null
+    for (const fullPath of codeFiles) {
+      let content: string
+      try {
+        content = await fs.readFile(fullPath, 'utf8')
+      } catch {
+        continue
+      }
+      if (!LAYOUT_OUTLET_RE.test(content)) continue
+      const best = findBestCandidate(content, target, true)
+      if (best && (!outletFile || best.score > outletFile.score)) {
+        outletFile = { fullPath, content, range: best.candidate.range, score: best.score }
       }
     }
-    // Đã biết route nhưng không có tệp tương ứng: KHÔNG đoán bừa sang tệp khác
-    // (part sẽ rơi nhầm trang hoặc vào layout dùng chung).
-    if (routeCandidates.length === 0) {
-      const htmlFile = codeFiles.find((file) => /\.(html?|php|cshtml|razor)$/i.test(file) && !basename(file).startsWith('_'))
-      if (htmlFile) {
-        return { fullPath: htmlFile, content: await fs.readFile(htmlFile, 'utf8'), range: null }
-      }
+    if (outletFile) {
+      return { fullPath: outletFile.fullPath, content: outletFile.content, range: outletFile.range }
+    }
+  }
+
+  if (kind === 'insert' && routeCandidates.length === 0) {
+    const htmlFile = codeFiles.find((file) => /\.(html?|php|cshtml|razor)$/i.test(file) && !basename(file).startsWith('_'))
+    if (htmlFile) {
+      return { fullPath: htmlFile, content: await fs.readFile(htmlFile, 'utf8'), range: null }
     }
   }
   return null
@@ -596,7 +734,8 @@ function jsToFrameworkBlock(js: string, framework: FrameworkKind): string {
     const safe = trimmed.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${')
     return `\n<script data-pm-toolbox dangerouslySetInnerHTML={{ __html: \`${safe}\` }} />`
   }
-  return `\n<script data-pm-toolbox>\n${trimmed}\n</script>`
+  const body = framework === 'razor' ? escapeRazor(trimmed) : trimmed
+  return `\n<script data-pm-toolbox>\n${body}\n</script>`
 }
 
 function appendToBody(content: string, block: string): { text: string; at: number } {
@@ -731,10 +870,10 @@ function mutateDelete(
   content: string,
   range: ElementRangeInfo,
 ): MutationPreview {
-  if (LAYOUT_OUTLET_RE.test(content.slice(range.startOffset, range.endOffset))) {
+  if (isLayoutOutletRange(content, range)) {
     return {
       success: false,
-      error: 'Không thể xoá khung chứa nội dung chính (@RenderBody / router-view) của Layout dùng chung.',
+      error: layoutOutletError('xoá', range.tagName),
     }
   }
   const start = lineStartAt(content, range.startOffset)
@@ -750,6 +889,12 @@ function mutateDuplicate(
   content: string,
   range: ElementRangeInfo,
 ): MutationPreview {
+  if (isLayoutOutletRange(content, range)) {
+    return {
+      success: false,
+      error: layoutOutletError('nhân bản', range.tagName),
+    }
+  }
   const block = content.slice(range.startOffset, range.endOffset)
   const at = Math.min(content.length, lineEndAt(content, Math.max(range.startOffset, range.endOffset - 1)) + 1)
   const needsLeadingNewline = at === content.length && content.length > 0 && !content.endsWith('\n')
@@ -806,6 +951,12 @@ function mutateAttributes(
   let newChangeEnd = range.openTagStart + nextOpen.length
 
   if (typeof payload.text === 'string' && !range.selfClosing) {
+    if (isLayoutOutletRange(content, range)) {
+      return {
+        success: false,
+        error: layoutOutletError('ghi đè nội dung chữ của', range.tagName),
+      }
+    }
     const openEnd = range.openTagStart + nextOpen.length
     const closeStart = openEnd + (range.contentEnd - range.openTagEnd)
     const before = nextContent.slice(0, openEnd)
@@ -850,6 +1001,12 @@ function mutateReparent(
   sourceRange: ElementRangeInfo,
   payload: ToolboxMutationPayload,
 ): MutationPreview {
+  if (isLayoutOutletRange(content, sourceRange)) {
+    return {
+      success: false,
+      error: layoutOutletError('di chuyển', sourceRange.tagName),
+    }
+  }
   const sourceLineStart = lineStartAt(content, sourceRange.startOffset)
   const sourceLineEnd = lineEndAt(content, Math.max(sourceRange.startOffset, sourceRange.endOffset - 1))
   const sourceEndWithNewline = sourceLineEnd < content.length ? sourceLineEnd + 1 : sourceLineEnd
@@ -1005,24 +1162,38 @@ async function runToolboxDeleteBatch(payload: ToolboxMutationPayload): Promise<M
   const candidates = collectCandidates(content)
   const usedOffsets = new Set<number>()
   const ranges: ElementRangeInfo[] = []
+  let blockedOutletTag: string | undefined
   for (const target of targets) {
     let best: { range: ElementRangeInfo; score: number } | null = null
     for (const candidate of candidates) {
       if (usedOffsets.has(candidate.range.startOffset)) continue
-      const score = scoreCandidate(content, candidate, target)
+      const score = scoreCandidate(content, candidate, target, false)
       if (score < 0) continue
       if (!best || score > best.score) best = { range: candidate.range, score }
     }
-    if (!best) continue
     const minScore = target.tagName ? 8 : 1
-    if (best.score < minScore) continue
-    if (LAYOUT_OUTLET_RE.test(content.slice(best.range.startOffset, best.range.endOffset))) continue
+    if (!best || best.score < minScore) {
+      const outletHit = findBestCandidate(content, target, true)
+      if (outletHit && isLayoutOutletRange(content, outletHit.candidate.range)) {
+        blockedOutletTag = blockedOutletTag || outletHit.candidate.range.tagName
+      }
+      continue
+    }
+    if (isLayoutOutletRange(content, best.range)) {
+      blockedOutletTag = blockedOutletTag || best.range.tagName
+      continue
+    }
     usedOffsets.add(best.range.startOffset)
     ranges.push(best.range)
   }
 
   if (ranges.length === 0) {
-    return { success: false, error: 'Không dò được phần tử nào trong mã nguồn.' }
+    return {
+      success: false,
+      error: blockedOutletTag
+        ? layoutOutletError('xoá', blockedOutletTag)
+        : 'Không dò được phần tử nào trong mã nguồn.',
+    }
   }
 
   // Loại các vùng nằm lồng trong vùng khác để không xoá chồng.

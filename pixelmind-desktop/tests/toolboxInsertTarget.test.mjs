@@ -4,7 +4,8 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { runToolboxMutation } from '../electron/main/toolbox.ts'
-import { pageFileForRoute } from '../src/lib/toolboxBridge.ts'
+import { detectPages } from '../electron/main/projects.ts'
+import { pageFileForRoute, isSharedLayoutFile } from '../src/lib/toolboxBridge.ts'
 import { buildSelectorMatcher, enclosingHtml, extractMatchedRules } from '../src/lib/partCapture.ts'
 
 const pageTemplate = (title) => `<!doctype html>
@@ -305,6 +306,25 @@ test('delete và delete-batch tuyệt đối không được xoá vùng <main>@R
     dryRun: false,
   })
   assert.equal(resSingle.success, false)
+  assert.match(resSingle.error, /@RenderBody/, 'Phải báo rõ lý do bảo vệ @RenderBody thay vì báo không tìm thấy')
+
+  const resWithoutFullPath = await runToolboxMutation({
+    kind: 'delete',
+    projectPath: dir,
+    target: { tagName: 'main', currentPath: '/' },
+    dryRun: false,
+  })
+  assert.equal(resWithoutFullPath.success, false)
+  assert.match(resWithoutFullPath.error, /@RenderBody/)
+
+  const resDup = await runToolboxMutation({
+    kind: 'duplicate',
+    projectPath: dir,
+    target: { tagName: 'main', fullPath: layout, lineNumber: 3 },
+    dryRun: false,
+  })
+  assert.equal(resDup.success, false)
+  assert.match(resDup.error, /@RenderBody/)
 
   const resBatch = await runToolboxMutation({
     kind: 'delete-batch',
@@ -313,5 +333,198 @@ test('delete và delete-batch tuyệt đối không được xoá vùng <main>@R
     dryRun: false,
   })
   assert.equal(resBatch.success, false)
+  assert.match(resBatch.error, /@RenderBody/)
   assert.equal(await fs.readFile(layout, 'utf8'), original, 'phải giữ nguyên @RenderBody()')
+
+  // Sửa class/id trên thẻ mở <main> vẫn an toàn và giữ nguyên @RenderBody(), còn ghi đè text thì bị chặn
+  const resText = await runToolboxMutation({
+    kind: 'attributes',
+    projectPath: dir,
+    target: { tagName: 'main', fullPath: layout, lineNumber: 3 },
+    text: 'Ghi đè mất RenderBody',
+    dryRun: false,
+  })
+  assert.equal(resText.success, false)
+  assert.match(resText.error, /@RenderBody/)
+
+  const resAttr = await runToolboxMutation({
+    kind: 'attributes',
+    projectPath: dir,
+    target: { tagName: 'main', fullPath: layout, lineNumber: 3 },
+    attributes: { class: 'page-main' },
+    dryRun: false,
+  })
+  assert.equal(resAttr.success, true)
+  const afterAttr = await fs.readFile(layout, 'utf8')
+  assert.ok(afterAttr.includes('<main class="page-main">'))
+  assert.ok(afterAttr.includes('@RenderBody()'))
+})
+
+test('chèn part khi target.fullPath trỏ nhầm vào _Layout.cshtml vẫn ghi đúng vào Views/Tests.cshtml theo route', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'pm-insert-razor-layout-fallback-'))
+  await fs.mkdir(join(dir, 'Views', 'Shared'), { recursive: true })
+  const layout = join(dir, 'Views', 'Shared', '_Layout.cshtml')
+  const testView = join(dir, 'Views', 'Tests.cshtml')
+  const layoutContent = '<html><body><header><a class="btn-login">Đăng nhập</a></header><main>@RenderBody()</main></body></html>\n'
+  await fs.writeFile(layout, layoutContent, 'utf8')
+  await fs.writeFile(testView, '@{\n    ViewData["Title"] = "Tests";\n}\n', 'utf8')
+
+  const result = await runToolboxMutation({
+    kind: 'insert',
+    projectPath: dir,
+    target: {
+      tagName: 'a',
+      className: 'btn-login',
+      textSnippet: 'Đăng nhập',
+      currentPath: '/tests',
+      fullPath: layout,
+      placement: 'after',
+    },
+    html: '<p class="pm-inserted-p">Đoạn văn mới</p>',
+    css: '.pm-inserted-p { color: #111; }',
+    js: 'const email = "a@b.com";',
+    dryRun: false,
+  })
+
+  assert.equal(result.success, true)
+  assert.equal(result.filePath, 'Views/Tests.cshtml')
+  const written = await fs.readFile(testView, 'utf8')
+  assert.ok(written.includes('pm-inserted-p'), 'HTML phải được ghi vào Views/Tests.cshtml')
+  assert.ok(written.includes('<style data-pm-toolbox>'), 'CSS phải được ghi vào Views/Tests.cshtml')
+  assert.ok(written.includes('a@@b.com'), 'JS trong Razor phải được escape ký tự @')
+  assert.equal(await fs.readFile(layout, 'utf8'), layoutContent, '_Layout.cshtml tuyệt đối không được bị sửa')
+})
+
+test('chèn part vào dự án ASP.NET lồng thư mục con và route chi tiết có ID ở cuối', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'pm-insert-razor-nested-'))
+  await fs.mkdir(join(dir, 'ToanVanShop', 'Views', 'Product'), { recursive: true })
+  const nestedTest = join(dir, 'ToanVanShop', 'Views', 'Tests.cshtml')
+  const detailView = join(dir, 'ToanVanShop', 'Views', 'Product', 'Details.cshtml')
+  await fs.writeFile(nestedTest, '@{\n    ViewData["Title"] = "Tests";\n}\n', 'utf8')
+  await fs.writeFile(detailView, '<main><h1>Chi tiết</h1></main>\n', 'utf8')
+
+  const nestedRes = await runToolboxMutation({
+    kind: 'insert',
+    projectPath: dir,
+    target: { uid: 'pm_body', placement: 'inside', currentPath: '/tests#section-1' },
+    html: '<div class="pm-nested-part">Nested</div>',
+    dryRun: false,
+  })
+  assert.equal(nestedRes.success, true)
+  assert.equal(nestedRes.filePath, 'ToanVanShop/Views/Tests.cshtml')
+  assert.ok((await fs.readFile(nestedTest, 'utf8')).includes('pm-nested-part'))
+
+  const detailRes = await runToolboxMutation({
+    kind: 'insert',
+    projectPath: dir,
+    target: { uid: 'pm_body', placement: 'inside', currentPath: '/Product/Details/42' },
+    html: '<div class="pm-detail-part">Detail</div>',
+    dryRun: false,
+  })
+  assert.equal(detailRes.success, true)
+  assert.equal(detailRes.filePath, 'ToanVanShop/Views/Product/Details.cshtml')
+  assert.ok((await fs.readFile(detailView, 'utf8')).includes('pm-detail-part'))
+})
+
+test('route không có tệp nguồn vẫn báo lỗi dù target khớp text ở trang chủ và _Layout', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'pm-insert-missing-route-'))
+  await fs.mkdir(join(dir, 'Views', 'Home'), { recursive: true })
+  await fs.mkdir(join(dir, 'Views', 'Shared'), { recursive: true })
+  const home = join(dir, 'Views', 'Home', 'Index.cshtml')
+  const layout = join(dir, 'Views', 'Shared', '_Layout.cshtml')
+  const homeContent = '<main><a class="btn-login">Đăng nhập</a></main>\n'
+  const layoutContent = '<html><body><header><a class="btn-login">Đăng nhập</a></header>@RenderBody()</body></html>\n'
+  await fs.writeFile(home, homeContent, 'utf8')
+  await fs.writeFile(layout, layoutContent, 'utf8')
+
+  const res = await runToolboxMutation({
+    kind: 'insert',
+    projectPath: dir,
+    target: { tagName: 'a', className: 'btn-login', textSnippet: 'Đăng nhập', currentPath: '/missing' },
+    html: '<div class="pm-should-not-leak">Leak</div>',
+    dryRun: false,
+  })
+
+  assert.equal(res.success, false)
+  assert.equal(await fs.readFile(home, 'utf8'), homeContent, 'không được ghi nhầm sang Views/Home/Index.cshtml')
+  assert.equal(await fs.readFile(layout, 'utf8'), layoutContent, 'không được ghi nhầm sang _Layout.cshtml')
+})
+
+test('pageFileForRoute hỗ trợ hash/tham số động và isSharedLayoutFile nhận diện tệp layout dùng chung', () => {
+  const pages = [
+    { id: '0', route: '/Home', title: 'Home', filePath: 'Views/Home/Index.cshtml' },
+    { id: '1', route: '/tests', title: 'Tests', filePath: 'Views/Tests.cshtml' },
+    { id: '2', route: '/Product/Details', title: 'Details', filePath: 'Views/Product/Details.cshtml', sampleParams: ['1', '2'] },
+    { id: '3', route: '/Product/Edit/:id', title: 'Edit', filePath: 'Views/Product/Edit.cshtml' },
+  ]
+  assert.equal(pageFileForRoute(pages, '/'), 'Views/Home/Index.cshtml')
+  assert.equal(pageFileForRoute(pages, '/Home'), 'Views/Home/Index.cshtml')
+  assert.equal(pageFileForRoute(pages, 'tests#top'), 'Views/Tests.cshtml')
+  assert.equal(pageFileForRoute(pages, '/Product/Details/99'), 'Views/Product/Details.cshtml')
+  assert.equal(pageFileForRoute(pages, '/Product/Edit/7'), 'Views/Product/Edit.cshtml')
+  assert.equal(pageFileForRoute(pages, '/tests/other'), '')
+
+  assert.equal(isSharedLayoutFile('Views/Shared/_Layout.cshtml'), true)
+  assert.equal(isSharedLayoutFile('D:\\Proj\\Views\\Shared\\_Header.cshtml'), true)
+  assert.equal(isSharedLayoutFile('Views/Tests.cshtml'), false)
+  assert.equal(isSharedLayoutFile(undefined), false)
+})
+
+test('ASP.NET Core MVC có sẵn index.html ở gốc không bị index.html chiếm route / hoặc hút mất part khi chèn', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'pm-aspnet-root-html-'))
+  await fs.mkdir(join(dir, 'Views', 'Home'), { recursive: true })
+  const homeView = join(dir, 'Views', 'Home', 'Index.cshtml')
+  const strayHtml = join(dir, 'index.html')
+  const strayOriginal = '<!doctype html><html><body><h1>Static leftover</h1></body></html>\n'
+  await fs.writeFile(homeView, '<section class="hero"><h1>PixelShop</h1></section>\n', 'utf8')
+  await fs.writeFile(strayHtml, strayOriginal, 'utf8')
+
+  try {
+    // 1. detectPages không thêm root index.html vào danh sách trang của ASP.NET Core MVC
+    const detected = await detectPages(dir)
+    assert.equal(
+      detected.some((p) => p.route === '/Home' && p.filePath === 'Views/Home/Index.cshtml'),
+      true,
+    )
+    assert.equal(
+      detected.some((p) => (p.filePath || '').toLowerCase() === 'index.html'),
+      false,
+      'index.html ở gốc dự án ASP.NET Core không được đăng ký làm trang /',
+    )
+
+    // 2. Ngay cả khi store cũ còn lưu cả / -> index.html lẫn /Home -> Views/Home/Index.cshtml,
+    // pageFileForRoute('/') vẫn ưu tiên Views/Home/Index.cshtml
+    const staleCachedPages = [
+      { id: '1', route: '/Home', title: 'Home', filePath: 'Views/Home/Index.cshtml' },
+      { id: '2', route: '/', title: 'Legacy', filePath: 'index.html' },
+    ]
+    assert.equal(pageFileForRoute(staleCachedPages, '/'), 'Views/Home/Index.cshtml')
+    assert.equal(pageFileForRoute(staleCachedPages, '/Home'), 'Views/Home/Index.cshtml')
+
+    // 3. runToolboxMutation bỏ qua stale fullPath trỏ về root index.html và ghi đúng vào Views/Home/Index.cshtml
+    const res = await runToolboxMutation({
+      kind: 'insert',
+      projectPath: dir,
+      target: { uid: 'pm_body', placement: 'inside', currentPath: '/', fullPath: strayHtml },
+      html: '<section class="pm-inserted"><h2>Tiêu đề section</h2></section>',
+      dryRun: false,
+    })
+    assert.equal(res.success, true)
+    assert.equal(res.filePath, 'Views/Home/Index.cshtml')
+    assert.ok((await fs.readFile(homeView, 'utf8')).includes('Tiêu đề section'))
+    assert.equal(await fs.readFile(strayHtml, 'utf8'), strayOriginal, 'không được ghi part vào index.html gốc')
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('dự án web tĩnh thuần vẫn nhận diện index.html ở gốc như bình thường', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'pm-static-detect-'))
+  await fs.writeFile(join(dir, 'index.html'), '<html><head><title>Static</title></head><body>Hi</body></html>', 'utf8')
+  try {
+    const detected = await detectPages(dir)
+    assert.equal(detected.some((p) => p.route === '/' && p.filePath === 'index.html'), true)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
 })
