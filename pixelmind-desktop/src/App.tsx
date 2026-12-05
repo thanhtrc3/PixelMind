@@ -127,7 +127,7 @@ const App = () => {
     readStoredFlag(LAYOUT_KEYS.bottomPanel, true),
   )
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(() =>
-    readStoredFlag(LAYOUT_KEYS.rightPanel, true),
+    readStoredFlag(LAYOUT_KEYS.rightPanel, false) && !readStoredFlag(LAYOUT_KEYS.aiPanel, false),
   )
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('files')
 
@@ -1279,6 +1279,7 @@ const App = () => {
         setIsSidebarOpen(false)
         setIsBottomPanelOpen(false)
         setIsRightPanelOpen(false)
+        setAiPanelOpen(false)
         break
       case 'toggle-inspect':
         setView('workspace')
@@ -1666,6 +1667,7 @@ const App = () => {
         disabled: !project,
         run: () => {
           setView('workspace')
+          setIsRightPanelOpen(false)
           setAiPanelOpen(true)
         },
       },
@@ -1770,11 +1772,23 @@ const App = () => {
         isBottomPanelOpen={isBottomPanelOpen}
         onToggleBottomPanel={() => setIsBottomPanelOpen((v) => !v)}
         isRightPanelOpen={isRightPanelOpen}
-        onToggleRightPanel={() => setIsRightPanelOpen((v) => !v)}
+        onToggleRightPanel={() => {
+          if (isRightPanelOpen && !aiPanelOpen) {
+            setIsRightPanelOpen(false)
+          } else {
+            setAiPanelOpen(false)
+            setIsRightPanelOpen(true)
+          }
+        }}
         aiOpen={aiPanelOpen}
         onToggleAI={() => {
           if (view !== 'workspace') setView('workspace')
-          setAiPanelOpen((v) => !v)
+          if (aiPanelOpen) {
+            setAiPanelOpen(false)
+          } else {
+            setIsRightPanelOpen(false)
+            setAiPanelOpen(true)
+          }
         }}
       />
 
@@ -1887,7 +1901,14 @@ const App = () => {
               isBottomPanelOpen={isBottomPanelOpen}
               onToggleBottomPanel={() => setIsBottomPanelOpen((v) => !v)}
               isRightPanelOpen={isRightPanelOpen}
-              onToggleRightPanel={() => setIsRightPanelOpen((v) => !v)}
+              onToggleRightPanel={() => {
+                if (isRightPanelOpen && !aiPanelOpen) {
+                  setIsRightPanelOpen(false)
+                } else {
+                  setAiPanelOpen(false)
+                  setIsRightPanelOpen(true)
+                }
+              }}
               sidebarTab={sidebarTab}
               onSidebarTabChange={setSidebarTab}
               onOpenPage={handleOpenPage}
@@ -1904,7 +1925,14 @@ const App = () => {
               onOpenTokens={() => setDialog('tokens')}
               onShowToast={showToast}
               aiPanelOpen={aiPanelOpen}
-              onToggleAIPanel={() => setAiPanelOpen((v) => !v)}
+              onToggleAIPanel={() => {
+                if (aiPanelOpen) {
+                  setAiPanelOpen(false)
+                } else {
+                  setIsRightPanelOpen(false)
+                  setAiPanelOpen(true)
+                }
+              }}
               onOpenDesign={() => setDesignOpen(true)}
               onOpenTheme={() => setThemeOpen(true)}
               canvasReloadToken={canvasReloadToken}

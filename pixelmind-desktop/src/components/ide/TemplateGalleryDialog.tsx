@@ -158,8 +158,9 @@ const TemplateGalleryDialog = ({
     <Modal
       title="Khởi tạo dự án mới từ Template"
       subtitle="Chọn khung công nghệ bạn muốn xây dựng. PixelMind sẽ sinh cấu trúc tệp chuẩn và nạp vào không gian làm việc."
-      icon={<LayoutTemplate size={16} />}
+      icon={<LayoutTemplate size={15} />}
       width={940}
+      height={580}
       onClose={onClose}
       footer={
         <>

@@ -477,7 +477,10 @@ const LogPanel = ({
   }
 
   return (
-    <div className="pm-logs" style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+    <div
+      className={`pm-logs ${isCollapsed ? 'is-collapsed' : ''}`}
+      style={{ height: '100%', display: 'flex', flexDirection: 'column' }}
+    >
       <div
         className="pm-panel__hd pm-logs__hd"
         style={{ cursor: 'pointer', userSelect: 'none' }}

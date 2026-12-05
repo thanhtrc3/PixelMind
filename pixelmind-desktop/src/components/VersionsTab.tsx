@@ -594,44 +594,28 @@ const VersionsTab = ({
         </div>
       )}
 
-      {/* ── CARD NHÁNH & THAO TÁC ĐỒNG BỘ ─────────────────────── */}
+      {/* ── CARD NHÁNH & THAO TÁC ĐỒNG BỘ (2 hàng gọn, không chồng nút khi sidebar hẹp) ── */}
       <div className="pm-version-branch-card">
-        <GitBranch size={14} style={{ color: 'var(--accent)', marginTop: 2 }} />
-        <div className="pm-grow" style={{ minWidth: 0, position: 'relative' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <button
-              type="button"
-              className="pm-git-branch-btn"
-              onClick={() => setBranchDropdownOpen((v) => !v)}
-              title="Nhấp để chuyển nhánh hoặc tạo nhánh mới"
-            >
-              <span className="pm-git-branch-name">{currentBranch || '—'}</span>
-              <ChevronDown size={11} className={branchDropdownOpen ? 'pm-rotate-180' : ''} />
-            </button>
-            <button
-              type="button"
-              className="pm-ibtn"
-              onClick={() => setNewBranchOpen(true)}
-              title="Tạo nhánh mới từ nhánh hiện tại"
-              style={{ width: 22, height: 22 }}
-            >
-              <Plus size={12} />
-            </button>
-          </div>
-
-          <div className="pm-version-branch-card__meta">
-            {headCommit ? `${headCommit.shortHash} · ${headCommit.subject}` : 'Chưa có commit nào'}
-            {gitStatus && (gitStatus.ahead > 0 || gitStatus.behind > 0) ? (
-              <span style={{ color: 'var(--accent)', marginLeft: 4 }}>
-                ({gitStatus.ahead > 0 ? `↑${gitStatus.ahead}` : ''}
-                {gitStatus.behind > 0 ? `↓${gitStatus.behind}` : ''})
-              </span>
-            ) : null}
-          </div>
-          <div className="pm-version-branch-card__meta">
-            {project.meta.repo || 'Chưa cấu hình remote GitHub'}
-            {graph && !graph.hasRemote ? ' · không có remote' : ''}
-          </div>
+        <div className="pm-version-branch-card__top">
+          <GitBranch size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+          <button
+            type="button"
+            className="pm-git-branch-btn"
+            onClick={() => setBranchDropdownOpen((v) => !v)}
+            title={`Nhánh hiện tại: ${currentBranch || '—'} — Nhấp để chuyển hoặc lọc nhánh`}
+          >
+            <span className="pm-git-branch-name">{currentBranch || '—'}</span>
+            <ChevronDown size={11} className={branchDropdownOpen ? 'pm-rotate-180' : ''} style={{ flexShrink: 0 }} />
+          </button>
+          <button
+            type="button"
+            className="pm-ibtn"
+            onClick={() => setNewBranchOpen(true)}
+            title="Tạo nhánh mới từ nhánh hiện tại"
+            style={{ width: 22, height: 22, flexShrink: 0 }}
+          >
+            <Plus size={12} />
+          </button>
 
           {/* DROPDOWN DANH SÁCH NHÁNH */}
           {branchDropdownOpen && (
@@ -674,41 +658,56 @@ const VersionsTab = ({
           )}
         </div>
 
-        {/* NÚT PUSH LÊN GITHUB */}
-        <button
-          type="button"
-          className="pm-ibtn"
-          onClick={() => {
-            if (!graph?.hasRemote) setPublishDialogOpen(true)
-            else void handlePush(false)
-          }}
-          disabled={pushing}
-          title={graph?.hasRemote ? 'Đẩy lên GitHub (git push)' : 'Chưa có remote — bấm để liên kết GitHub (Publish)'}
-        >
-          {pushing ? <Loader2 size={12} className="pm-spin" /> : <Upload size={12} />}
-        </button>
+        <div className="pm-version-branch-card__bar">
+          <div className="pm-version-branch-card__meta-wrap">
+            <div className="pm-version-branch-card__meta" title={headCommit ? `${headCommit.shortHash} · ${headCommit.subject}` : 'Chưa có commit nào'}>
+              {headCommit ? `${headCommit.shortHash} · ${headCommit.subject}` : 'Chưa có commit nào'}
+              {gitStatus && (gitStatus.ahead > 0 || gitStatus.behind > 0) ? (
+                <span style={{ color: 'var(--accent)', marginLeft: 4 }}>
+                  ({gitStatus.ahead > 0 ? `↑${gitStatus.ahead}` : ''}
+                  {gitStatus.behind > 0 ? `↓${gitStatus.behind}` : ''})
+                </span>
+              ) : null}
+            </div>
+            <div className="pm-version-branch-card__meta" title={project.meta.repo || 'Chưa cấu hình remote GitHub'}>
+              {project.meta.repo || 'Chưa cấu hình remote'}
+              {graph && !graph.hasRemote ? ' · nội bộ' : ''}
+            </div>
+          </div>
 
-        {/* NÚT FETCH TỪ GITHUB */}
-        <button
-          type="button"
-          className="pm-ibtn"
-          onClick={() => void handleFetch()}
-          disabled={!graph?.hasRemote || fetching}
-          title="Đồng bộ GitHub (git fetch --all --prune)"
-        >
-          {fetching ? <Loader2 size={12} className="pm-spin" /> : <Download size={12} />}
-        </button>
-
-        {/* NÚT REFRESH TẤT CẢ */}
-        <button
-          type="button"
-          className="pm-ibtn"
-          onClick={() => void refreshAll()}
-          disabled={loading || statusLoading}
-          title="Tải lại trạng thái Git & Commit"
-        >
-          <RefreshCw size={12} className={loading || statusLoading ? 'pm-spin' : ''} />
-        </button>
+          <div className="pm-version-branch-card__actions">
+            <button
+              type="button"
+              className="pm-ibtn"
+              onClick={() => {
+                if (!graph?.hasRemote) setPublishDialogOpen(true)
+                else void handlePush(false)
+              }}
+              disabled={pushing}
+              title={graph?.hasRemote ? 'Đẩy lên GitHub (git push)' : 'Chưa có remote — bấm để liên kết GitHub (Publish)'}
+            >
+              {pushing ? <Loader2 size={12} className="pm-spin" /> : <Upload size={12} />}
+            </button>
+            <button
+              type="button"
+              className="pm-ibtn"
+              onClick={() => void handleFetch()}
+              disabled={!graph?.hasRemote || fetching}
+              title="Đồng bộ GitHub (git fetch --all --prune)"
+            >
+              {fetching ? <Loader2 size={12} className="pm-spin" /> : <Download size={12} />}
+            </button>
+            <button
+              type="button"
+              className="pm-ibtn"
+              onClick={() => void refreshAll()}
+              disabled={loading || statusLoading}
+              title="Tải lại trạng thái Git & Commit"
+            >
+              <RefreshCw size={12} className={loading || statusLoading ? 'pm-spin' : ''} />
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* MODAL TẠO NHÁNH MỚI */}
@@ -765,21 +764,41 @@ const VersionsTab = ({
       {/* ── KHU VỰC WORKING TREE STATUS & STAGING ──────────────── */}
       <div className="pm-versions-section">
         <div className="pm-versions-section__hd">
-          <FileCode2 size={13} />
-          <b>Thay đổi mã nguồn (Working Tree)</b>
-          <span className="chip">{stagedFiles.length + allChanges.length}</span>
-          <span className="pm-grow" />
+          <FileCode2 size={13} style={{ flexShrink: 0 }} />
+          <b className="pm-versions-section__title" title="Thay đổi mã nguồn (Working Tree)">
+            Thay đổi
+          </b>
+          <span className="chip" style={{ flexShrink: 0 }}>
+            {stagedFiles.length + allChanges.length}
+          </span>
         </div>
 
         {/* KHUNG COMMIT & PUSH (THEO MẪU VS CODE) */}
         {(stagedFiles.length > 0 || allChanges.length > 0 || (gitStatus?.ahead ?? 0) > 0) && (
           <div className="pm-git-commit-box">
             {(stagedFiles.length > 0 || allChanges.length > 0) && (
-              <div style={{ position: 'relative' }}>
+              <div className="pm-git-commit-field">
+                <div className="pm-git-commit-bar">
+                  <span className="pm-git-commit-bar__label">Thông điệp</span>
+                  <button
+                    type="button"
+                    className="pm-git-generate-btn"
+                    onClick={() => void handleGenerateMessage()}
+                    disabled={generatingMsg}
+                    title="Tự động tạo thông điệp commit dựa trên các thay đổi (Conventional Commits)"
+                  >
+                    {generatingMsg ? (
+                      <Loader2 size={11} className="pm-spin" />
+                    ) : (
+                      <Sparkles size={11} />
+                    )}
+                    <span>Tạo tự động</span>
+                  </button>
+                </div>
                 <textarea
                   className="pm-git-commit-input"
                   rows={2}
-                  placeholder="Thông điệp commit (Ctrl+Enter để commit)..."
+                  placeholder="Nhập thông điệp commit (Ctrl+Enter)…"
                   value={commitMsg}
                   onChange={(e) => setCommitMsg(e.target.value)}
                   onKeyDown={(e) => {
@@ -790,20 +809,6 @@ const VersionsTab = ({
                     }
                   }}
                 />
-                <button
-                  type="button"
-                  className="pm-git-generate-btn"
-                  onClick={() => void handleGenerateMessage()}
-                  disabled={generatingMsg}
-                  title="Tự động tạo thông điệp commit dựa trên các thay đổi (Conventional Commits)"
-                >
-                  {generatingMsg ? (
-                    <Loader2 size={11} className="pm-spin" />
-                  ) : (
-                    <Sparkles size={11} />
-                  )}
-                  <span>Generate</span>
-                </button>
               </div>
             )}
 
@@ -922,8 +927,8 @@ const VersionsTab = ({
         {stagedFiles.length > 0 && (
           <div className="pm-git-file-group">
             <div className="pm-git-group-hd">
-              <span className="pm-git-group-title">Đã chuẩn bị (Staged Changes)</span>
-              <span className="chip" style={{ fontSize: 9 }}>
+              <span className="pm-git-group-title" title="Đã chuẩn bị (Staged Changes)">Đã Stage</span>
+              <span className="chip" style={{ fontSize: 9, flexShrink: 0 }}>
                 {stagedFiles.length}
               </span>
               <span className="pm-grow" />
@@ -934,7 +939,7 @@ const VersionsTab = ({
                 title="Bỏ chuẩn bị tất cả (Unstage all)"
                 disabled={statusBusy}
               >
-                <Minus size={11} /> Bỏ tất cả
+                <Minus size={11} /> Bỏ hết
               </button>
             </div>
             <div className="pm-git-file-list">
@@ -953,19 +958,21 @@ const VersionsTab = ({
                       {file.status[0].toUpperCase()}
                     </span>
                     <span className="pm-git-file-name">{name}</span>
-                    <span className="pm-git-file-dir">{dir}</span>
-                    <button
-                      type="button"
-                      className="pm-git-row-btn"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void handleUnstage([file.path])
-                      }}
-                      title="Bỏ khỏi staging (git restore --staged)"
-                      disabled={statusBusy}
-                    >
-                      <Minus size={11} />
-                    </button>
+                    {dir && <span className="pm-git-file-dir">{dir}</span>}
+                    <div className="pm-git-row-actions">
+                      <button
+                        type="button"
+                        className="pm-git-row-btn"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleUnstage([file.path])
+                        }}
+                        title="Bỏ khỏi staging (git restore --staged)"
+                        disabled={statusBusy}
+                      >
+                        <Minus size={11} />
+                      </button>
+                    </div>
                   </div>
                 )
               })}
@@ -977,8 +984,8 @@ const VersionsTab = ({
         {allChanges.length > 0 && (
           <div className="pm-git-file-group">
             <div className="pm-git-group-hd">
-              <span className="pm-git-group-title">Thay đổi chưa chuẩn bị (Changes)</span>
-              <span className="chip" style={{ fontSize: 9 }}>
+              <span className="pm-git-group-title" title="Thay đổi chưa chuẩn bị (Changes)">Chưa Stage</span>
+              <span className="chip" style={{ fontSize: 9, flexShrink: 0 }}>
                 {allChanges.length}
               </span>
               <span className="pm-grow" />
@@ -989,7 +996,7 @@ const VersionsTab = ({
                 title="Chuẩn bị tất cả (Stage all)"
                 disabled={statusBusy}
               >
-                <Plus size={11} /> Chuẩn bị tất cả
+                <Plus size={11} /> Stage hết
               </button>
             </div>
             <div className="pm-git-file-list">
@@ -1008,35 +1015,37 @@ const VersionsTab = ({
                       {file.status === 'untracked' ? 'U' : file.status[0].toUpperCase()}
                     </span>
                     <span className="pm-git-file-name">{name}</span>
-                    <span className="pm-git-file-dir">{dir}</span>
-                    <button
-                      type="button"
-                      className="pm-git-row-btn"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void handleStage([file.path])
-                      }}
-                      title="Đưa vào staging (git add)"
-                      disabled={statusBusy}
-                    >
-                      <Plus size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      className="pm-git-row-btn danger"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setDiscardTarget(file)
-                      }}
-                      title={
-                        file.status === 'untracked'
-                          ? 'Xoá tệp chưa theo dõi'
-                          : 'Hoàn tác thay đổi (git restore)'
-                      }
-                      disabled={statusBusy}
-                    >
-                      <RotateCcw size={11} />
-                    </button>
+                    {dir && <span className="pm-git-file-dir">{dir}</span>}
+                    <div className="pm-git-row-actions">
+                      <button
+                        type="button"
+                        className="pm-git-row-btn"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleStage([file.path])
+                        }}
+                        title="Đưa vào staging (git add)"
+                        disabled={statusBusy}
+                      >
+                        <Plus size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="pm-git-row-btn danger"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setDiscardTarget(file)
+                        }}
+                        title={
+                          file.status === 'untracked'
+                            ? 'Xoá tệp chưa theo dõi'
+                            : 'Hoàn tác thay đổi (git restore)'
+                        }
+                        disabled={statusBusy}
+                      >
+                        <RotateCcw size={11} />
+                      </button>
+                    </div>
                   </div>
                 )
               })}

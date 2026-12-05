@@ -618,8 +618,9 @@ YÊU CẦU QUAN TRỌNG:
           ? `${projectName} · Sinh design tokens chuẩn WCAG & nội dung thật không phá layout`
           : 'Sinh design tokens chuẩn WCAG & nội dung thật'
       }
-      icon={<Palette size={16} />}
+      icon={<Palette size={15} />}
       width={960}
+      height={600}
       onClose={onClose}
       footer={
         <>

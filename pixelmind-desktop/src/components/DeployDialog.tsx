@@ -91,9 +91,11 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
   return (
     <Modal
       title="Triển khai &amp; Preview URL"
-      icon={<Globe size={18} color="var(--accent, #6d5df5)" />}
+      icon={<Globe size={15} />}
       onClose={onClose}
       width={680}
+      height={500}
+      padded
       footer={
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', width: '100%' }}>
           <button className="pm-btn pm-btn--ghost" onClick={onClose}>

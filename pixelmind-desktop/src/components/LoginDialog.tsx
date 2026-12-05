@@ -71,9 +71,10 @@ export default function LoginDialog({ onClose, onShowToast }: LoginDialogProps) 
   return (
     <Modal
       title="Tài khoản Supabase"
-      icon={<User size={18} color="var(--accent, #6d5df5)" />}
+      icon={<User size={15} />}
       onClose={onClose}
       width={480}
+      padded
       footer={
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', width: '100%' }}>
           <button className="pm-btn pm-btn--ghost" onClick={onClose}>

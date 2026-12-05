@@ -2,11 +2,11 @@
    Chỉ lưu cờ bật/tắt của các panel — không lưu trạng thái canvas/máy chủ chạy. */
 
 export const LAYOUT_KEYS = {
-  sidebar: 'pm.layout.sidebar',
-  bottomPanel: 'pm.layout.bottomPanel',
-  rightPanel: 'pm.layout.rightPanel',
-  aiPanel: 'pm.layout.aiPanel',
-  logCollapsed: 'pm.layout.logCollapsed',
+  sidebar: 'pm.layout.v2.sidebar',
+  bottomPanel: 'pm.layout.v2.bottomPanel',
+  rightPanel: 'pm.layout.v2.rightPanel',
+  aiPanel: 'pm.layout.v2.aiPanel',
+  logCollapsed: 'pm.layout.v2.logCollapsed',
   searchInclude: 'pm.search.includeGlobs',
   searchExclude: 'pm.search.excludeGlobs',
 } as const
@@ -60,22 +60,122 @@ export interface PanelSizeLimits {
 /** Giới hạn px cho từng panel; dùng chung với prop minSize/maxSize của react-resizable-panels. */
 export const PANEL_SIZE_LIMITS: Record<PanelSizeKey, PanelSizeLimits> = {
   sidebar: { min: 220, max: 520 },
-  rightPanel: { min: 264, max: 460 },
+  rightPanel: { min: 220, max: 460 },
   bottomPanel: { min: 60, max: 900 },
   aiPanel: { min: 220, max: 860 },
 }
 
-/** Kích thước dự phòng khi giá trị lưu bị hỏng (không dùng cho lần chạy đầu tiên). */
+/** Kích thước mặc định gọn cho lần chạy đầu tiên và làm dự phòng khi dữ liệu lưu bị hỏng. */
 export const PANEL_SIZE_DEFAULTS: Record<PanelSizeKey, number> = {
-  sidebar: 320,
-  rightPanel: 300,
-  bottomPanel: 220,
-  aiPanel: 400,
+  sidebar: 248,
+  rightPanel: 260,
+  bottomPanel: 200,
+  aiPanel: 330,
+}
+
+export interface FloatingRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface ScreenBox {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
+export const PROP_WINDOW_LIMITS = {
+  defaultWidth: 360,
+  defaultHeight: 520,
+  minWidth: 300,
+  maxWidth: 580,
+  minHeight: 300,
+  maxHeight: 760,
+} as const
+
+/** Giữ cửa sổ Thuộc tính nổi luôn nằm gọn trong vùng nhìn thấy được của màn hình. */
+export function clampFloatingRect(
+  rect: FloatingRect,
+  viewportW: number,
+  viewportH: number,
+): FloatingRect {
+  const maxW = Math.max(PROP_WINDOW_LIMITS.minWidth, Math.min(PROP_WINDOW_LIMITS.maxWidth, viewportW - 24))
+  const maxH = Math.max(PROP_WINDOW_LIMITS.minHeight, Math.min(PROP_WINDOW_LIMITS.maxHeight, viewportH - 64))
+  const width = Math.max(PROP_WINDOW_LIMITS.minWidth, Math.min(maxW, Math.round(rect.width)))
+  const height = Math.max(PROP_WINDOW_LIMITS.minHeight, Math.min(maxH, Math.round(rect.height)))
+  const maxX = Math.max(8, viewportW - width - 8)
+  const maxY = Math.max(40, viewportH - height - 32)
+  return {
+    x: Math.max(8, Math.min(maxX, Math.round(rect.x))),
+    y: Math.max(40, Math.min(maxY, Math.round(rect.y))),
+    width,
+    height,
+  }
+}
+
+function overlapArea(a: ScreenBox, b: ScreenBox): number {
+  const w = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left))
+  const h = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top))
+  return w * h
+}
+
+function rectToScreenBox(r: FloatingRect): ScreenBox {
+  return { left: r.x, top: r.y, right: r.x + r.width, bottom: r.y + r.height }
+}
+
+/**
+ * Tự động dời cửa sổ Thuộc tính nổi sang vị trí không che phần tử đang chọn
+ * (ưu tiên né sang trái → phải → dưới → trên → góc đối diện).
+ * Nếu vị trí hiện tại không đè lên phần tử thì giữ nguyên.
+ */
+export function positionFloatingAvoidingTarget(
+  current: FloatingRect,
+  target: ScreenBox,
+  viewportW: number,
+  viewportH: number,
+  gap = 18,
+): FloatingRect {
+  const clamped = clampFloatingRect(current, viewportW, viewportH)
+  const paddedTarget: ScreenBox = {
+    left: target.left - gap,
+    top: target.top - gap,
+    right: target.right + gap,
+    bottom: target.bottom + gap,
+  }
+
+  let best = clamped
+  let bestOverlap = overlapArea(rectToScreenBox(clamped), paddedTarget)
+  if (bestOverlap === 0) return clamped
+
+  const { width, height } = clamped
+  const comfortableY = Math.max(56, Math.min(clamped.y, Math.round(target.top - 12)))
+  const candidates: FloatingRect[] = [
+    clampFloatingRect({ x: target.left - width - gap, y: comfortableY, width, height }, viewportW, viewportH),
+    clampFloatingRect({ x: target.right + gap, y: comfortableY, width, height }, viewportW, viewportH),
+    clampFloatingRect({ x: clamped.x, y: target.bottom + gap, width, height }, viewportW, viewportH),
+    clampFloatingRect({ x: clamped.x, y: target.top - height - gap, width, height }, viewportW, viewportH),
+    clampFloatingRect({ x: 16, y: 88, width, height }, viewportW, viewportH),
+    clampFloatingRect({ x: viewportW - width - 52, y: 88, width, height }, viewportW, viewportH),
+  ]
+
+  for (const candidate of candidates) {
+    const area = overlapArea(rectToScreenBox(candidate), paddedTarget)
+    if (area < bestOverlap) {
+      best = candidate
+      bestOverlap = area
+      if (bestOverlap === 0) return best
+    }
+  }
+
+  return best
 }
 
 export type PanelSizeMap = Partial<Record<PanelSizeKey, number>>
 
-const panelSizesKey = (projectId: string): string => `pm.panels.${projectId}`
+const panelSizesKey = (projectId: string): string => `pm.panels.v2.${projectId}`
 
 /**
  * Chuẩn hoá kích thước panel: giá trị không phải số/dương → dùng mặc định,

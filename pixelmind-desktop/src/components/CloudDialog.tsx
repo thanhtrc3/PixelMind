@@ -152,9 +152,11 @@ export default function CloudDialog({
   return (
     <Modal
       title="Đồng bộ Cloud &amp; Chia sẻ Workspace"
-      icon={<Cloud size={18} color="var(--accent, #6d5df5)" />}
+      icon={<Cloud size={15} />}
       onClose={onClose}
       width={640}
+      height={520}
+      padded
       footer={
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', width: '100%' }}>
           <button className="pm-btn pm-btn--ghost" onClick={onClose}>

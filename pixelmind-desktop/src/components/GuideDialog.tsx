@@ -25,8 +25,9 @@ const GuideDialog = ({ onClose, isDesktop }: GuideDialogProps) => {
     <Modal
       title="Hướng dẫn sử dụng"
       subtitle="Bốn bước để đưa một dự án giao diện vào PixelMind."
-      icon={<BookOpen size={16} />}
-      width={860}
+      icon={<BookOpen size={15} />}
+      width={840}
+      height={560}
       onClose={onClose}
       footer={
         <>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
 import {
   Columns2,
@@ -14,7 +14,10 @@ import {
   Minimize2,
   Boxes,
   Palette,
+  Play,
+  Sliders,
   SlidersHorizontal,
+  Sparkles,
   X,
 } from 'lucide-react'
 import type {
@@ -34,6 +37,7 @@ import { toWorkspaceCanvasSettings } from '../lib/canvasSettings'
 import { editorBuffer } from '../lib/editorBuffer'
 import {
   LAYOUT_KEYS,
+  PANEL_SIZE_DEFAULTS,
   PANEL_SIZE_LIMITS,
   persistFlag,
   persistPanelSizes,
@@ -128,9 +132,9 @@ interface WorkspaceViewProps {
   active?: boolean
 }
 
-const DEFAULT_AI_PANEL_WIDTH = 400
-const DEFAULT_SIDEBAR_WIDTH = 320
-const DEFAULT_RIGHT_PANEL_WIDTH = 300
+const DEFAULT_AI_PANEL_WIDTH = PANEL_SIZE_DEFAULTS.aiPanel
+const DEFAULT_SIDEBAR_WIDTH = PANEL_SIZE_DEFAULTS.sidebar
+const DEFAULT_RIGHT_PANEL_WIDTH = PANEL_SIZE_DEFAULTS.rightPanel
 
 const WorkspaceView = ({
   project,
@@ -182,7 +186,7 @@ const WorkspaceView = ({
   onToggleSidebar,
   isBottomPanelOpen = true,
   onToggleBottomPanel,
-  isRightPanelOpen = true,
+  isRightPanelOpen = false,
   onToggleRightPanel,
   sidebarTab = 'files',
   onSidebarTabChange,
@@ -217,28 +221,55 @@ const WorkspaceView = ({
 
   const logPanelRef = usePanelRef()
   const sidebarPanelRef = usePanelRef()
-  const rightPanelRef = usePanelRef()
-  const aiPanelRef = usePanelRef()
 
   /* Chống gọi toggle hai lần khi kéo panel qua ngưỡng thu gọn (nhiều sự kiện resize). */
   const sidebarCollapseHandledRef = useRef(false)
-  const rightCollapseHandledRef = useRef(false)
-  const aiCollapseHandledRef = useRef(false)
 
   const [isLogCollapsed, setIsLogCollapsed] = useState(() =>
-    readStoredFlag(LAYOUT_KEYS.logCollapsed, false),
+    readStoredFlag(LAYOUT_KEYS.logCollapsed, true),
   )
+  const isLogCollapsedRef = useRef(isLogCollapsed)
+  isLogCollapsedRef.current = isLogCollapsed
+  // Trạng thái cửa sổ Thuộc tính nổi từ CanvasArea để đồng bộ dải icon phải
+  const [inspectorUi, setInspectorUi] = useState({
+    inspectMode: false,
+    inspectorOpen: false,
+    hasSelection: false,
+  })
+  const [inspectorCommand, setInspectorCommand] = useState<{
+    seq: number
+    action: 'open' | 'toggle'
+  }>({ seq: 0, action: 'toggle' })
   // Chế độ tập trung toàn màn hình Canvas (ẩn cả cây tệp và sidebar)
   const [focusCanvas, setFocusCanvas] = useState(false)
 
   // Kích thước panel đã lưu theo từng dự án (đọc một lần khi mở; đổi dự án sẽ nạp lại).
   const [initialPanelSizes] = useState<PanelSizeMap>(() => readPanelSizes(project?.id))
+  /* Giữ cố định defaultSize của LogPanel: trong react-resizable-panels v4, đổi prop
+     defaultSize giữa lúc kéo sẽ huỷ đăng ký Panel và cắt ngang thao tác kéo ngay lập tức. */
+  const [initialLogDefaultSize] = useState<string>(() =>
+    isLogCollapsed
+      ? '36px'
+      : initialPanelSizes.bottomPanel
+        ? `${initialPanelSizes.bottomPanel}px`
+        : '24%',
+  )
   const panelSizesRef = useRef<PanelSizeMap>(initialPanelSizes)
   /* Kích thước "thoải mái" gần nhất trước khi kéo panel qua ngưỡng thu gọn: dùng để
      mở lại panel ở kích thước cũ thay vì dính mức tối thiểu. */
   const sidebarComfortRef = useRef(initialPanelSizes.sidebar ?? DEFAULT_SIDEBAR_WIDTH)
-  const rightComfortRef = useRef(initialPanelSizes.rightPanel ?? DEFAULT_RIGHT_PANEL_WIDTH)
-  const aiComfortRef = useRef(initialPanelSizes.aiPanel ?? DEFAULT_AI_PANEL_WIDTH)
+  const [rightDockWidth, setRightDockWidth] = useState(
+    () => initialPanelSizes.rightPanel ?? DEFAULT_RIGHT_PANEL_WIDTH,
+  )
+  const [aiDockWidth, setAiDockWidth] = useState(
+    () => initialPanelSizes.aiPanel ?? DEFAULT_AI_PANEL_WIDTH,
+  )
+  const [isResizingRightDock, setIsResizingRightDock] = useState(false)
+  const rightDockDragRef = useRef<{
+    startX: number
+    startWidth: number
+    kind: 'aiPanel' | 'rightPanel'
+  }>({ startX: 0, startWidth: DEFAULT_AI_PANEL_WIDTH, kind: 'aiPanel' })
   const projectIdRef = useRef<string | null>(project?.id ?? null)
   const panelPersistTimerRef = useRef<number | null>(null)
 
@@ -268,75 +299,69 @@ const WorkspaceView = ({
     const sizes = readPanelSizes(projectId)
     panelSizesRef.current = sizes
     if (sizes.sidebar) sidebarComfortRef.current = sizes.sidebar
-    if (sizes.rightPanel) rightComfortRef.current = sizes.rightPanel
-    if (sizes.aiPanel) aiComfortRef.current = sizes.aiPanel
+    setRightDockWidth(sizes.rightPanel ?? DEFAULT_RIGHT_PANEL_WIDTH)
+    setAiDockWidth(sizes.aiPanel ?? DEFAULT_AI_PANEL_WIDTH)
   }, [project?.id])
 
-  // Panel bị tháo ra khi thu gọn rồi mở lại → áp lại kích thước gần nhất trong phiên.
-  // Chỉ đọc từ ref (không đọc lại localStorage) để không ghi đè thay đổi vừa kéo.
+  // Sidebar trái bị tháo ra khi thu gọn rồi mở lại → áp lại kích thước gần nhất trong phiên.
+  // Chỉ đọc từ ref (không đọc lại localStorage) và không đụng tới logPanelRef lúc người dùng đang kéo.
   useEffect(() => {
     const id = window.setTimeout(() => {
       const sizes = panelSizesRef.current
       if (!focusCanvas && isSidebarOpen && sizes.sidebar) {
         sidebarPanelRef.current?.resize(`${sizes.sidebar}px`)
       }
-      // Chỉ khôi phục chiều cao nhật ký khi panel đang mở thật sự (không phải trạng thái thu gọn).
-      if (isBottomPanelOpen && !isLogCollapsed && sizes.bottomPanel) {
-        logPanelRef.current?.resize(`${sizes.bottomPanel}px`)
-      }
     }, 0)
     return () => window.clearTimeout(id)
-  }, [
-    project?.id,
-    focusCanvas,
-    isSidebarOpen,
-    isBottomPanelOpen,
-    isLogCollapsed,
-    logPanelRef,
-    sidebarPanelRef,
-  ])
+  }, [project?.id, focusCanvas, isSidebarOpen, sidebarPanelRef])
 
-  /* Trợ lý AI luôn được mount (kể cả khi panel đóng) để phiên đang chạy không bị ngắt:
-     panel chỉ thu gọn về 0px thay vì tháo khỏi cây React. Dùng layout effect để thu gọn
-     trước khi trình duyệt vẽ, tránh nháy panel một khung hình. */
-  useLayoutEffect(() => {
-    const panel = aiPanelRef.current
-    if (!panel) return
-    if (aiPanelOpen && !focusCanvas) {
-      panel.expand()
-      const saved = panelSizesRef.current.aiPanel
-      if (saved) panel.resize(`${saved}px`)
-    } else {
-      panel.collapse()
+  // Kéo co giãn cột phải duy nhất (AI hoặc Điều khiển chạy) ngoài react-resizable-panels
+  // để hai bảng không bao giờ tự bung song song khi chuyển qua lại.
+  useEffect(() => {
+    if (!isResizingRightDock) return
+    document.body.classList.add('pm-resizing-inspector')
+
+    const handleMouseMove = (e: MouseEvent) => {
+      e.preventDefault()
+      const { startX, startWidth, kind } = rightDockDragRef.current
+      const limits = PANEL_SIZE_LIMITS[kind]
+      const nextW = Math.max(limits.min, Math.min(limits.max, Math.round(startWidth + (startX - e.clientX))))
+      if (kind === 'aiPanel') {
+        setAiDockWidth(nextW)
+      } else {
+        setRightDockWidth(nextW)
+      }
+      rememberPanelSize(kind, nextW)
     }
-  }, [aiPanelOpen, focusCanvas, aiPanelRef])
 
-  /* Panel phải cũng luôn được mount (chỉ thu gọn khi đóng hoặc khi Trợ lý AI mở):
-     nếu tháo hẳn khỏi Group, mỗi lần panel khác mount lại thư viện sẽ khôi phục
-     kích thước đã thu gọn và panel tự bung ra ngoài ý muốn. */
-  useLayoutEffect(() => {
-    const panel = rightPanelRef.current
-    if (!panel) return
-    if (isRightPanelOpen && !aiPanelOpen && !focusCanvas) {
-      panel.expand()
-      const saved = panelSizesRef.current.rightPanel
-      if (saved) panel.resize(`${saved}px`)
-    } else {
-      panel.collapse()
+    const handleMouseUp = () => {
+      setIsResizingRightDock(false)
     }
-  }, [isRightPanelOpen, aiPanelOpen, focusCanvas, rightPanelRef])
 
-  // Bảng nhật ký bị tháo ra khi đóng/mở lại → khôi phục chiều cao trước đó.
+    window.addEventListener('mousemove', handleMouseMove)
+    window.addEventListener('mouseup', handleMouseUp)
+    return () => {
+      document.body.classList.remove('pm-resizing-inspector')
+      window.removeEventListener('mousemove', handleMouseMove)
+      window.removeEventListener('mouseup', handleMouseUp)
+    }
+  }, [isResizingRightDock, rememberPanelSize])
+
+  // Bảng nhật ký bị tháo ra khi đóng/mở lại hoặc đổi dự án → khôi phục chiều cao (không chạy khi người dùng đang kéo).
   const wasBottomPanelOpenRef = useRef(isBottomPanelOpen)
   useEffect(() => {
     const wasOpen = wasBottomPanelOpenRef.current
     wasBottomPanelOpenRef.current = isBottomPanelOpen
-    if (!isBottomPanelOpen || wasOpen || isLogCollapsed) return
-    const saved = panelSizesRef.current.bottomPanel
-    if (!saved) return
-    const id = window.setTimeout(() => logPanelRef.current?.resize(`${saved}px`), 0)
+    if (!isBottomPanelOpen || wasOpen) return
+    const target = isLogCollapsedRef.current
+      ? '36px'
+      : panelSizesRef.current.bottomPanel
+        ? `${panelSizesRef.current.bottomPanel}px`
+        : null
+    if (!target) return
+    const id = window.setTimeout(() => logPanelRef.current?.resize(target), 0)
     return () => window.clearTimeout(id)
-  }, [isBottomPanelOpen, isLogCollapsed, logPanelRef])
+  }, [isBottomPanelOpen, logPanelRef])
 
   // Dọn timer lưu kích thước khi đóng Workspace.
   useEffect(() => {
@@ -403,17 +428,8 @@ const WorkspaceView = ({
     return () => window.removeEventListener('pixelmind:reload-canvas', handleReloadCanvas)
   }, [])
 
-  // Ghi nhớ trạng thái thu gọn bảng nhật ký và khôi phục đúng chiều cao khi mở lại app.
+  // Ghi nhớ trạng thái thu gọn bảng nhật ký (không gọi resize ngược khi người dùng đang kéo thanh chia).
   useEffect(() => persistFlag(LAYOUT_KEYS.logCollapsed, isLogCollapsed), [isLogCollapsed])
-  useEffect(() => {
-    if (!isLogCollapsed || !isBottomPanelOpen) return
-    const id = window.setTimeout(() => {
-      try {
-        logPanelRef.current?.resize('36px')
-      } catch {}
-    }, 0)
-    return () => window.clearTimeout(id)
-  }, [isLogCollapsed, isBottomPanelOpen, logPanelRef])
 
   // Đăng ký lắng nghe thay đổi của EditorBuffer (RAM Model chuẩn VS 2022)
   useEffect(() => {
@@ -513,7 +529,7 @@ const WorkspaceView = ({
 
     window.addEventListener('keydown', handleGlobalShortcuts)
     return () => window.removeEventListener('keydown', handleGlobalShortcuts)
-  }, [active, isSidebarOpen, onToggleSidebar, onSidebarTabChange, onToggleAIPanel])
+  }, [active, isSidebarOpen, onToggleSidebar, onToggleBottomPanel, onToggleRightPanel, onSidebarTabChange, onToggleAIPanel])
 
   // Lắng nghe phím Escape để thoát chế độ Focus Canvas
   useEffect(() => {
@@ -545,21 +561,13 @@ const WorkspaceView = ({
     )
   }
 
-  /* Panel AI và panel phải luôn nằm trong Group; khi ẩn chỉ thu gọn về 0px.
-     defaultSize = 0 lúc ẩn để nếu thư viện khởi tạo lại layout (khi panel khác
-     mount/unmount) thì chúng vẫn giữ 0px thay vì bung về kích thước mặc định. */
+  /* Cột phải duy nhất: tại mỗi thời điểm chỉ hiển thị tối đa 1 trong 3 bảng (AI / Điều khiển chạy / Soi). */
   const aiVisible = aiPanelOpen && !focusCanvas
   const rightPanelVisible = isRightPanelOpen && !aiPanelOpen && !focusCanvas
-  const aiDefaultSize = aiVisible
-    ? `${panelSizesRef.current.aiPanel ?? initialPanelSizes.aiPanel ?? DEFAULT_AI_PANEL_WIDTH}px`
-    : '0px'
-  const rightPanelDefaultSize = rightPanelVisible
-    ? `${panelSizesRef.current.rightPanel ?? initialPanelSizes.rightPanel ?? DEFAULT_RIGHT_PANEL_WIDTH}px`
-    : '0px'
 
   return (
     <div className="pm-workspace">
-      <Group orientation="horizontal" style={{ flex: 1 }}>
+      <Group orientation="horizontal" style={{ flex: 1, minWidth: 0 }}>
         {/* ── Cột Sidebar 7-trong-1 (Ẩn khi ở chế độ Focus Canvas) ── */}
         {!focusCanvas && (
           isSidebarOpen ? (
@@ -998,8 +1006,12 @@ const WorkspaceView = ({
                       pages={project.meta.pages}
                       currentRoute={currentRoute ?? null}
                       onOpenPage={onOpenPage}
-                      onOpenAIPanel={onToggleAIPanel}
+                      onOpenAIPanel={() => {
+                        if (!aiPanelOpen) onToggleAIPanel?.()
+                      }}
                       onSelectionChange={setAiSelection}
+                      inspectorCommand={inspectorCommand}
+                      onInspectUiChange={setInspectorUi}
                       reloadToken={(canvasReloadToken ?? 0) + localReloadToken}
                       projectId={project?.id}
                       referenceAsset={referenceAsset}
@@ -1050,16 +1062,15 @@ const WorkspaceView = ({
               {isBottomPanelOpen && (
                 <Panel
                   panelRef={logPanelRef}
-                  defaultSize={
-                    initialPanelSizes.bottomPanel ? `${initialPanelSizes.bottomPanel}px` : '24%'
-                  }
+                  defaultSize={initialLogDefaultSize}
                   minSize="36px"
                   maxSize="75%"
                   onResize={(size) => {
                     const px = size.inPixels
-                    setIsLogCollapsed(px <= 45)
+                    const collapsed = px <= 44
+                    setIsLogCollapsed((prev) => (prev === collapsed ? prev : collapsed))
                     // Bỏ qua lúc thu gọn để không ghi đè chiều cao đang dùng.
-                    if (px > 45) rememberPanelSize('bottomPanel', px)
+                    if (!collapsed) rememberPanelSize('bottomPanel', px)
                   }}
                 >
                   <LogPanel
@@ -1093,7 +1104,10 @@ const WorkspaceView = ({
                     onToggleCollapse={() => {
                       if (logPanelRef.current) {
                         if (isLogCollapsed) {
-                          logPanelRef.current.resize('24%')
+                          const target = panelSizesRef.current.bottomPanel
+                            ? `${panelSizesRef.current.bottomPanel}px`
+                            : '24%'
+                          logPanelRef.current.resize(target)
                           setIsLogCollapsed(false)
                         } else {
                           logPanelRef.current.resize('36px')
@@ -1107,96 +1121,69 @@ const WorkspaceView = ({
             </Group>
           </div>
         </Panel>
+      </Group>
 
-        {/* ── RunSidebar (tự thu gọn về 0px khi AI mở để nhường cột phải cho Trợ lý AI) ── */}
-        {rightPanelVisible && <Separator className="pm-resize" />}
-        <Panel
-          panelRef={rightPanelRef}
-          defaultSize={rightPanelDefaultSize}
-          minSize={PANEL_SIZE_LIMITS.rightPanel.min}
-          maxSize={PANEL_SIZE_LIMITS.rightPanel.max}
-          collapsible
-          onResize={(size) => {
-            const collapsed = (rightPanelRef.current?.isCollapsed() ?? false) || size.inPixels <= 0
-            if (collapsed) {
-              // Chỉ coi là người dùng kéo đóng khi panel đang thực sự hiển thị.
-              if (rightPanelVisible && !rightCollapseHandledRef.current) {
-                rightCollapseHandledRef.current = true
-                rememberPanelSize('rightPanel', rightComfortRef.current)
-                onToggleRightPanel?.()
-              }
-              return
+      {/* ── Cột phải duy nhất cho Điều khiển chạy & Trợ lý AI (AIPanel giữ mount với display:none khi ẩn) ── */}
+      <div
+        className="pm-right-dock"
+        style={
+          aiVisible
+            ? { width: aiDockWidth }
+            : rightPanelVisible
+              ? { width: rightDockWidth }
+              : { display: 'none' }
+        }
+      >
+        <div
+          className={`pm-right-dock__resizer ${isResizingRightDock ? 'is-resizing' : ''}`}
+          title="Kéo sang trái/phải để thay đổi độ rộng bảng phải"
+          onMouseDown={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            const kind: 'aiPanel' | 'rightPanel' = aiVisible ? 'aiPanel' : 'rightPanel'
+            rightDockDragRef.current = {
+              startX: e.clientX,
+              startWidth: kind === 'aiPanel' ? aiDockWidth : rightDockWidth,
+              kind,
             }
-            rightCollapseHandledRef.current = false
-            if (rightPanelVisible) {
-              if (size.inPixels >= PANEL_SIZE_LIMITS.rightPanel.min + 24) {
-                rightComfortRef.current = Math.round(size.inPixels)
-              }
-              rememberPanelSize('rightPanel', size.inPixels)
-            }
+            setIsResizingRightDock(true)
           }}
-        >
-              <div className="pm-panel" style={{ borderLeft: '1px solid var(--line)' }}>
-                <RunSidebar
-                  project={project}
-                  run={run}
-                  settings={settings}
-                  stats={stats}
-                  branch={branch}
-                  script={script}
-                  diagnosis={diagnosis}
-                  installing={installing}
-                  onScript={onScript}
-                  customCommand={customCommand}
-                  onCustomCommand={onCustomCommand}
-                  onSaveCustomCommand={onSaveCustomCommand}
-                  onRun={onRun}
-                  onStop={onStop}
-                  onReveal={onReveal}
-                  onRefresh={onRefresh}
-                  onSettings={onSettings}
-                  onOpenExternal={onOpenExternal}
-                  onOpenDiagnosis={onOpenDiagnosis}
-                  onInstall={onInstall}
-                  onCreateIndexHtml={onCreateIndexHtml}
-                  onAddDevScript={onAddDevScript}
-                />
-              </div>
-        </Panel>
-
-        {/* ── Trợ lý AI: dock thật vào layout, không đè lên nội dung ──
-             Panel luôn được render; khi đóng chỉ thu gọn về 0px để AIPanel không bị
-             unmount (mất listener stream) nếu người dùng đóng panel hoặc đổi màn hình. */}
-        {aiVisible && (
-          <Separator
-            className="pm-resize pm-resize-ai"
-            title="Kéo để thay đổi độ rộng Trợ lý AI"
-          />
+        />
+        {rightPanelVisible && (
+          <div className="pm-panel" style={{ flex: 1, minWidth: 0, borderLeft: '1px solid var(--line)' }}>
+            <RunSidebar
+              project={project}
+              run={run}
+              settings={settings}
+              stats={stats}
+              branch={branch}
+              script={script}
+              diagnosis={diagnosis}
+              installing={installing}
+              onScript={onScript}
+              customCommand={customCommand}
+              onCustomCommand={onCustomCommand}
+              onSaveCustomCommand={onSaveCustomCommand}
+              onRun={onRun}
+              onStop={onStop}
+              onReveal={onReveal}
+              onRefresh={onRefresh}
+              onSettings={onSettings}
+              onOpenExternal={onOpenExternal}
+              onOpenDiagnosis={onOpenDiagnosis}
+              onInstall={onInstall}
+              onCreateIndexHtml={onCreateIndexHtml}
+              onAddDevScript={onAddDevScript}
+              onClose={() => onToggleRightPanel?.()}
+            />
+          </div>
         )}
-        <Panel
-          panelRef={aiPanelRef}
-          className="pm-ai-panel"
-          defaultSize={aiDefaultSize}
-          minSize={PANEL_SIZE_LIMITS.aiPanel.min}
-          maxSize={PANEL_SIZE_LIMITS.aiPanel.max}
-          collapsible
-          onResize={(size) => {
-            const collapsed = (aiPanelRef.current?.isCollapsed() ?? false) || size.inPixels <= 0
-            if (collapsed) {
-              if (aiPanelOpen && !focusCanvas && !aiCollapseHandledRef.current) {
-                aiCollapseHandledRef.current = true
-                rememberPanelSize('aiPanel', aiComfortRef.current)
-                onToggleAIPanel?.()
-              }
-              return
-            }
-            aiCollapseHandledRef.current = false
-            if (aiPanelOpen && !focusCanvas) {
-              if (size.inPixels >= PANEL_SIZE_LIMITS.aiPanel.min + 24) {
-                aiComfortRef.current = Math.round(size.inPixels)
-              }
-              rememberPanelSize('aiPanel', size.inPixels)
-            }
+        <div
+          style={{
+            display: aiVisible ? 'flex' : 'none',
+            flex: 1,
+            minWidth: 0,
+            height: '100%',
           }}
         >
           <AIPanel
@@ -1233,8 +1220,61 @@ const WorkspaceView = ({
             onRestart={onRestart}
             onShowToast={onShowToast ?? (() => {})}
           />
-        </Panel>
-      </Group>
+        </div>
+      </div>
+
+      {/* ── Dải tab phải (Thuộc tính nổi F4 · AI · Điều khiển chạy) ── */}
+      {!focusCanvas && (() => {
+        const propWinActive = activeTab === 'preview' && inspectorUi.inspectorOpen
+        const propWinHasIndicator =
+          activeTab === 'preview' && !propWinActive && (inspectorUi.hasSelection || inspectorUi.inspectMode)
+        const serverRunning = run?.status === 'running' || run?.status === 'starting'
+        return (
+          <div className="pm-ws-right-rail" role="toolbar" aria-label="Thanh công cụ bên phải">
+            <button
+              type="button"
+              className={`pm-ws-tab-btn ${propWinActive ? 'active' : ''}`}
+              onClick={() => {
+                const switchingTab = activeTab !== 'preview'
+                if (switchingTab) onActiveTab('preview')
+                setInspectorCommand((prev) => ({
+                  seq: prev.seq + 1,
+                  action: switchingTab ? 'open' : 'toggle',
+                }))
+              }}
+              title={
+                propWinActive
+                  ? 'Đóng cửa sổ Thuộc tính (F4)'
+                  : inspectorUi.hasSelection && activeTab === 'preview'
+                    ? 'Mở cửa sổ Thuộc tính cho phần tử đang chọn (F4)'
+                    : 'Mở cửa sổ Thuộc tính (F4 · Chuột phải trên Canvas)'
+              }
+            >
+              <Sliders size={15} />
+              {propWinHasIndicator && <span className="pm-ws-tab-dot" />}
+            </button>
+
+            <button
+              type="button"
+              className={`pm-ws-tab-btn ${aiVisible ? 'active' : ''}`}
+              onClick={() => onToggleAIPanel?.()}
+              title={aiVisible ? 'Thu gọn Trợ lý AI (Ctrl+Shift+A)' : 'Mở Trợ lý AI (Ctrl+Shift+A)'}
+            >
+              <Sparkles size={15} />
+            </button>
+
+            <button
+              type="button"
+              className={`pm-ws-tab-btn ${rightPanelVisible ? 'active' : ''}`}
+              onClick={() => onToggleRightPanel?.()}
+              title={rightPanelVisible ? 'Thu gọn Điều khiển chạy' : 'Mở Điều khiển chạy'}
+            >
+              <Play size={14} />
+              {serverRunning && !rightPanelVisible && <span className="pm-ws-tab-dot live" />}
+            </button>
+          </div>
+        )
+      })()}
     </div>
   )
 }

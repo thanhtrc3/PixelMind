@@ -351,8 +351,9 @@ Không kèm markdown giải thích.`
           ? `Dự án ${projectName} · Ảnh → Bóc tách layout tree → Sinh code đa framework → Duyệt diff`
           : 'Ảnh → Bóc tách layout tree → Sinh code đa framework'
       }
-      icon={<Sparkles size={16} />}
+      icon={<Sparkles size={15} />}
       width={1020}
+      height={620}
       onClose={onClose}
       footer={
         <>

@@ -9,11 +9,15 @@ import {
   Palette,
   Plus,
   RotateCcw,
+  Ruler,
+  Save,
+  SlidersHorizontal,
   Smartphone,
+  Square,
   Tablet,
   Trash2,
   Tv,
-  Zap,
+  Type,
 } from 'lucide-react'
 import type {
   BreakpointToken,
@@ -55,24 +59,25 @@ const COLOR_CATEGORIES: Array<{ key: ColorCategoryFilter; label: string }> = [
 
 const CUSTOM_CATEGORIES: Array<{ key: CustomCategoryFilter; label: string }> = [
   { key: 'all', label: 'Tất cả' },
-  { key: 'layout', label: '📐 Layout & Khung' },
-  { key: 'effect', label: '✨ Hiệu ứng (Shadow/Blur)' },
-  { key: 'z-index', label: '📑 Lớp (Z-Index)' },
+  { key: 'layout', label: 'Bố cục' },
+  { key: 'effect', label: 'Hiệu ứng' },
+  { key: 'z-index', label: 'Z-Index' },
   { key: 'other', label: 'Khác' },
 ]
 
 const renderDeviceIcon = (icon?: string) => {
+  const style = { color: 'var(--text-2)', flexShrink: 0 }
   switch (icon) {
     case 'mobile':
-      return <Smartphone size={16} style={{ color: '#38bdf8' }} />
+      return <Smartphone size={14} style={style} />
     case 'tablet':
-      return <Tablet size={16} style={{ color: '#a78bfa' }} />
+      return <Tablet size={14} style={style} />
     case 'desktop':
-      return <Laptop size={16} style={{ color: '#34d399' }} />
+      return <Laptop size={14} style={style} />
     case 'wide':
-      return <Tv size={16} style={{ color: '#f59e0b' }} />
+      return <Tv size={14} style={style} />
     default:
-      return <Monitor size={16} style={{ color: '#94a3b8' }} />
+      return <Monitor size={14} style={style} />
   }
 }
 
@@ -138,7 +143,7 @@ const DesignTokensDialog = ({
       })
 
       if (res?.success) {
-        showToast(`✨ Đã đồng bộ Design Tokens vào ${res.filePath || 'dự án'}!`)
+        showToast(`Đã đồng bộ Design Tokens vào ${res.filePath || 'dự án'}.`)
         onTokensUpdated?.(tokens)
         window.dispatchEvent(new CustomEvent('pm:tokens-updated', { detail: tokens }))
       } else {
@@ -192,7 +197,7 @@ const DesignTokensDialog = ({
     const newColor: ColorToken = {
       id: newId,
       name: 'Màu mới',
-      value: '#8b5cf6',
+      value: '#2b7cd3',
       category: activeCategory === 'all' ? 'brand' : activeCategory,
     }
     setTokens((prev) => ({
@@ -306,876 +311,554 @@ const DesignTokensDialog = ({
     (v) => activeCustomCategory === 'all' || v.category === activeCustomCategory,
   )
 
+  const navItems: Array<{ id: TokenTab; label: string; icon: typeof Palette; count: number | null }> = [
+    { id: 'colors', label: 'Màu sắc', icon: Palette, count: tokens.colors.length },
+    { id: 'typography', label: 'Kiểu chữ', icon: Type, count: tokens.typography.length },
+    { id: 'spacing', label: 'Khoảng cách', icon: Ruler, count: tokens.spacing.length },
+    { id: 'radius', label: 'Bo góc', icon: Square, count: tokens.radius.length },
+    { id: 'breakpoints', label: 'Điểm ngắt', icon: Monitor, count: (tokens.breakpoints || []).length },
+    { id: 'custom', label: 'Biến tùy biến', icon: SlidersHorizontal, count: (tokens.customVars || []).length },
+    { id: 'sync', label: 'Xuất & Đồng bộ', icon: FileCode2, count: null },
+  ]
+
   return (
     <Modal
-      title="Hệ thống thiết kế (Design Tokens & Theme Manager)"
-      subtitle={`Quản lý tập trung quy chuẩn màu sắc, phông chữ, khoảng cách, bo góc, breakpoint và biến CSS cho ${projectName || 'dự án'}`}
-      icon={<Palette size={20} style={{ color: 'var(--accent, #6d5df5)' }} />}
-      width={920}
+      title="Hệ thống thiết kế — Design Tokens"
+      subtitle={`Quy chuẩn màu sắc, phông chữ, khoảng cách, bo góc, breakpoint và biến CSS · ${projectName || 'Dự án hiện tại'}`}
+      icon={<Palette size={15} />}
+      width={900}
+      height={580}
       onClose={onClose}
       footer={
-        <div style={{ display: 'flex', alignItems: 'center', width: '100%', gap: 8 }}>
-          <button className="btn secondary" onClick={handleResetDefault} style={{ fontSize: 11.5 }}>
-            <RotateCcw size={13} /> Khôi phục mặc định
+        <>
+          <button type="button" className="btn secondary" onClick={handleResetDefault}>
+            <RotateCcw size={12} /> Khôi phục mặc định
           </button>
-          <span style={{ flex: 1 }} />
-          <button className="btn secondary" onClick={onClose} style={{ fontSize: 11.5 }}>
+          <span className="grow" />
+          <button type="button" className="btn secondary" onClick={onClose}>
             Đóng
           </button>
           <button
+            type="button"
             className="btn primary"
             onClick={() => handleSaveAndSync('both')}
             disabled={saving}
-            style={{
-              fontSize: 11.5,
-              fontWeight: 650,
-              background: 'linear-gradient(135deg, #6d5df5, #8b5cf6)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-            }}
           >
-            <Zap size={13} />
-            {saving ? 'Đang đồng bộ...' : 'Lưu & Đồng bộ vào dự án'}
+            <Save size={12} />
+            {saving ? 'Đang đồng bộ…' : 'Lưu & Đồng bộ vào dự án'}
           </button>
-        </div>
+        </>
       }
     >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-        {/* Thanh chuyển tab phân hệ Tokens */}
-        <div className="canvas__seg" style={{ width: '100%', justifyContent: 'space-between', flexWrap: 'wrap', gap: 3 }}>
-          {[
-            { id: 'colors', label: '🎨 Màu sắc', count: tokens.colors.length },
-            { id: 'typography', label: '🔤 Kiểu chữ', count: tokens.typography.length },
-            { id: 'spacing', label: '📐 Khoảng cách', count: tokens.spacing.length },
-            { id: 'radius', label: '🔲 Bo góc', count: tokens.radius.length },
-            { id: 'breakpoints', label: '📱 Điểm ngắt', count: (tokens.breakpoints || []).length },
-            { id: 'custom', label: '🏷️ Biến tùy biến', count: (tokens.customVars || []).length },
-            { id: 'sync', label: '⚡ Xuất & Đồng bộ', count: null },
-          ].map((item) => (
+      <div className="pm-dt">
+        {/* Cột danh mục bên trái cố định giống hộp thoại Options IDE */}
+        <nav className="pm-dt__nav" aria-label="Nhóm Design Tokens">
+          {navItems.map(({ id, label, icon: Icon, count }) => (
             <button
-              key={item.id}
-              className={`canvas__seg-btn ${tab === item.id ? 'active' : ''}`}
-              style={{ flex: 1, minWidth: 96, padding: '7px 4px', fontSize: 10.5 }}
-              onClick={() => setTab(item.id as TokenTab)}
+              key={id}
+              type="button"
+              className={`pm-dt__nav-item ${tab === id ? 'on' : ''}`}
+              onClick={() => setTab(id)}
             >
-              <span>{item.label}</span>
-              {item.count !== null && (
-                <span
-                  style={{
-                    fontSize: 9.5,
-                    padding: '1px 5px',
-                    borderRadius: 8,
-                    background: tab === item.id ? 'rgba(255,255,255,0.2)' : 'rgba(255,255,255,0.06)',
-                  }}
-                >
-                  {item.count}
-                </span>
-              )}
+              <Icon size={13} />
+              <span>{label}</span>
+              {count !== null && <span className="pm-dt__nav-count">{count}</span>}
             </button>
           ))}
-        </div>
+        </nav>
 
-        {loading ? (
-          <div style={{ padding: 40, textAlign: 'center', color: 'var(--text-3)' }}>
-            Đang tải dữ liệu Design Tokens...
-          </div>
-        ) : (
-          <>
-            {/* ══════════════════════════════════════════════════
-                TAB 1: BẢNG MÀU CHUẨN (COLOR PALETTE)
-                ══════════════════════════════════════════════════ */}
-            {tab === 'colors' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {/* Bộ lọc nhóm màu & Nút thêm màu */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <div className="canvas__btn-group" style={{ flex: 1 }}>
-                    {COLOR_CATEGORIES.map((cat) => (
-                      <button
-                        key={cat.key}
-                        className={`canvas__btn-group-item ${activeCategory === cat.key ? 'active' : ''}`}
-                        onClick={() => setActiveCategory(cat.key)}
-                        style={{ fontSize: 10.5, padding: '4px 8px' }}
-                      >
-                        {cat.label}
-                      </button>
-                    ))}
+        {/* Vùng nội dung chính bên phải cố định chiều cao, cuộn bên trong */}
+        <div className="pm-dt__main">
+          {loading ? (
+            <div className="pm-dt__empty">Đang tải dữ liệu Design Tokens…</div>
+          ) : (
+            <>
+              {/* ── TAB 1: MÀU SẮC ── */}
+              {tab === 'colors' && (
+                <>
+                  <div className="pm-dt__toolbar">
+                    <div className="pm-dt__filters">
+                      {COLOR_CATEGORIES.map((cat) => (
+                        <button
+                          key={cat.key}
+                          type="button"
+                          className={`pm-dt__filter ${activeCategory === cat.key ? 'on' : ''}`}
+                          onClick={() => setActiveCategory(cat.key)}
+                        >
+                          {cat.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button type="button" className="btn primary" onClick={handleAddColor}>
+                      <Plus size={12} /> Thêm màu
+                    </button>
                   </div>
 
-                  <button
-                    className="btn primary"
-                    onClick={handleAddColor}
-                    style={{ fontSize: 11, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 4 }}
-                  >
-                    <Plus size={13} /> Thêm màu
-                  </button>
-                </div>
+                  <div className="pm-dt__body">
+                    <div className="pm-dt__thead pm-dt__cols-color">
+                      <span>Màu</span>
+                      <span>Tên token</span>
+                      <span>Biến CSS</span>
+                      <span>Giá trị</span>
+                      <span>Phân nhóm</span>
+                      <span />
+                    </div>
+                    {filteredColors.length === 0 ? (
+                      <div className="pm-dt__empty">
+                        Không có token màu nào trong nhóm này. Bấm &ldquo;Thêm màu&rdquo; để tạo mới.
+                      </div>
+                    ) : (
+                      filteredColors.map((color) => {
+                        const cssVar = tokenToCssVarName('color', color.id)
+                        return (
+                          <div key={color.id} className="pm-dt__row pm-dt__cols-color">
+                            <div className="pm-dt__swatch" style={{ background: color.value }}>
+                              <input
+                                type="color"
+                                value={color.value.startsWith('#') ? color.value : '#2b7cd3'}
+                                onChange={(e) => handleUpdateColor(color.id, { value: e.target.value })}
+                                aria-label={`Chọn màu cho ${color.name}`}
+                              />
+                            </div>
+                            <input
+                              type="text"
+                              className="pm-dt__input pm-dt__input--inline"
+                              value={color.name}
+                              onChange={(e) => handleUpdateColor(color.id, { name: e.target.value })}
+                            />
+                            <span className="pm-dt__var" title={cssVar}>
+                              {cssVar}
+                            </span>
+                            <input
+                              type="text"
+                              className="pm-dt__input pm-dt__input--mono"
+                              value={color.value}
+                              onChange={(e) => handleUpdateColor(color.id, { value: e.target.value })}
+                            />
+                            <select
+                              className="pm-dt__select"
+                              value={color.category || 'brand'}
+                              onChange={(e) =>
+                                handleUpdateColor(color.id, { category: e.target.value as ColorToken['category'] })
+                              }
+                              title="Phân loại nhóm màu"
+                            >
+                              <option value="brand">Thương hiệu</option>
+                              <option value="background">Nền &amp; Khung</option>
+                              <option value="neutral">Chữ &amp; Trung tính</option>
+                              <option value="status">Trạng thái</option>
+                            </select>
+                            <div className="pm-dt__actions">
+                              <button
+                                type="button"
+                                className="pm-dt__iconbtn danger"
+                                onClick={() => handleDeleteColor(color.id)}
+                                title="Xóa token màu này"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        )
+                      })
+                    )}
+                  </div>
+                </>
+              )}
 
-                {/* Danh sách thẻ màu lưới 2 cột */}
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))',
-                    gap: 8,
-                    maxHeight: 420,
-                    overflowY: 'auto',
-                    paddingRight: 4,
-                  }}
-                >
-                  {filteredColors.map((color) => {
-                    const cssVar = tokenToCssVarName('color', color.id)
-                    return (
-                      <div
-                        key={color.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 10,
-                          padding: '8px 12px',
-                          background: 'rgba(255, 255, 255, 0.03)',
-                          border: '1px solid var(--line)',
-                          borderRadius: 8,
-                        }}
-                      >
-                        {/* Hộp xem màu trực tiếp & Native Color Picker */}
-                        <div style={{ position: 'relative', width: 34, height: 34, flexShrink: 0 }}>
+              {/* ── TAB 2: KIỂU CHỮ ── */}
+              {tab === 'typography' && (
+                <>
+                  <div className="pm-dt__toolbar">
+                    <span className="pm-dt__toolbar-title">
+                      Tỷ lệ phông chữ
+                      <span className="pm-dt__toolbar-sub">Cỡ chữ và chiều cao dòng chuẩn toàn dự án</span>
+                    </span>
+                  </div>
+                  <div className="pm-dt__body">
+                    <div className="pm-dt__thead pm-dt__cols-typo">
+                      <span>Tên &amp; Biến CSS</span>
+                      <span>Cỡ chữ</span>
+                      <span>Dòng</span>
+                      <span>Xem trước</span>
+                    </div>
+                    {tokens.typography.map((typo) => {
+                      const cssVar = tokenToCssVarName('font', typo.id)
+                      return (
+                        <div key={typo.id} className="pm-dt__row pm-dt__cols-typo">
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 550, color: 'var(--text)' }}>{typo.name}</div>
+                            <div className="pm-dt__var">{cssVar}</div>
+                          </div>
                           <input
-                            type="color"
-                            value={color.value.startsWith('#') ? color.value : '#6d5df5'}
-                            onChange={(e) => handleUpdateColor(color.id, { value: e.target.value })}
-                            style={{
-                              position: 'absolute',
-                              top: 0,
-                              left: 0,
-                              width: '100%',
-                              height: '100%',
-                              opacity: 0,
-                              cursor: 'pointer',
-                            }}
+                            type="text"
+                            className="pm-dt__input pm-dt__input--mono"
+                            value={typo.fontSize}
+                            onChange={(e) => handleUpdateTypo(typo.id, { fontSize: e.target.value })}
+                          />
+                          <input
+                            type="text"
+                            className="pm-dt__input pm-dt__input--mono"
+                            value={typo.lineHeight}
+                            onChange={(e) => handleUpdateTypo(typo.id, { lineHeight: e.target.value })}
                           />
                           <div
                             style={{
-                              width: '100%',
-                              height: '100%',
-                              borderRadius: 6,
-                              background: color.value,
-                              border: '1px solid rgba(255, 255, 255, 0.2)',
-                              boxShadow: '0 2px 6px rgba(0,0,0,0.25)',
-                              pointerEvents: 'none',
+                              fontSize: typo.fontSize,
+                              lineHeight: typo.lineHeight,
+                              fontWeight: typo.fontWeight || '400',
+                              color: 'var(--text)',
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
                             }}
-                          />
-                        </div>
-
-                        {/* Tên và CSS Var Name */}
-                        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                          <input
-                            type="text"
-                            value={color.name}
-                            onChange={(e) => handleUpdateColor(color.id, { name: e.target.value })}
-                            style={{
-                              background: 'transparent',
-                              border: 0,
-                              borderBottom: '1px solid transparent',
-                              fontSize: 11.5,
-                              fontWeight: 600,
-                              color: 'var(--text-1)',
-                              padding: '1px 0',
-                            }}
-                            onFocus={(e) => (e.target.style.borderBottomColor = 'var(--accent)')}
-                            onBlur={(e) => (e.target.style.borderBottomColor = 'transparent')}
-                          />
-                          <span style={{ fontSize: 10, fontFamily: 'monospace', color: '#38bdf8' }}>{cssVar}</span>
-                        </div>
-
-                        {/* Ô nhập mã màu Hex */}
-                        <input
-                          type="text"
-                          value={color.value}
-                          onChange={(e) => handleUpdateColor(color.id, { value: e.target.value })}
-                          style={{
-                            width: 78,
-                            padding: '3px 6px',
-                            borderRadius: 4,
-                            background: '#0f172a',
-                            border: '1px solid var(--line)',
-                            color: '#ffffff',
-                            fontFamily: 'monospace',
-                            fontSize: 11,
-                            textAlign: 'center',
-                          }}
-                        />
-
-                        {/* Phân loại danh mục màu (Thương hiệu, Nền, Chữ & Viền, Trạng thái) */}
-                        <select
-                          value={color.category || 'brand'}
-                          onChange={(e) => handleUpdateColor(color.id, { category: e.target.value as ColorToken['category'] })}
-                          style={{
-                            padding: '3px 6px',
-                            borderRadius: 4,
-                            background: '#0f172a',
-                            border: '1px solid var(--line)',
-                            color: '#cbd5e1',
-                            fontSize: 10.5,
-                            cursor: 'pointer',
-                          }}
-                          title="Phân loại nhóm cho màu này"
-                        >
-                          <option value="brand">Thương hiệu</option>
-                          <option value="background">Nền & Khung</option>
-                          <option value="neutral">Chữ & Viền</option>
-                          <option value="status">Trạng thái</option>
-                        </select>
-
-                        {/* Nút xóa */}
-                        <button
-                          className="pm-ibtn"
-                          onClick={() => handleDeleteColor(color.id)}
-                          title="Xóa token màu này"
-                          style={{ width: 22, height: 22, opacity: 0.6 }}
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* ══════════════════════════════════════════════════
-                TAB 2: TỶ LỆ PHÔNG CHỮ (TYPOGRAPHY SCALE)
-                ══════════════════════════════════════════════════ */}
-            {tab === 'typography' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 440, overflowY: 'auto' }}>
-                {tokens.typography.map((typo) => {
-                  const cssVar = tokenToCssVarName('font', typo.id)
-                  return (
-                    <div
-                      key={typo.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 12,
-                        padding: '10px 14px',
-                        background: 'rgba(255, 255, 255, 0.03)',
-                        border: '1px solid var(--line)',
-                        borderRadius: 8,
-                      }}
-                    >
-                      <div style={{ width: 140, flexShrink: 0 }}>
-                        <div style={{ fontSize: 12, fontWeight: 650, color: 'var(--text-1)' }}>{typo.name}</div>
-                        <div style={{ fontSize: 10, fontFamily: 'monospace', color: '#38bdf8' }}>{cssVar}</div>
-                      </div>
-
-                      {/* Thông số Size & LineHeight */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span style={{ fontSize: 10.5, color: '#94a3b8' }}>Size:</span>
-                        <input
-                          type="text"
-                          value={typo.fontSize}
-                          onChange={(e) => handleUpdateTypo(typo.id, { fontSize: e.target.value })}
-                          style={{
-                            width: 58,
-                            padding: '3px 6px',
-                            borderRadius: 4,
-                            background: '#0f172a',
-                            border: '1px solid var(--line)',
-                            color: '#ffffff',
-                            fontFamily: 'monospace',
-                            fontSize: 11,
-                            textAlign: 'center',
-                          }}
-                        />
-                        <span style={{ fontSize: 10.5, color: '#94a3b8' }}>Line:</span>
-                        <input
-                          type="text"
-                          value={typo.lineHeight}
-                          onChange={(e) => handleUpdateTypo(typo.id, { lineHeight: e.target.value })}
-                          style={{
-                            width: 58,
-                            padding: '3px 6px',
-                            borderRadius: 4,
-                            background: '#0f172a',
-                            border: '1px solid var(--line)',
-                            color: '#ffffff',
-                            fontFamily: 'monospace',
-                            fontSize: 11,
-                            textAlign: 'center',
-                          }}
-                        />
-                      </div>
-
-                      {/* Chữ mẫu trực quan hiển thị kích thước thực */}
-                      <div
-                        style={{
-                          flex: 1,
-                          fontSize: typo.fontSize,
-                          lineHeight: typo.lineHeight,
-                          fontWeight: typo.fontWeight || '400',
-                          color: 'var(--text-1)',
-                          whiteSpace: 'nowrap',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          paddingLeft: 12,
-                          borderLeft: '1px solid var(--line)',
-                        }}
-                      >
-                        PixelMind Design Typography
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-
-            {/* ══════════════════════════════════════════════════
-                TAB 3: KHOẢNG CÁCH (SPACING SCALE)
-                ══════════════════════════════════════════════════ */}
-            {tab === 'spacing' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 440, overflowY: 'auto' }}>
-                {tokens.spacing.map((sp) => {
-                  const cssVar = tokenToCssVarName('spacing', sp.id)
-                  const pxVal = parseInt(sp.value) || 0
-                  return (
-                    <div
-                      key={sp.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 12,
-                        padding: '8px 14px',
-                        background: 'rgba(255, 255, 255, 0.03)',
-                        border: '1px solid var(--line)',
-                        borderRadius: 8,
-                      }}
-                    >
-                      <div style={{ width: 120, flexShrink: 0 }}>
-                        <div style={{ fontSize: 11.5, fontWeight: 650 }}>{sp.name}</div>
-                        <div style={{ fontSize: 10, fontFamily: 'monospace', color: '#38bdf8' }}>{cssVar}</div>
-                      </div>
-
-                      {/* Ô nhập giá trị */}
-                      <input
-                        type="text"
-                        value={sp.value}
-                        onChange={(e) => handleUpdateSpacing(sp.id, { value: e.target.value })}
-                        style={{
-                          width: 64,
-                          padding: '3px 6px',
-                          borderRadius: 4,
-                          background: '#0f172a',
-                          border: '1px solid var(--line)',
-                          color: '#ffffff',
-                          fontFamily: 'monospace',
-                          fontSize: 11,
-                          textAlign: 'center',
-                        }}
-                      />
-
-                      {/* Thanh đo pixel trực quan */}
-                      <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <div
-                          style={{
-                            height: 12,
-                            width: Math.min(pxVal * 3, 300),
-                            borderRadius: 3,
-                            background: 'linear-gradient(90deg, #f59e0b, #ec4899)',
-                          }}
-                        />
-                        <span style={{ fontSize: 10, color: 'var(--text-3)', fontFamily: 'monospace' }}>
-                          {sp.value}
-                        </span>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-
-            {/* ══════════════════════════════════════════════════
-                TAB 4: BÁN KÍNH BO GÓC (BORDER RADIUS SCALE)
-                ══════════════════════════════════════════════════ */}
-            {tab === 'radius' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 440, overflowY: 'auto' }}>
-                {tokens.radius.map((rad) => {
-                  const cssVar = tokenToCssVarName('radius', rad.id)
-                  return (
-                    <div
-                      key={rad.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 12,
-                        padding: '10px 14px',
-                        background: 'rgba(255, 255, 255, 0.03)',
-                        border: '1px solid var(--line)',
-                        borderRadius: 8,
-                      }}
-                    >
-                      <div style={{ width: 140, flexShrink: 0 }}>
-                        <div style={{ fontSize: 11.5, fontWeight: 650 }}>{rad.name}</div>
-                        <div style={{ fontSize: 10, fontFamily: 'monospace', color: '#38bdf8' }}>{cssVar}</div>
-                      </div>
-
-                      {/* Ô nhập giá trị */}
-                      <input
-                        type="text"
-                        value={rad.value}
-                        onChange={(e) => handleUpdateRadius(rad.id, { value: e.target.value })}
-                        style={{
-                          width: 70,
-                          padding: '3px 6px',
-                          borderRadius: 4,
-                          background: '#0f172a',
-                          border: '1px solid var(--line)',
-                          color: '#ffffff',
-                          fontFamily: 'monospace',
-                          fontSize: 11,
-                          textAlign: 'center',
-                        }}
-                      />
-
-                      {/* Hộp mẫu trực quan */}
-                      <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 12 }}>
-                        <div
-                          style={{
-                            width: 80,
-                            height: 32,
-                            borderRadius: rad.value,
-                            background: 'rgba(109, 93, 245, 0.25)',
-                            border: '2px solid var(--accent, #6d5df5)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            fontSize: 10,
-                            fontWeight: 600,
-                            color: '#a78bfa',
-                          }}
-                        >
-                          Preview
-                        </div>
-                        <span style={{ fontSize: 10.5, color: '#94a3b8' }}>
-                          Áp dụng cho nút bấm, card, modal, hình ảnh
-                        </span>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-
-            {/* ══════════════════════════════════════════════════
-                TAB 5: ĐIỂM NGẮT RESPONSIVE (BREAKPOINTS MANAGER)
-                ══════════════════════════════════════════════════ */}
-            {tab === 'breakpoints' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                {/* Thanh điều khiển & Thêm breakpoint */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
-                    Cấu hình các mốc kích thước màn hình responsive (sinh mã W3C Media Queries &amp; Tailwind Screens)
-                  </div>
-                  <button
-                    className="btn primary"
-                    onClick={handleAddBreakpoint}
-                    style={{ fontSize: 11, padding: '5px 12px', display: 'flex', alignItems: 'center', gap: 5 }}
-                  >
-                    <Plus size={13} /> Thêm Breakpoint
-                  </button>
-                </div>
-
-                {/* Thước đo trực quan dải màn hình Responsive */}
-                <div
-                  style={{
-                    background: 'rgba(0, 0, 0, 0.4)',
-                    border: '1px solid var(--line)',
-                    borderRadius: 8,
-                    padding: '10px 14px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 6,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10, color: '#94a3b8' }}>
-                    <span>0px</span>
-                    <span>640px (sm)</span>
-                    <span>768px (md)</span>
-                    <span>1024px (lg)</span>
-                    <span>1280px (xl)</span>
-                    <span>1536px+ (2xl)</span>
-                  </div>
-                  <div
-                    style={{
-                      height: 20,
-                      borderRadius: 4,
-                      background: 'rgba(255, 255, 255, 0.04)',
-                      display: 'flex',
-                      overflow: 'hidden',
-                      border: '1px solid rgba(255, 255, 255, 0.08)',
-                    }}
-                  >
-                    {(tokens.breakpoints || []).map((bp, idx) => {
-                      const colors = ['#38bdf8', '#818cf8', '#a78bfa', '#34d399', '#f59e0b', '#ec4899']
-                      const bg = colors[idx % colors.length]
-                      return (
-                        <div
-                          key={bp.id}
-                          style={{
-                            flex: 1,
-                            background: `linear-gradient(180deg, ${bg}44, ${bg}22)`,
-                            borderRight: '1px solid rgba(255,255,255,0.15)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            fontSize: 9.5,
-                            fontWeight: 700,
-                            color: '#ffffff',
-                            cursor: 'pointer',
-                            userSelect: 'none',
-                          }}
-                          title={`Mốc ${bp.name}: từ ${bp.minWidth}px${bp.maxWidth ? ` đến ${bp.maxWidth}px` : ''} - Nhấp để xem thử`}
-                          onClick={() => handleTestViewport(bp.minWidth)}
-                        >
-                          {bp.name.split(' ')[0]} ({bp.minWidth}px)
+                          >
+                            PixelMind Design Typography
+                          </div>
                         </div>
                       )
                     })}
                   </div>
-                </div>
+                </>
+              )}
 
-                {/* Danh sách các thẻ Breakpoints */}
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))',
-                    gap: 8,
-                    maxHeight: 380,
-                    overflowY: 'auto',
-                    paddingRight: 4,
-                  }}
-                >
-                  {(tokens.breakpoints || []).map((bp) => {
-                    const cssVar = tokenToCssVarName('breakpoint', bp.id)
-                    return (
-                      <div
-                        key={bp.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 10,
-                          padding: '10px 12px',
-                          background: 'rgba(255, 255, 255, 0.03)',
-                          border: '1px solid var(--line)',
-                          borderRadius: 8,
-                        }}
-                      >
-                        {/* Icon thiết bị */}
-                        <div
-                          style={{
-                            width: 36,
-                            height: 36,
-                            borderRadius: 8,
-                            background: 'rgba(255, 255, 255, 0.05)',
-                            border: '1px solid var(--line)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            flexShrink: 0,
-                          }}
-                        >
-                          {renderDeviceIcon(bp.icon)}
-                        </div>
-
-                        {/* Tên & CSS Var */}
-                        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+              {/* ── TAB 3: KHOẢNG CÁCH ── */}
+              {tab === 'spacing' && (
+                <>
+                  <div className="pm-dt__toolbar">
+                    <span className="pm-dt__toolbar-title">
+                      Thang khoảng cách
+                      <span className="pm-dt__toolbar-sub">Margin, padding và gap thống nhất</span>
+                    </span>
+                  </div>
+                  <div className="pm-dt__body">
+                    <div className="pm-dt__thead pm-dt__cols-spacing">
+                      <span>Tên &amp; Biến CSS</span>
+                      <span>Giá trị</span>
+                      <span>Thước đo trực quan</span>
+                    </div>
+                    {tokens.spacing.map((sp) => {
+                      const cssVar = tokenToCssVarName('spacing', sp.id)
+                      const pxVal = parseInt(sp.value, 10) || 0
+                      return (
+                        <div key={sp.id} className="pm-dt__row pm-dt__cols-spacing">
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 550, color: 'var(--text)' }}>{sp.name}</div>
+                            <div className="pm-dt__var">{cssVar}</div>
+                          </div>
                           <input
                             type="text"
+                            className="pm-dt__input pm-dt__input--mono"
+                            value={sp.value}
+                            onChange={(e) => handleUpdateSpacing(sp.id, { value: e.target.value })}
+                          />
+                          <div className="pm-dt__bar-wrap">
+                            <div
+                              className="pm-dt__bar"
+                              style={{ width: Math.max(2, Math.min(pxVal * 3, 280)) }}
+                            />
+                            <span className="pm-dt__var">{sp.value}</span>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </>
+              )}
+
+              {/* ── TAB 4: BO GÓC ── */}
+              {tab === 'radius' && (
+                <>
+                  <div className="pm-dt__toolbar">
+                    <span className="pm-dt__toolbar-title">
+                      Bán kính bo góc
+                      <span className="pm-dt__toolbar-sub">Áp dụng cho nút bấm, khung nhập, bảng và hộp thoại</span>
+                    </span>
+                  </div>
+                  <div className="pm-dt__body">
+                    <div className="pm-dt__thead pm-dt__cols-radius">
+                      <span>Tên &amp; Biến CSS</span>
+                      <span>Giá trị</span>
+                      <span>Mẫu</span>
+                      <span>Ghi chú</span>
+                    </div>
+                    {tokens.radius.map((rad) => {
+                      const cssVar = tokenToCssVarName('radius', rad.id)
+                      return (
+                        <div key={rad.id} className="pm-dt__row pm-dt__cols-radius">
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 550, color: 'var(--text)' }}>{rad.name}</div>
+                            <div className="pm-dt__var">{cssVar}</div>
+                          </div>
+                          <input
+                            type="text"
+                            className="pm-dt__input pm-dt__input--mono"
+                            value={rad.value}
+                            onChange={(e) => handleUpdateRadius(rad.id, { value: e.target.value })}
+                          />
+                          <div className="pm-dt__rad-preview" style={{ borderRadius: rad.value }}>
+                            Mẫu
+                          </div>
+                          <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                            Nút bấm, khung thẻ, hộp thoại
+                          </span>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </>
+              )}
+
+              {/* ── TAB 5: ĐIỂM NGẮT RESPONSIVE ── */}
+              {tab === 'breakpoints' && (
+                <>
+                  <div className="pm-dt__toolbar">
+                    <span className="pm-dt__toolbar-title">
+                      Điểm ngắt Responsive
+                      <span className="pm-dt__toolbar-sub">Sinh mã W3C Media Queries &amp; Tailwind Screens</span>
+                    </span>
+                    <button type="button" className="btn primary" onClick={handleAddBreakpoint}>
+                      <Plus size={12} /> Thêm mốc
+                    </button>
+                  </div>
+
+                  <div className="pm-dt__ruler">
+                    <div className="pm-dt__ruler-scale">
+                      <span>0px</span>
+                      <span>640px (sm)</span>
+                      <span>768px (md)</span>
+                      <span>1024px (lg)</span>
+                      <span>1280px (xl)</span>
+                      <span>1536px+ (2xl)</span>
+                    </div>
+                    <div className="pm-dt__ruler-track">
+                      {(tokens.breakpoints || []).map((bp) => (
+                        <button
+                          key={bp.id}
+                          type="button"
+                          className="pm-dt__ruler-seg"
+                          title={`Mốc ${bp.name}: từ ${bp.minWidth}px${bp.maxWidth ? ` đến ${bp.maxWidth}px` : ''} — Nhấp để xem thử trên Canvas`}
+                          onClick={() => handleTestViewport(bp.minWidth)}
+                        >
+                          {bp.name.split(' ')[0]} · {bp.minWidth}px
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="pm-dt__body">
+                    <div className="pm-dt__thead pm-dt__cols-bp">
+                      <span />
+                      <span>Tên mốc</span>
+                      <span>Biến CSS</span>
+                      <span>Chiều rộng (px)</span>
+                      <span />
+                    </div>
+                    {(tokens.breakpoints || []).map((bp) => {
+                      const cssVar = tokenToCssVarName('breakpoint', bp.id)
+                      return (
+                        <div key={bp.id} className="pm-dt__row pm-dt__cols-bp">
+                          {renderDeviceIcon(bp.icon)}
+                          <input
+                            type="text"
+                            className="pm-dt__input pm-dt__input--inline"
                             value={bp.name}
                             onChange={(e) => handleUpdateBreakpoint(bp.id, { name: e.target.value })}
-                            style={{
-                              background: 'transparent',
-                              border: 0,
-                              borderBottom: '1px solid transparent',
-                              fontSize: 11.5,
-                              fontWeight: 600,
-                              color: 'var(--text-1)',
-                              padding: '1px 0',
-                            }}
-                            onFocus={(e) => (e.target.style.borderBottomColor = 'var(--accent)')}
-                            onBlur={(e) => (e.target.style.borderBottomColor = 'transparent')}
                           />
-                          <span style={{ fontSize: 10, fontFamily: 'monospace', color: '#38bdf8' }}>{cssVar}</span>
+                          <span className="pm-dt__var" title={cssVar}>
+                            {cssVar}
+                          </span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                            <span style={{ fontSize: 10.5, color: 'var(--text-3)' }}>≥</span>
+                            <input
+                              type="number"
+                              className="pm-dt__input pm-dt__input--mono"
+                              value={bp.minWidth}
+                              onChange={(e) =>
+                                handleUpdateBreakpoint(bp.id, { minWidth: parseInt(e.target.value, 10) || 0 })
+                              }
+                            />
+                            <span style={{ fontSize: 10.5, color: 'var(--text-3)' }}>px</span>
+                          </div>
+                          <div className="pm-dt__actions">
+                            <button
+                              type="button"
+                              className="pm-dt__iconbtn"
+                              onClick={() => handleTestViewport(bp.minWidth)}
+                              title={`Xem thử ${bp.minWidth}px trên Canvas`}
+                            >
+                              <Eye size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="pm-dt__iconbtn danger"
+                              onClick={() => handleDeleteBreakpoint(bp.id)}
+                              title="Xóa breakpoint này"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
                         </div>
+                      )
+                    })}
+                  </div>
+                </>
+              )}
 
-                        {/* Ô nhập MinWidth */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                          <span style={{ fontSize: 10, color: 'var(--text-3)' }}>≥</span>
+              {/* ── TAB 6: BIẾN CSS TÙY BIẾN ── */}
+              {tab === 'custom' && (
+                <>
+                  <div className="pm-dt__toolbar">
+                    <div className="pm-dt__filters">
+                      {CUSTOM_CATEGORIES.map((cat) => (
+                        <button
+                          key={cat.key}
+                          type="button"
+                          className={`pm-dt__filter ${activeCustomCategory === cat.key ? 'on' : ''}`}
+                          onClick={() => setActiveCustomCategory(cat.key)}
+                        >
+                          {cat.label}
+                        </button>
+                      ))}
+                    </div>
+                    <button type="button" className="btn primary" onClick={handleAddCustomVar}>
+                      <Plus size={12} /> Thêm biến
+                    </button>
+                  </div>
+
+                  <div className="pm-dt__body">
+                    <div className="pm-dt__thead pm-dt__cols-custom">
+                      <span>Tên biến</span>
+                      <span>Giá trị CSS</span>
+                      <span>Phân nhóm</span>
+                      <span />
+                    </div>
+                    {filteredCustomVars.length === 0 ? (
+                      <div className="pm-dt__empty">
+                        Chưa có biến tùy biến nào trong nhóm này. Bấm &ldquo;Thêm biến&rdquo; để tạo mới.
+                      </div>
+                    ) : (
+                      filteredCustomVars.map((v) => (
+                        <div key={v.id} className="pm-dt__row pm-dt__cols-custom">
+                          <div style={{ minWidth: 0 }}>
+                            <input
+                              type="text"
+                              className="pm-dt__input pm-dt__input--inline pm-dt__input--mono"
+                              value={v.name}
+                              onChange={(e) => {
+                                let val = e.target.value
+                                if (!val.startsWith('--') && val.length > 0) val = `--${val}`
+                                handleUpdateCustomVar(v.id, { name: val })
+                              }}
+                            />
+                            <div
+                              style={{
+                                fontSize: 10,
+                                color: 'var(--text-3)',
+                                paddingLeft: 4,
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {v.description || 'Biến CSS tùy biến'}
+                            </div>
+                          </div>
                           <input
-                            type="number"
-                            value={bp.minWidth}
-                            onChange={(e) =>
-                              handleUpdateBreakpoint(bp.id, { minWidth: parseInt(e.target.value, 10) || 0 })
-                            }
-                            style={{
-                              width: 60,
-                              padding: '3px 6px',
-                              borderRadius: 4,
-                              background: '#0f172a',
-                              border: '1px solid var(--line)',
-                              color: '#ffffff',
-                              fontFamily: 'monospace',
-                              fontSize: 11,
-                              textAlign: 'center',
-                            }}
+                            type="text"
+                            className="pm-dt__input pm-dt__input--mono"
+                            value={v.value}
+                            onChange={(e) => handleUpdateCustomVar(v.id, { value: e.target.value })}
+                            placeholder="Giá trị CSS (vd: 64px, 0 4px 6px …)"
                           />
-                          <span style={{ fontSize: 10, color: 'var(--text-3)' }}>px</span>
+                          <select
+                            className="pm-dt__select"
+                            value={v.category || 'other'}
+                            onChange={(e) =>
+                              handleUpdateCustomVar(v.id, {
+                                category: e.target.value as CustomCssVarToken['category'],
+                              })
+                            }
+                          >
+                            <option value="layout">Bố cục</option>
+                            <option value="effect">Hiệu ứng</option>
+                            <option value="z-index">Z-Index</option>
+                            <option value="other">Khác</option>
+                          </select>
+                          <div className="pm-dt__actions">
+                            <button
+                              type="button"
+                              className="pm-dt__iconbtn"
+                              onClick={() => {
+                                const code = `var(${v.name.startsWith('--') ? v.name : `--${v.name}`})`
+                                navigator.clipboard.writeText(code)
+                                showToast(`Đã sao chép ${code}`)
+                              }}
+                              title="Sao chép cú pháp var(…)"
+                            >
+                              <Copy size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="pm-dt__iconbtn danger"
+                              onClick={() => handleDeleteCustomVar(v.id)}
+                              title="Xóa biến này"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
                         </div>
-
-                        {/* Nút xem thử viewport trên Canvas */}
-                        <button
-                          className="pm-ibtn"
-                          onClick={() => handleTestViewport(bp.minWidth)}
-                          title={`Xem thử kích thước ${bp.minWidth}px trên Canvas`}
-                          style={{ width: 24, height: 24 }}
-                        >
-                          <Eye size={12} style={{ color: '#38bdf8' }} />
-                        </button>
-
-                        {/* Nút xóa */}
-                        <button
-                          className="pm-ibtn"
-                          onClick={() => handleDeleteBreakpoint(bp.id)}
-                          title="Xóa breakpoint này"
-                          style={{ width: 24, height: 24, opacity: 0.6 }}
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* ══════════════════════════════════════════════════
-                TAB 6: BIẾN CSS TÙY BIẾN (CUSTOM CSS VARIABLES)
-                ══════════════════════════════════════════════════ */}
-            {tab === 'custom' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {/* Bộ lọc danh mục & Nút thêm biến */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <div className="canvas__btn-group" style={{ flex: 1 }}>
-                    {CUSTOM_CATEGORIES.map((cat) => (
-                      <button
-                        key={cat.key}
-                        className={`canvas__btn-group-item ${activeCustomCategory === cat.key ? 'active' : ''}`}
-                        onClick={() => setActiveCustomCategory(cat.key)}
-                        style={{ fontSize: 10.5, padding: '4px 8px' }}
-                      >
-                        {cat.label}
-                      </button>
-                    ))}
+                      ))
+                    )}
                   </div>
+                </>
+              )}
 
-                  <button
-                    className="btn primary"
-                    onClick={handleAddCustomVar}
-                    style={{ fontSize: 11, padding: '5px 12px', display: 'flex', alignItems: 'center', gap: 4 }}
-                  >
-                    <Plus size={13} /> Thêm biến CSS
-                  </button>
-                </div>
-
-                {/* Danh sách biến tùy biến */}
-                <div
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                    maxHeight: 400,
-                    overflowY: 'auto',
-                    paddingRight: 4,
-                  }}
-                >
-                  {filteredCustomVars.map((v) => (
-                    <div
-                      key={v.id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 12,
-                        padding: '10px 14px',
-                        background: 'rgba(255, 255, 255, 0.03)',
-                        border: '1px solid var(--line)',
-                        borderRadius: 8,
-                      }}
-                    >
-                      {/* Tên biến */}
-                      <div style={{ width: 180, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                        <input
-                          type="text"
-                          value={v.name}
-                          onChange={(e) => {
-                            let val = e.target.value
-                            if (!val.startsWith('--') && val.length > 0) val = `--${val}`
-                            handleUpdateCustomVar(v.id, { name: val })
-                          }}
-                          style={{
-                            background: 'transparent',
-                            border: 0,
-                            borderBottom: '1px solid transparent',
-                            fontFamily: 'monospace',
-                            fontSize: 12,
-                            fontWeight: 650,
-                            color: '#38bdf8',
-                            padding: '1px 0',
-                          }}
-                          onFocus={(e) => (e.target.style.borderBottomColor = 'var(--accent)')}
-                          onBlur={(e) => (e.target.style.borderBottomColor = 'transparent')}
-                        />
-                        <span style={{ fontSize: 9.5, color: '#94a3b8' }}>
-                          {v.description || 'Biến CSS tùy biến'}
-                        </span>
-                      </div>
-
-                      {/* Ô nhập giá trị */}
-                      <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <input
-                          type="text"
-                          value={v.value}
-                          onChange={(e) => handleUpdateCustomVar(v.id, { value: e.target.value })}
-                          placeholder="Giá trị CSS (vd: 64px, 0 4px 6px ...)"
-                          style={{
-                            flex: 1,
-                            padding: '5px 8px',
-                            borderRadius: 4,
-                            background: '#0f172a',
-                            border: '1px solid var(--line)',
-                            color: '#ffffff',
-                            fontFamily: 'monospace',
-                            fontSize: 11.5,
-                          }}
-                        />
-                      </div>
-
-                      {/* Chọn phân loại */}
-                      <select
-                        value={v.category || 'other'}
-                        onChange={(e) =>
-                          handleUpdateCustomVar(v.id, {
-                            category: e.target.value as CustomCssVarToken['category'],
-                          })
-                        }
-                        style={{
-                          padding: '4px 8px',
-                          borderRadius: 4,
-                          background: '#1e293b',
-                          border: '1px solid var(--line)',
-                          color: '#cbd5e1',
-                          fontSize: 10.5,
-                        }}
-                      >
-                        <option value="layout">Layout</option>
-                        <option value="effect">Effect</option>
-                        <option value="z-index">Z-Index</option>
-                        <option value="other">Khác</option>
-                      </select>
-
-                      {/* Nút sao chép var(--name) */}
+              {/* ── TAB 7: XUẤT MÃ & ĐỒNG BỘ ── */}
+              {tab === 'sync' && (
+                <>
+                  <div className="pm-dt__toolbar">
+                    <div className="pm-dt__filters">
                       <button
-                        className="pm-ibtn"
-                        onClick={() => {
-                          const code = `var(${v.name.startsWith('--') ? v.name : `--${v.name}`})`
-                          navigator.clipboard.writeText(code)
-                          showToast(`Đã sao chép ${code}`)
-                        }}
-                        title="Sao chép cú pháp var(...)"
-                        style={{ width: 24, height: 24 }}
+                        type="button"
+                        className={`pm-dt__filter ${syncTarget === 'css' ? 'on' : ''}`}
+                        onClick={() => setSyncTarget('css')}
                       >
-                        <Copy size={12} />
+                        <FileCode2 size={12} /> variables.css (W3C)
                       </button>
-
-                      {/* Nút xóa */}
                       <button
-                        className="pm-ibtn"
-                        onClick={() => handleDeleteCustomVar(v.id)}
-                        title="Xóa biến này"
-                        style={{ width: 24, height: 24, opacity: 0.6 }}
+                        type="button"
+                        className={`pm-dt__filter ${syncTarget === 'tailwind' ? 'on' : ''}`}
+                        onClick={() => setSyncTarget('tailwind')}
                       >
-                        <Trash2 size={11} />
+                        <SlidersHorizontal size={12} /> tailwind.tokens.js
                       </button>
                     </div>
-                  ))}
-                  {filteredCustomVars.length === 0 && (
-                    <div style={{ padding: 28, textAlign: 'center', color: 'var(--text-3)', fontSize: 12 }}>
-                      Chưa có biến tùy biến nào trong nhóm này. Bấm &quot;+ Thêm biến CSS&quot; để tạo mới!
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button type="button" className="btn secondary" onClick={handleCopyCode}>
+                        {copied ? <Check size={12} /> : <Copy size={12} />}
+                        {copied ? 'Đã sao chép' : 'Sao chép mã'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn primary"
+                        onClick={() => handleSaveAndSync(syncTarget)}
+                        disabled={saving}
+                      >
+                        {saving
+                          ? 'Đang ghi…'
+                          : `Ghi ${syncTarget === 'css' ? 'variables.css' : 'tailwind.tokens.js'}`}
+                      </button>
                     </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* ══════════════════════════════════════════════════
-                TAB 7: XUẤT MÃ & ĐỒNG BỘ DỰ ÁN (SYNC)
-                ══════════════════════════════════════════════════ */}
-            {tab === 'sync' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <div className="canvas__btn-group">
-                    <button
-                      className={`canvas__btn-group-item ${syncTarget === 'css' ? 'active' : ''}`}
-                      onClick={() => setSyncTarget('css')}
-                    >
-                      <FileCode2 size={12} /> variables.css (Chuẩn W3C)
-                    </button>
-                    <button
-                      className={`canvas__btn-group-item ${syncTarget === 'tailwind' ? 'active' : ''}`}
-                      onClick={() => setSyncTarget('tailwind')}
-                    >
-                      <Zap size={12} /> tailwind.tokens.js (Tailwind CSS)
-                    </button>
                   </div>
-
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      className="btn secondary"
-                      onClick={handleCopyCode}
-                      style={{ fontSize: 11, padding: '4px 10px', display: 'flex', alignItems: 'center', gap: 5 }}
-                    >
-                      {copied ? <Check size={12} style={{ color: '#10b981' }} /> : <Copy size={12} />}
-                      {copied ? 'Đã sao chép!' : 'Sao chép mã'}
-                    </button>
-                    <button
-                      className="btn primary"
-                      onClick={() => handleSaveAndSync(syncTarget)}
-                      disabled={saving}
-                      style={{ fontSize: 11, padding: '4px 12px' }}
-                    >
-                      {saving ? 'Đang ghi file...' : `Ghi vào ${syncTarget === 'css' ? 'variables.css' : 'tailwind.tokens.js'}`}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Khung mã nguồn sinh tự động */}
-                <pre
-                  style={{
-                    background: '#07090e',
-                    border: '1px solid var(--line)',
-                    borderRadius: 8,
-                    padding: 14,
-                    fontSize: 11,
-                    fontFamily: 'monospace',
-                    color: '#94a3b8',
-                    maxHeight: 380,
-                    overflowY: 'auto',
-                    lineHeight: 1.5,
-                  }}
-                >
-                  {syncTarget === 'css' ? generateVariablesCss(tokens) : generateTailwindTokensConfig(tokens)}
-                </pre>
-              </div>
-            )}
-          </>
-        )}
+                  <pre className="pm-dt__code">
+                    {syncTarget === 'css' ? generateVariablesCss(tokens) : generateTailwindTokensConfig(tokens)}
+                  </pre>
+                </>
+              )}
+            </>
+          )}
+        </div>
       </div>
     </Modal>
   )

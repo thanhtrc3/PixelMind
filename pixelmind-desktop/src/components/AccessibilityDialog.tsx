@@ -64,8 +64,10 @@ export default function AccessibilityDialog({ previewUrl, onClose }: Accessibili
     <Modal
       title="Kiểm tra trợ năng (Accessibility - axe-core)"
       subtitle={previewUrl ? `Khung xem trước: ${previewUrl}` : 'Chưa có khung xem trước nào đang mở'}
-      icon={<ShieldAlert size={18} className="pm-accent" />}
+      icon={<ShieldAlert size={15} />}
       width={760}
+      height={560}
+      padded
       onClose={onClose}
       footer={
         <>

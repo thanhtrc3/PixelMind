@@ -132,8 +132,10 @@ export default function MockApiDialog({ projectPath, onClose, onShowToast }: Moc
     <Modal
       title="Mock API cho dự án thử nghiệm"
       subtitle={projectPath ? `Dự án: ${projectPath}` : 'Chưa mở dự án nào'}
-      icon={<Server size={18} className="pm-accent" />}
+      icon={<Server size={15} />}
       width={820}
+      height={560}
+      padded
       onClose={onClose}
       footer={
         <>

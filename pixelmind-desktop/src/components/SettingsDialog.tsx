@@ -294,8 +294,9 @@ const SettingsDialog = ({
     <Modal
       title="Cài đặt"
       subtitle="Mọi thay đổi có hiệu lực tức thì và được lưu tự động."
-      icon={<SettingsIcon size={16} />}
-      width={840}
+      icon={<SettingsIcon size={15} />}
+      width={860}
+      height={580}
       onClose={onClose}
       footer={
         <>

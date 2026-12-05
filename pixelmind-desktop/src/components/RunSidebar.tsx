@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   Square,
   TriangleAlert,
+  X,
   Zap,
 } from 'lucide-react'
 import type { ProjectDiagnosis, ProjectRecord, ProjectStat, RunState, Settings } from '@shared/types'
@@ -42,6 +43,7 @@ interface RunSidebarProps {
   onInstall?: () => void
   onCreateIndexHtml?: () => void
   onAddDevScript?: () => void
+  onClose?: () => void
 }
 
 const RunSidebar = ({
@@ -67,6 +69,7 @@ const RunSidebar = ({
   onInstall,
   onCreateIndexHtml,
   onAddDevScript,
+  onClose,
 }: RunSidebarProps) => {
   const [copied, setCopied] = useState(false)
   const running = run?.status === 'running' || run?.status === 'starting'
@@ -123,16 +126,28 @@ const RunSidebar = ({
       <section className="pm-card">
         <div className="pm-card__hd">
           <Play size={12} /> Chạy dự án
-          {diagnosis && (
-            <button
-              className="pm-ibtn"
-              onClick={onOpenDiagnosis}
-              title="Xem báo cáo kiểm tra dự án"
-              style={{ marginLeft: 'auto', width: 22, height: 22 }}
-            >
-              <ShieldAlert size={12} className={missingDeps ? 'pm-err' : ''} />
-            </button>
-          )}
+          <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+            {diagnosis && (
+              <button
+                className="pm-ibtn"
+                onClick={onOpenDiagnosis}
+                title="Xem báo cáo kiểm tra dự án"
+                style={{ width: 22, height: 22 }}
+              >
+                <ShieldAlert size={12} className={missingDeps ? 'pm-err' : ''} />
+              </button>
+            )}
+            {onClose && (
+              <button
+                className="pm-ibtn"
+                onClick={onClose}
+                title="Thu gọn Điều khiển chạy"
+                style={{ width: 22, height: 22 }}
+              >
+                <X size={12} />
+              </button>
+            )}
+          </span>
         </div>
         <div className="pm-card__bd">
           {missingDeps && (

@@ -58,8 +58,9 @@ const DiagnosisDialog = ({
     <Modal
       title={`Báo cáo kiểm tra dự án: ${project.name}`}
       subtitle={`Đường dẫn: ${project.path}`}
-      icon={<ShieldAlert size={18} className={hasErrors ? 'pm-err' : 'pm-accent'} />}
+      icon={<ShieldAlert size={15} className={hasErrors ? 'pm-err' : ''} />}
       width={720}
+      height={520}
       onClose={onClose}
       footer={
         <>
