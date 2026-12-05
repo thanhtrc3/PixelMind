@@ -1,0 +1,1172 @@
+/* ══════════════════════════════════════════════════════════════
+   Classic Desktop IDE Properties Window & Context Menu
+   Phong cách công cụ kỹ thuật phẳng, sắc nét, không tím neon/glow
+   ══════════════════════════════════════════════════════════════ */
+
+:root {
+  --classic-accent: #2b7cd3;
+  --classic-accent-hover: #2166b3;
+  --classic-accent-soft: rgba(43, 124, 211, 0.16);
+  --classic-surface: #17191e;
+  --classic-surface-2: #1e2128;
+  --classic-surface-3: #252932;
+  --classic-border: #303540;
+  --classic-grid-line: #272b35;
+}
+
+[data-theme='light'] {
+  --classic-accent: #1d63b8;
+  --classic-accent-hover: #154e94;
+  --classic-accent-soft: rgba(29, 99, 184, 0.12);
+  --classic-surface: #f5f6f8;
+  --classic-surface-2: #ffffff;
+  --classic-surface-3: #e9ecf1;
+  --classic-border: #c5cbd6;
+  --classic-grid-line: #dce0e8;
+}
+
+/* ── Cửa sổ Thuộc tính nổi (Modeless Floating Window) ── */
+.pm-propwin {
+  position: fixed;
+  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  background: var(--classic-surface);
+  border: 1px solid var(--classic-border);
+  border-radius: 4px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.25);
+  color: var(--text);
+  overflow: hidden;
+  user-select: none;
+  transition: left 160ms ease, top 160ms ease;
+}
+
+.pm-propwin.is-dragging {
+  transition: none;
+}
+
+.pm-propwin__titlebar {
+  height: 32px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 0 10px;
+  background: var(--classic-surface-3);
+  border-bottom: 1px solid var(--classic-border);
+  cursor: move;
+}
+
+.pm-propwin__title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pm-propwin__title code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--classic-accent);
+}
+
+.pm-propwin__badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--classic-accent-soft);
+  color: var(--classic-accent);
+  border: 1px solid var(--classic-accent);
+}
+
+.pm-propwin__title-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.pm-propwin__iconbtn {
+  width: 22px;
+  height: 22px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.pm-propwin__iconbtn:hover {
+  background: rgba(128, 138, 155, 0.18);
+  color: var(--text);
+}
+
+.pm-propwin__iconbtn.danger:hover {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+
+/* ── Thanh Tab phẳng kiểu Desktop IDE ── */
+.pm-propwin__tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 4px 6px 0;
+  background: var(--classic-surface-3);
+  border-bottom: 1px solid var(--classic-border);
+  flex: none;
+}
+
+.pm-propwin__tab {
+  height: 25px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 3px 3px 0 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  margin-bottom: -1px;
+}
+
+.pm-propwin__tab:hover {
+  color: var(--text);
+  background: rgba(128, 138, 155, 0.12);
+}
+
+.pm-propwin__tab.active {
+  background: var(--classic-surface);
+  color: var(--text);
+  font-weight: 600;
+  border-color: var(--classic-border);
+  border-top: 2px solid var(--classic-accent);
+}
+
+/* ── Thân cửa sổ ── */
+.pm-propwin__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--classic-surface);
+}
+
+.pm-propwin__scroll-pane {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pm-propwin__empty {
+  flex: 1;
+  padding: 20px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.pm-propwin__empty h4 {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.pm-propwin__empty-keys {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 5px 12px;
+  padding: 8px 10px;
+  background: var(--classic-surface-2);
+  border: 1px solid var(--classic-grid-line);
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.pm-propwin__empty-keys kbd {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  border: 1px solid var(--classic-border);
+  background: var(--classic-surface-3);
+  color: var(--text);
+}
+
+/* ── Thanh đáy cửa sổ (Footer) ── */
+.pm-propwin__footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--classic-surface-3);
+  border-top: 1px solid var(--classic-border);
+}
+
+.pm-propwin__status {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pm-propwin__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: #22c55e;
+}
+
+.pm-propwin__dot.dirty {
+  background: #f59e0b;
+}
+
+.pm-propwin__btn {
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 3px;
+  border: 1px solid var(--classic-border);
+  background: var(--classic-surface-2);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pm-propwin__btn:hover:not(:disabled) {
+  border-color: var(--classic-accent);
+  background: var(--classic-surface-3);
+}
+
+.pm-propwin__btn.primary {
+  background: var(--classic-accent);
+  border-color: var(--classic-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.pm-propwin__btn.primary:hover:not(:disabled) {
+  background: var(--classic-accent-hover);
+}
+
+.pm-propwin__btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Tay kéo góc dưới-phải để co giãn 2 chiều */
+.pm-propwin__resize-se {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+  z-index: 4;
+}
+
+.pm-propwin__resize-se::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--text-3);
+  border-bottom: 1.5px solid var(--text-3);
+  opacity: 0.7;
+}
+
+/* ══════════════════════════════════════════════════════════════
+   CLASSIC 2-COLUMN PROPERTY GRID (Thuộc tính | Giá trị)
+   ══════════════════════════════════════════════════════════════ */
+.pm-propgrid {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--classic-surface-2);
+}
+
+.pm-propgrid__toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  background: var(--classic-surface);
+  border-bottom: 1px solid var(--classic-border);
+}
+
+.pm-propgrid__search {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px;
+  background: var(--classic-surface-2);
+  border: 1px solid var(--classic-border);
+  border-radius: 3px;
+}
+
+.pm-propgrid__search:focus-within {
+  border-color: var(--classic-accent);
+}
+
+.pm-propgrid__search-ico {
+  color: var(--text-3);
+  flex: none;
+}
+
+.pm-propgrid__search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+}
+
+.pm-propgrid__search-clr {
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  padding: 0;
+  display: grid;
+  place-items: center;
+}
+
+.pm-propgrid__mod-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--classic-accent-soft);
+  color: var(--classic-accent);
+  white-space: nowrap;
+}
+
+.pm-propgrid__head {
+  flex: none;
+  display: grid;
+  grid-template-columns: 42% 58%;
+  background: var(--classic-surface-3);
+  border-bottom: 1px solid var(--classic-border);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.pm-propgrid__head-cell {
+  padding: 4px 8px;
+}
+
+.pm-propgrid__head-cell:first-child {
+  border-right: 1px solid var(--classic-border);
+}
+
+.pm-propgrid__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.pm-propgrid__empty {
+  padding: 18px 12px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  text-align: center;
+}
+
+.pm-propgrid__group-hd {
+  width: 100%;
+  height: 23px;
+  padding: 0 6px;
+  border: 0;
+  border-bottom: 1px solid var(--classic-grid-line);
+  background: var(--classic-surface);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.pm-propgrid__group-hd:hover {
+  color: var(--text);
+}
+
+.pm-propgrid__row {
+  display: grid;
+  grid-template-columns: 42% 58%;
+  min-height: 26px;
+  border-bottom: 1px solid var(--classic-grid-line);
+  background: var(--classic-surface-2);
+  font-size: 11.5px;
+}
+
+.pm-propgrid__row:hover {
+  background: rgba(128, 138, 155, 0.07);
+}
+
+.pm-propgrid__row.is-selected {
+  background: var(--classic-accent-soft);
+}
+
+.pm-propgrid__col-key {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 6px 0 14px;
+  border-right: 1px solid var(--classic-grid-line);
+  color: var(--text-2);
+}
+
+.pm-propgrid__key-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--sans);
+}
+
+.pm-propgrid__row.is-modified .pm-propgrid__key-label {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.pm-propgrid__row-reset {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--classic-accent);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.pm-propgrid__row-reset:hover {
+  opacity: 1;
+  background: var(--classic-accent-soft);
+}
+
+.pm-propgrid__col-val {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding: 0 4px;
+}
+
+.pm-propgrid__input,
+.pm-propgrid__select {
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.pm-propgrid__select {
+  cursor: pointer;
+  font-family: var(--sans);
+}
+
+.pm-propgrid__select option {
+  background: var(--classic-surface-2);
+  color: var(--text);
+}
+
+.pm-propgrid__color-cell,
+.pm-propgrid__action-cell {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pm-propgrid__swatch {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--classic-border);
+  border-radius: 2px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.pm-propgrid__swatch::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.pm-propgrid__swatch::-webkit-color-swatch {
+  border: none;
+}
+
+.pm-propgrid__readonly-val {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-propgrid__ellipsis {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border: 1px solid var(--classic-border);
+  border-radius: 2px;
+  background: var(--classic-surface-3);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.pm-propgrid__ellipsis:hover {
+  border-color: var(--classic-accent);
+  color: var(--text);
+}
+
+.pm-propgrid__desc {
+  flex: none;
+  padding: 6px 9px;
+  background: var(--classic-surface);
+  border-top: 1px solid var(--classic-border);
+}
+
+.pm-propgrid__desc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 2px;
+  font-size: 11px;
+}
+
+.pm-propgrid__desc-top b {
+  font-family: var(--mono);
+  color: var(--text);
+}
+
+.pm-propgrid__source {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--classic-accent);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.pm-propgrid__source.muted {
+  color: var(--text-3);
+  text-decoration: none;
+  cursor: default;
+}
+
+.pm-propgrid__desc p {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-2);
+}
+
+/* ══════════════════════════════════════════════════════════════
+   CLASSIC DESKTOP IDE RIGHT-CLICK CONTEXT MENU (CÓ SUBMENU)
+   ══════════════════════════════════════════════════════════════ */
+.pm-ctx {
+  position: fixed;
+  z-index: 9999;
+  min-width: 215px;
+  padding: 3px;
+  background: var(--classic-surface-2);
+  border: 1px solid var(--classic-border);
+  border-radius: 3px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+  color: var(--text);
+  user-select: none;
+}
+
+.pm-ctx__hd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 5px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--classic-grid-line);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.pm-ctx__tag {
+  font-weight: 700;
+  color: var(--classic-accent);
+}
+
+.pm-ctx__id {
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-ctx__item {
+  width: 100%;
+  height: 25px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 450;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.pm-ctx__item:hover:not(:disabled),
+.pm-ctx__subwrap:hover > .pm-ctx__item {
+  background: var(--classic-accent);
+  color: #ffffff;
+}
+
+.pm-ctx__item:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.pm-ctx__item.is-primary {
+  font-weight: 700;
+}
+
+.pm-ctx__item.is-danger {
+  color: #f87171;
+}
+
+.pm-ctx__item.is-danger:hover:not(:disabled) {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.pm-ctx__shortcut {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  opacity: 0.65;
+}
+
+.pm-ctx__item:hover .pm-ctx__shortcut {
+  opacity: 0.92;
+}
+
+.pm-ctx__divider {
+  height: 1px;
+  background: var(--classic-grid-line);
+  margin: 3px 2px;
+}
+
+/* Submenu trượt ngang kiểu IDE cổ điển */
+.pm-ctx__subwrap {
+  position: relative;
+}
+
+.pm-ctx__chevron {
+  margin-left: auto;
+  opacity: 0.7;
+}
+
+.pm-ctx__submenu {
+  display: none;
+  position: absolute;
+  top: -3px;
+  left: calc(100% + 2px);
+  min-width: 185px;
+  padding: 3px;
+  background: var(--classic-surface-2);
+  border: 1px solid var(--classic-border);
+  border-radius: 3px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+  z-index: 10000;
+}
+
+.pm-ctx__submenu.flip-left {
+  left: auto;
+  right: calc(100% + 2px);
+}
+
+.pm-ctx__subwrap:hover > .pm-ctx__submenu {
+  display: block;
+}
+
+/* Tắt pointer-events iframe lúc đang kéo di chuyển / co giãn cửa sổ Thuộc tính */
+body.pm-dragging-propwin iframe,
+body.pm-dragging-propwin webview {
+  pointer-events: none !important;
+}
+
+body.pm-dragging-propwin * {
+  user-select: none !important;
+}
+
+/* ── Classic 2-Pane Tabular Dialog (Design Tokens & IDE Managers) ── */
+.pm-dt {
+  display: flex;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  background: var(--classic-surface);
+  color: var(--text);
+}
+
+.pm-dt__nav {
+  width: 184px;
+  flex: none;
+  padding: 6px 0;
+  background: var(--classic-surface-2);
+  border-right: 1px solid var(--classic-border);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  overflow-y: auto;
+}
+
+.pm-dt__nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 29px;
+  padding: 0 10px 0 10px;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.pm-dt__nav-item:hover {
+  background: rgba(128, 138, 155, 0.1);
+  color: var(--text);
+}
+
+.pm-dt__nav-item.on {
+  background: var(--classic-accent-soft);
+  border-left-color: var(--classic-accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.pm-dt__nav-count {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+.pm-dt__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--classic-surface);
+}
+
+.pm-dt__toolbar {
+  height: 38px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  background: var(--classic-surface-2);
+  border-bottom: 1px solid var(--classic-border);
+}
+
+.pm-dt__toolbar-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pm-dt__toolbar-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-3);
+  margin-left: 6px;
+}
+
+.pm-dt__filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.pm-dt__filter {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pm-dt__filter:hover {
+  background: rgba(128, 138, 155, 0.12);
+  color: var(--text);
+}
+
+.pm-dt__filter.on {
+  background: var(--classic-accent-soft);
+  border-color: var(--classic-accent);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.pm-dt__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.pm-dt__thead {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  align-items: center;
+  gap: 10px;
+  height: 26px;
+  padding: 0 12px;
+  background: var(--classic-surface-3);
+  border-bottom: 1px solid var(--classic-border);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+  flex: none;
+}
+
+.pm-dt__row {
+  display: grid;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--classic-grid-line);
+  font-size: 11.5px;
+}
+
+.pm-dt__row:hover {
+  background: rgba(128, 138, 155, 0.07);
+}
+
+.pm-dt__cols-color {
+  grid-template-columns: 28px minmax(110px, 1fr) minmax(135px, 1.1fr) 92px 118px 26px;
+}
+
+.pm-dt__cols-typo {
+  grid-template-columns: minmax(150px, 1.2fr) 72px 72px minmax(180px, 2fr);
+}
+
+.pm-dt__cols-spacing {
+  grid-template-columns: minmax(145px, 1.1fr) 76px minmax(180px, 2fr);
+}
+
+.pm-dt__cols-radius {
+  grid-template-columns: minmax(145px, 1.1fr) 76px 96px minmax(140px, 1.6fr);
+}
+
+.pm-dt__cols-bp {
+  grid-template-columns: 24px minmax(120px, 1fr) minmax(130px, 1fr) 108px 54px;
+}
+
+.pm-dt__cols-custom {
+  grid-template-columns: minmax(150px, 1.15fr) minmax(160px, 1.6fr) 94px 54px;
+}
+
+.pm-dt__swatch {
+  position: relative;
+  width: 22px;
+  height: 22px;
+  border-radius: 3px;
+  border: 1px solid var(--classic-border);
+  overflow: hidden;
+  flex: none;
+}
+
+.pm-dt__swatch input[type='color'] {
+  position: absolute;
+  inset: -4px;
+  width: 30px;
+  height: 30px;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.pm-dt__input,
+.pm-dt__select {
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid var(--classic-border);
+  background: var(--classic-surface-2);
+  color: var(--text);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.pm-dt__input:focus,
+.pm-dt__select:focus {
+  border-color: var(--classic-accent);
+}
+
+.pm-dt__input--mono {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.pm-dt__input--inline {
+  border-color: transparent;
+  background: transparent;
+  padding: 0 4px;
+  font-weight: 550;
+}
+
+.pm-dt__input--inline:hover {
+  border-color: var(--classic-grid-line);
+  background: var(--classic-surface-2);
+}
+
+.pm-dt__input--inline:focus {
+  border-color: var(--classic-accent);
+  background: var(--classic-surface-2);
+}
+
+.pm-dt__var {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pm-dt__bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pm-dt__bar {
+  height: 8px;
+  border-radius: 2px;
+  background: var(--classic-accent);
+  flex: none;
+}
+
+.pm-dt__rad-preview {
+  width: 68px;
+  height: 24px;
+  background: var(--classic-accent-soft);
+  border: 1px solid var(--classic-accent);
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  color: var(--text);
+}
+
+.pm-dt__ruler {
+  padding: 10px 12px;
+  background: var(--classic-surface-2);
+  border-bottom: 1px solid var(--classic-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: none;
+}
+
+.pm-dt__ruler-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  font-family: var(--mono);
+  color: var(--text-3);
+}
+
+.pm-dt__ruler-track {
+  height: 22px;
+  display: flex;
+  border: 1px solid var(--classic-border);
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--classic-surface);
+}
+
+.pm-dt__ruler-seg {
+  flex: 1;
+  border: 0;
+  border-right: 1px solid var(--classic-border);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 10px;
+  font-family: var(--mono);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 4px;
+}
+
+.pm-dt__ruler-seg:last-child {
+  border-right: 0;
+}
+
+.pm-dt__ruler-seg:hover {
+  background: var(--classic-accent-soft);
+  color: var(--text);
+}
+
+.pm-dt__code {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  background: var(--classic-surface);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.55;
+  tab-size: 2;
+}
+
+.pm-dt__empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 28px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  text-align: center;
+}
+
+.pm-dt__actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.pm-dt__iconbtn {
+  width: 24px;
+  height: 24px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.pm-dt__iconbtn:hover {
+  background: rgba(128, 138, 155, 0.16);
+  color: var(--text);
+}
+
+.pm-dt__iconbtn.danger:hover {
+  background: rgba(239, 68, 68, 0.15);
+  color: #f87171;
+}

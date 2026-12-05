@@ -1,13 +1,7 @@
 import React, { useState } from 'react'
-import {
-  FileText,
-  Download,
-  X,
-  FileCheck,
-  Sparkles,
-  RefreshCw,
-} from 'lucide-react'
+import { FileText, Download, RefreshCw } from 'lucide-react'
 import type { PdfMarginType, PdfPageSize, PdfExportResult } from '../../../shared/pdf'
+import { FloatingToolWindow } from './FloatingToolWindow'
 
 export interface ExportPdfModalProps {
   isOpen: boolean
@@ -24,10 +18,10 @@ export interface ExportPdfModalProps {
 }
 
 const PAGE_SIZES: Array<{ key: PdfPageSize; label: string; desc: string }> = [
-  { key: 'A4', label: 'Khổ A4', desc: '210 × 297 mm (Tiêu chuẩn)' },
-  { key: 'A3', label: 'Khổ A3', desc: '297 × 420 mm (Bản vẽ lớn)' },
-  { key: 'Letter', label: 'Letter', desc: '8.5 × 11 in (Mỹ & Quốc tế)' },
-  { key: 'Legal', label: 'Legal', desc: '8.5 × 14 in (Văn bản dài)' },
+  { key: 'A4', label: 'A4', desc: '210 × 297 mm' },
+  { key: 'A3', label: 'A3', desc: '297 × 420 mm' },
+  { key: 'Letter', label: 'Letter', desc: '8.5 × 11 in' },
+  { key: 'Legal', label: 'Legal', desc: '8.5 × 14 in' },
 ]
 
 export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
@@ -42,8 +36,6 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
   const [printBackground, setPrintBackground] = useState(true)
   const [marginType, setMarginType] = useState<PdfMarginType>('default')
   const [isExporting, setIsExporting] = useState(false)
-
-  if (!isOpen) return null
 
   const handleExport = async () => {
     setIsExporting(true)
@@ -72,158 +64,124 @@ export const ExportPdfModal: React.FC<ExportPdfModalProps> = ({
   }
 
   return (
-    <div className="pm-modal-backdrop" onClick={onClose}>
-      <div className="pm-export-pdf-modal" onClick={(e) => e.stopPropagation()}>
-        {/* Header */}
-        <div className="pm-export-pdf-hd">
-          <div className="pm-export-pdf-title-row">
-            <div className="pm-export-pdf-icon">
-              <FileText size={18} />
-            </div>
-            <div>
-              <h3 className="pm-export-pdf-title">
-                Xuất trang {projectName ? `(${projectName})` : ''} ra file PDF
-              </h3>
-              <p className="pm-export-pdf-sub">
-                Định dạng vector sắc nét, tự động ngắt trang thông minh không bị cắt gãy chữ
-              </p>
-            </div>
-          </div>
-          <button className="pm-export-pdf-close" onClick={onClose} title="Đóng (Esc)">
-            <X size={16} />
+    <FloatingToolWindow
+      open={isOpen}
+      title={projectName ? `Xuất PDF — ${projectName}` : 'Xuất tệp PDF'}
+      badge={pageSize}
+      icon={<FileText size={12} style={{ flex: 'none', color: 'var(--classic-accent)' }} />}
+      defaultWidth={410}
+      defaultHeight={380}
+      onClose={onClose}
+      footer={
+        <>
+          <span className="pm-propwin__status">PDF Vector (Chromium)</span>
+          <button
+            type="button"
+            className="pm-propwin__btn"
+            onClick={onClose}
+            disabled={isExporting}
+          >
+            Huỷ
           </button>
-        </div>
-
-        {/* Body */}
-        <div className="pm-export-pdf-body">
-          {/* Nhóm 1: Khổ giấy */}
-          <div className="pm-export-pdf-section">
-            <label className="pm-export-pdf-label">1. Chọn khổ giấy:</label>
-            <div className="pm-export-pdf-grid">
-              {PAGE_SIZES.map((sz) => (
-                <button
-                  key={sz.key}
-                  type="button"
-                  className={`pm-export-pdf-card ${pageSize === sz.key ? 'active' : ''}`}
-                  onClick={() => setPageSize(sz.key)}
-                >
-                  <FileCheck size={16} />
-                  <div className="pm-export-pdf-card-meta">
-                    <span className="pm-export-pdf-card-title">{sz.label}</span>
-                    <span className="pm-export-pdf-card-desc">{sz.desc}</span>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Nhóm 2: Hướng giấy */}
-          <div className="pm-export-pdf-section">
-            <label className="pm-export-pdf-label">2. Hướng trang in:</label>
-            <div className="pm-export-pdf-orient-row">
+          <button
+            type="button"
+            className="pm-propwin__btn primary"
+            onClick={handleExport}
+            disabled={isExporting}
+          >
+            {isExporting ? (
+              <>
+                <RefreshCw size={11} className="pm-spin" />
+                <span>Đang xuất...</span>
+              </>
+            ) : (
+              <>
+                <Download size={11} />
+                <span>Xuất PDF</span>
+              </>
+            )}
+          </button>
+        </>
+      }
+    >
+      <div className="pm-export-body">
+        <div className="pm-export-section">
+          <label className="pm-export-label">Khổ giấy</label>
+          <div className="pm-export-pdf-grid">
+            {PAGE_SIZES.map((sz) => (
               <button
+                key={sz.key}
                 type="button"
-                className={`pm-export-pdf-orient-btn ${!landscape ? 'active' : ''}`}
-                onClick={() => setLandscape(false)}
+                className={`pm-export-opt pm-export-opt--stack ${pageSize === sz.key ? 'active' : ''}`}
+                onClick={() => setPageSize(sz.key)}
               >
-                <div className="pm-orient-icon portrait" />
-                <span>Khổ dọc (Portrait)</span>
+                <strong>{sz.label}</strong>
+                <span>{sz.desc}</span>
               </button>
-
-              <button
-                type="button"
-                className={`pm-export-pdf-orient-btn ${landscape ? 'active' : ''}`}
-                onClick={() => setLandscape(true)}
-              >
-                <div className="pm-orient-icon landscape" />
-                <span>Khổ ngang (Landscape)</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Nhóm 3: Lề trang */}
-          <div className="pm-export-pdf-section">
-            <label className="pm-export-pdf-label">3. Canh lề trang (Margins):</label>
-            <div className="pm-export-pdf-margins-row">
-              <button
-                type="button"
-                className={`pm-export-pdf-margin-btn ${marginType === 'default' ? 'active' : ''}`}
-                onClick={() => setMarginType('default')}
-              >
-                <span>Mặc định (Tiêu chuẩn)</span>
-              </button>
-              <button
-                type="button"
-                className={`pm-export-pdf-margin-btn ${marginType === 'none' ? 'active' : ''}`}
-                onClick={() => setMarginType('none')}
-                title="Không lề, trang web tràn kín trang in (Full-bleed)"
-              >
-                <span>Không lề (Tràn trang)</span>
-              </button>
-              <button
-                type="button"
-                className={`pm-export-pdf-margin-btn ${marginType === 'minimal' ? 'active' : ''}`}
-                onClick={() => setMarginType('minimal')}
-                title="Lề nhỏ 5mm"
-              >
-                <span>Lề nhỏ (5mm)</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Nhóm 4: Tùy chọn in nền */}
-          <div className="pm-export-pdf-section">
-            <label className="pm-export-pdf-checkbox-row">
-              <input
-                type="checkbox"
-                checked={printBackground}
-                onChange={(e) => setPrintBackground(e.target.checked)}
-              />
-              <span className="pm-export-pdf-checkbox-label">
-                <b>In màu nền và hình ảnh thiết kế</b> (Khuyên dùng để giữ trọn vẹn màu sắc trang web)
-              </span>
-            </label>
+            ))}
           </div>
         </div>
 
-        {/* Footer */}
-        <div className="pm-export-pdf-footer">
-          <div className="pm-export-footer-hint">
-            <Sparkles size={13} color="#a78bfa" />
-            <span>Tạo file PDF vector nguyên bản từ Chromium, chữ có thể bôi đen copy</span>
-          </div>
-
-          <div className="pm-export-footer-actions">
+        <div className="pm-export-section">
+          <label className="pm-export-label">Hướng trang</label>
+          <div className="pm-export-row">
             <button
               type="button"
-              className="pm-export-btn secondary"
-              onClick={onClose}
-              disabled={isExporting}
+              className={`pm-export-opt ${!landscape ? 'active' : ''}`}
+              onClick={() => setLandscape(false)}
             >
-              Hủy
+              <span className="pm-orient-icon portrait" />
+              <span>Dọc (Portrait)</span>
             </button>
-
             <button
               type="button"
-              className="pm-export-btn primary"
-              onClick={handleExport}
-              disabled={isExporting}
+              className={`pm-export-opt ${landscape ? 'active' : ''}`}
+              onClick={() => setLandscape(true)}
             >
-              {isExporting ? (
-                <>
-                  <RefreshCw size={13} className="pm-spin" />
-                  <span>Đang kết xuất PDF...</span>
-                </>
-              ) : (
-                <>
-                  <Download size={13} />
-                  <span>Xuất tệp PDF</span>
-                </>
-              )}
+              <span className="pm-orient-icon landscape" />
+              <span>Ngang (Landscape)</span>
             </button>
           </div>
         </div>
+
+        <div className="pm-export-section">
+          <label className="pm-export-label">Canh lề (Margins)</label>
+          <div className="pm-export-row">
+            <button
+              type="button"
+              className={`pm-export-opt ${marginType === 'default' ? 'active' : ''}`}
+              onClick={() => setMarginType('default')}
+            >
+              <span>Mặc định</span>
+            </button>
+            <button
+              type="button"
+              className={`pm-export-opt ${marginType === 'none' ? 'active' : ''}`}
+              onClick={() => setMarginType('none')}
+              title="Tràn trang (Full-bleed)"
+            >
+              <span>Không lề</span>
+            </button>
+            <button
+              type="button"
+              className={`pm-export-opt ${marginType === 'minimal' ? 'active' : ''}`}
+              onClick={() => setMarginType('minimal')}
+              title="Lề nhỏ 5mm"
+            >
+              <span>Lề nhỏ</span>
+            </button>
+          </div>
+        </div>
+
+        <label className="pm-export-checkbox">
+          <input
+            type="checkbox"
+            checked={printBackground}
+            onChange={(e) => setPrintBackground(e.target.checked)}
+          />
+          <span>In màu nền và hình ảnh thiết kế</span>
+        </label>
       </div>
-    </div>
+    </FloatingToolWindow>
   )
 }

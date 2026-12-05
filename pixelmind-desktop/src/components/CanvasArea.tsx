@@ -1,25 +1,28 @@
 import { api } from '../lib/bridge'
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  clampFloatingRect,
+  positionFloatingAvoidingTarget,
+  PROP_WINDOW_LIMITS,
+  type FloatingRect,
+} from '../lib/layoutPrefs'
 import {
   AlertCircle,
   AlertTriangle,
   AlignLeft,
   AlignCenter,
   AlignRight,
-  AlignJustify,
   AlignStartVertical,
   AlignCenterVertical,
   AlignEndVertical,
   AlignHorizontalDistributeCenter,
   AlignVerticalDistributeCenter,
-  ArrowRight,
-  ArrowDown,
-  ArrowLeft,
-  ArrowUp,
   Check,
   CheckCircle2,
   BoxSelect,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   ClipboardPaste,
   Code2,
@@ -50,9 +53,6 @@ import {
   Sparkles,
   SlidersHorizontal,
   Sliders,
-  Compass,
-  Box,
-  Palette,
   Square,
   Tablet,
   Trash2,
@@ -60,12 +60,9 @@ import {
   X,
   ZoomIn,
   ZoomOut,
-  Underline as UnderlineIcon,
-  Strikethrough as StrikethroughIcon,
   Pipette,
   Camera,
   FileText,
-  Workflow,
 } from 'lucide-react'
 import { ExportPngModal } from './canvas/ExportPngModal'
 import { ExportPdfModal } from './canvas/ExportPdfModal'
@@ -101,7 +98,6 @@ import {
   type SmartGuideLine,
 } from '../lib/smartSnapping'
 import {
-  PSEUDO_STATES,
   extractPseudoStyles,
   applyPseudoStateToElement,
   restoreElementFromPseudoState,
@@ -111,17 +107,20 @@ import {
 import AISidecar from './AISidecar'
 import SavePartModal from './ide/SavePartModal'
 import CssVariablesCard from './canvas/CssVariablesCard'
+import ClassicPropertyGrid from './canvas/ClassicPropertyGrid'
 import { extractElementCssVariables } from '../lib/cssVariables'
 import type { DesignTokens, ProjectPage, ColorToken } from '@shared/types'
-import type {
-  ElementMutationTarget,
-  InsertPlacement,
-  MutationPreview,
-  ToolboxMutationPayload,
+import {
+  isNavigationScript,
+  stripPartExternalLinks,
+  type ElementMutationTarget,
+  type InsertPlacement,
+  type MutationPreview,
+  type ToolboxMutationPayload,
 } from '@shared/toolbox'
 import { editorBuffer, type ActionType, type DomMutationRecord, type ElementSnapshot } from '../lib/editorBuffer'
 import { elementClipboard } from '../lib/elementClipboard'
-import { onToolboxInsert, takePendingToolboxInsert, toolboxDrag, pageFileForRoute } from '../lib/toolboxBridge'
+import { onToolboxInsert, takePendingToolboxInsert, toolboxDrag, pageFileForRoute, isSharedLayoutFile } from '../lib/toolboxBridge'
 import { buildSelectorMatcher, enclosingHtml, extractMatchedRules } from '../lib/partCapture'
 import type { ToolboxDragItem } from '../lib/toolboxBridge'
 import { PencilFillIcon } from './PanelIcons'
@@ -310,6 +309,10 @@ interface CanvasAreaProps {
   onOpenAIPanel?: () => void
   /** Báo phần tử đang chọn ra ngoài (để panel AI dùng làm ngữ cảnh). */
   onSelectionChange?: (selection: AiSelectedElement | null) => void
+  /** Lệnh mở/thu gọn cửa sổ Thuộc tính nổi từ dải icon phải. */
+  inspectorCommand?: { seq: number; action: 'open' | 'toggle' }
+  /** Đồng bộ trạng thái Soi / cửa sổ Thuộc tính ra dải icon phải của WorkspaceView. */
+  onInspectUiChange?: (state: { inspectMode: boolean; inspectorOpen: boolean; hasSelection: boolean }) => void
   /** Tăng giá trị này để buộc iframe tải lại sau khi AI áp dụng thay đổi. */
   reloadToken?: number
   /** Ảnh mẫu đang chọn từ tab Assets (để xem trong chế độ Ảnh mẫu). */
@@ -342,125 +345,6 @@ interface CanvasAreaProps {
   canvasGrid?: boolean
 }
 
-const COLOR_SWATCHES = [
-  '#ffffff',
-  '#000000',
-  '#94a3b8',
-  '#6d5df5',
-  '#38bdf8',
-  '#10b981',
-  '#ef4444',
-  '#f59e0b',
-]
-
-const GRADIENT_PRESETS = [
-  { name: 'Tím Cyber', val: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)' },
-  { name: 'Xanh Ngọc', val: 'linear-gradient(135deg, #0ba360 0%, #3cba92 100%)' },
-  { name: 'Hoàng Hôn', val: 'linear-gradient(135deg, #f093fb 0%, #f5576c 100%)' },
-  { name: 'Tối Sâu', val: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)' },
-]
-
-const SHADOW_PRESETS = [
-  { label: 'Không bóng', val: 'none' },
-  { label: 'Nhẹ (Sm)', val: '0 1px 3px rgba(0,0,0,0.2)' },
-  { label: 'Vừa (Md)', val: '0 4px 12px rgba(0,0,0,0.3)' },
-  { label: 'Đậm (Lg)', val: '0 10px 25px rgba(0,0,0,0.4)' },
-  { label: 'Glow Tím', val: '0 0 20px rgba(109, 93, 245, 0.5)' },
-]
-
-// ─── GRID VISUAL EDITOR: hằng số & tiện ích dùng chung ───
-const GRID_MAX_TRACKS = 12
-const ALIGN_MATRIX_VALUES = ['flex-start', 'center', 'flex-end'] as const
-
-/** Chuẩn hoá giá trị computed của align-items / justify-content về từ khoá của ma trận. */
-const normalizeAlignValue = (value?: string): string => {
-  const v = (value || '').trim().toLowerCase()
-  if (!v || v === 'normal' || v === 'start' || v === 'left') return 'flex-start'
-  if (v === 'end' || v === 'right') return 'flex-end'
-  return v
-}
-
-/** Đếm số track trong giá trị computed của grid-template-columns / grid-template-rows. */
-const countGridTracks = (value?: string): number => {
-  const raw = (value || '').trim()
-  if (!raw || raw === 'none') return 1
-  const repeat = raw.match(/^repeat\(\s*(\d+)\s*,/i)
-  if (repeat) return Math.max(1, Math.min(GRID_MAX_TRACKS, parseInt(repeat[1], 10) || 1))
-  let depth = 0
-  let count = 0
-  let inToken = false
-  for (const ch of raw) {
-    if (ch === '(') depth += 1
-    else if (ch === ')') depth = Math.max(0, depth - 1)
-    if (/\s/.test(ch) && depth === 0) {
-      inToken = false
-    } else if (!inToken) {
-      inToken = true
-      count += 1
-    }
-  }
-  return Math.max(1, Math.min(GRID_MAX_TRACKS, count))
-}
-
-/** Hiển thị grid-template dạng dễ đọc: các track bằng nhau thì gộp thành repeat(n, 1fr). */
-const displayGridTracks = (value: string | undefined, count: number): string => {
-  const raw = (value || '').trim()
-  if (!raw || raw === 'none' || count <= 1) return '1fr'
-  if (/^repeat\(/i.test(raw)) return raw
-  const parts = raw.split(/\s+(?![^(]*\))/).filter(Boolean)
-  if (parts.length === count && parts.every((part) => part === parts[0])) return `repeat(${count}, 1fr)`
-  return raw
-}
-
-
-function GridTrackInput({
-  label,
-  value,
-  onApply,
-}: {
-  label: string
-  value: string
-  onApply: (value: string) => void
-}) {
-  const [draft, setDraft] = useState(value)
-  useEffect(() => {
-    setDraft(value)
-  }, [value])
-
-  const commit = () => {
-    const next = draft.trim()
-    if (!next || next === value) {
-      setDraft(value)
-      return
-    }
-    onApply(next)
-  }
-
-  return (
-    <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-      <span className="canvas__inspector-field-lbl">{label}</span>
-      <input
-        className="canvas__grid-input"
-        value={draft}
-        spellCheck={false}
-        placeholder="vd: repeat(3, minmax(0, 1fr))"
-        onChange={(e) => setDraft(e.target.value)}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault()
-            commit()
-              ; (e.target as HTMLInputElement).blur()
-          } else if (e.key === 'Escape') {
-            setDraft(value)
-              ; (e.target as HTMLInputElement).blur()
-          }
-        }}
-      />
-    </label>
-  )
-}
-
 const CanvasArea = ({
   url,
   running,
@@ -484,6 +368,8 @@ const CanvasArea = ({
   onOpenPage,
   onOpenAIPanel,
   onSelectionChange,
+  inspectorCommand,
+  onInspectUiChange,
   reloadToken = 0,
   referenceAsset = null,
   onClearReference,
@@ -673,9 +559,88 @@ const CanvasArea = ({
     deleteSelection: () => void
   }>({ copy: () => { }, paste: () => { }, deleteSelection: () => { } })
   const [resizingEl, setResizingEl] = useState<ResizingState | null>(null)
-  const [inspectorWidth, setInspectorWidth] = useState(320)
-  const [isResizingSidebar, setIsResizingSidebar] = useState(false)
-  const sidebarDragRef = useRef({ startX: 0, startWidth: 380 })
+  // Cửa sổ Thuộc tính nổi phong cách Classic Desktop IDE (kéo thả & co giãn tự do, không đẩy Canvas)
+  const [isPropWinOpen, setIsPropWinOpen] = useState(false)
+  const [propWinRect, setPropWinRect] = useState<FloatingRect>(() => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+    return clampFloatingRect(
+      {
+        x: vw - PROP_WINDOW_LIMITS.defaultWidth - 52,
+        y: 96,
+        width: PROP_WINDOW_LIMITS.defaultWidth,
+        height: PROP_WINDOW_LIMITS.defaultHeight,
+      },
+      vw,
+      vh,
+    )
+  })
+  const [propFocusKey, setPropFocusKey] = useState<{ seq: number; key: string } | null>(null)
+  const [propWinDragMode, setPropWinDragMode] = useState<'move' | 'resize' | null>(null)
+  const propWinDragRef = useRef<{ startX: number; startY: number; startRect: FloatingRect }>({
+    startX: 0,
+    startY: 0,
+    startRect: {
+      x: 840,
+      y: 96,
+      width: PROP_WINDOW_LIMITS.defaultWidth,
+      height: PROP_WINDOW_LIMITS.defaultHeight,
+    },
+  })
+  const lastInspectorCommandSeqRef = useRef(0)
+  const onInspectUiChangeRef = useRef(onInspectUiChange)
+  onInspectUiChangeRef.current = onInspectUiChange
+
+  useEffect(() => {
+    onInspectUiChangeRef.current?.({
+      inspectMode: isInspectMode,
+      inspectorOpen: isPropWinOpen,
+      hasSelection: Boolean(selectedEl),
+    })
+  }, [isInspectMode, isPropWinOpen, selectedEl])
+
+  useEffect(() => {
+    if (!inspectorCommand || inspectorCommand.seq <= lastInspectorCommandSeqRef.current) return
+    lastInspectorCommandSeqRef.current = inspectorCommand.seq
+    if (inspectorCommand.action === 'open') {
+      setIsPropWinOpen(true)
+      return
+    }
+    setIsPropWinOpen((open) => !open)
+  }, [inspectorCommand])
+
+  // Giữ cửa sổ nổi nằm trong màn hình khi đổi kích thước cửa sổ ứng dụng
+  useEffect(() => {
+    const handleWinResize = () => {
+      setPropWinRect((prev) => clampFloatingRect(prev, window.innerWidth, window.innerHeight))
+    }
+    window.addEventListener('resize', handleWinResize)
+    return () => window.removeEventListener('resize', handleWinResize)
+  }, [])
+
+  // Tự động né phần tử đang chọn khi mở cửa sổ Thuộc tính hoặc đổi sang phần tử bị che
+  const getElementScreenBox = useCallback((el: RealElementInfo | null) => {
+    if (!el?.rect) return null
+    const iframeEl = iframeRef.current
+    const iframeRect = iframeEl?.getBoundingClientRect()
+    if (!iframeEl || !iframeRect) return null
+    const scale = iframeEl.offsetWidth > 0 ? iframeRect.width / iframeEl.offsetWidth : 1
+    return {
+      left: iframeRect.left + el.rect.left * scale,
+      top: iframeRect.top + el.rect.top * scale,
+      right: iframeRect.left + (el.rect.left + el.rect.width) * scale,
+      bottom: iframeRect.top + (el.rect.top + el.rect.height) * scale,
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!isPropWinOpen || !selectedEl) return
+    const targetBox = getElementScreenBox(selectedEl)
+    if (!targetBox) return
+    setPropWinRect((prev) =>
+      positionFloatingAvoidingTarget(prev, targetBox, window.innerWidth, window.innerHeight),
+    )
+  }, [isPropWinOpen, selectedEl?.uid, getElementScreenBox])
 
   // Phân hệ 2: Tabs & Two-Way Code Sync & Modified Styles
   const [inspectorTab, setInspectorTab] = useState<'design' | 'code' | 'attrs' | 'proto'>('design')
@@ -686,7 +651,7 @@ const CanvasArea = ({
   const candidateRectsRef = useRef<RectBox[]>([])
   // D2-11 — State Switcher (Giả lập trạng thái :hover, :focus, :active, :disabled)
   const [activePseudoState, setActivePseudoState] = useState<PseudoStateKey>('default')
-  const pseudoSnapshotRef = useRef<PseudoSnapshot | null>(null)
+  const pseudoSnapshotRef = useRef<(PseudoSnapshot & { originalStyles: RealElementInfo['computedStyles'] }) | null>(null)
   const lastSelectedUidRef = useRef<string | undefined>(undefined)
   // D2-12 — Eyedropper (Ống hút màu trên Canvas)
   const [eyedropperResult, setEyedropperResult] = useState<ColorPickResult | null>(null)
@@ -719,6 +684,7 @@ const CanvasArea = ({
     y: number
     info: RealElementInfo
   } | null>(null)
+  const hasOpenContextMenuRef = useRef(false)
   const [pendingMutation, setPendingMutation] = useState<{
     payload: ToolboxMutationPayload
     preview: MutationPreview
@@ -745,10 +711,13 @@ const CanvasArea = ({
   const [mutationBusy, setMutationBusy] = useState(false)
   const [attrsDraft, setAttrsDraft] = useState({ id: '', className: '', text: '' })
   const toolboxRequestsRef = useRef<Map<string, (data: any) => void>>(new Map())
+  const beginToolboxInsertRef = useRef<
+    (item: ToolboxDragItem, target?: { targetUid?: string; placement?: InsertPlacement }) => Promise<void>
+  >(async () => {})
+  const sourceLocEpochRef = useRef(0)
   const isInsertingRef = useRef(false)
   const lastInsertTimeRef = useRef(0)
   const [isDirtyBuffer, setIsDirtyBuffer] = useState(editorBuffer.isDirty())
-  const initialTextRef = useRef<string>('')
   const currentRouteRef = useRef<string>('/')
   const [, setLivePathname] = useState<string>(currentRoute || '/')
 
@@ -1030,12 +999,14 @@ const CanvasArea = ({
       // Ưu tiên 2: Fallback bằng captureRect nhưng tạm ẩn modal trong tích tắc để không bị đè vào ảnh
       if (!api.window?.captureRect) return null
 
-      const modalBackdrop = document.querySelector('.pm-modal-backdrop') as HTMLElement | null
-      if (modalBackdrop) {
-        modalBackdrop.style.visibility = 'hidden'
+      const floatingEls = Array.from(
+        document.querySelectorAll<HTMLElement>('.pm-modal-backdrop, .pm-propwin'),
+      )
+      for (const el of floatingEls) {
+        el.style.visibility = 'hidden'
       }
 
-      // Đợi repaint để khung modal biến mất khỏi màn hình trước khi chụp
+      // Đợi repaint để khung popup biến mất khỏi màn hình trước khi chụp
       await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)))
 
       try {
@@ -1062,8 +1033,8 @@ const CanvasArea = ({
 
         return await api.window.captureRect(targetRect)
       } finally {
-        if (modalBackdrop) {
-          modalBackdrop.style.visibility = ''
+        for (const el of floatingEls) {
+          el.style.visibility = ''
         }
       }
     },
@@ -1491,17 +1462,19 @@ const CanvasArea = ({
       }
     }
 
-    // Trích xuất script nội dòng hoặc script gắn với phần tử nếu có
+    // Trích xuất script nội dòng hoặc script gắn với phần tử nếu có (bỏ script chuyển trang)
     let finalHtml = cleanTarget
     let extractedJs = ''
     const scriptMatches = finalHtml.match(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)
     if (scriptMatches) {
       extractedJs = scriptMatches
         .map((s) => s.replace(/<script\b[^>]*>|<\/script>/gi, '').trim())
-        .filter(Boolean)
+        .filter((code) => Boolean(code) && !isNavigationScript(code))
         .join('\n\n')
       finalHtml = finalHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').trim()
     }
+    // Tách liên kết chuyển trang / endpoint cũ khỏi Part (chỉ giữ HTML/CSS/JS thuần)
+    finalHtml = stripPartExternalLinks(finalHtml)
 
     // Trích xuất stylesheet và CSS thực tế từ Canvas Document
     const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
@@ -1647,7 +1620,7 @@ const CanvasArea = ({
           const foundScripts: string[] = []
           doc.querySelectorAll('script').forEach((sc) => {
             const scText = sc.textContent || ''
-            if (!scText) return
+            if (!scText || isNavigationScript(scText)) return
             const hasIdRef = Array.from(idNames).some((id) => scText.includes(id))
             if (hasIdRef) {
               foundScripts.push(scText.trim())
@@ -1846,6 +1819,12 @@ const CanvasArea = ({
         if (stageRef.current) stageRef.current.style.cursor = 'grab'
       }
 
+      if (e.key === 'F4' || (e.altKey && e.key === 'Enter')) {
+        e.preventDefault()
+        setIsPropWinOpen((open) => !open)
+        return
+      }
+
       const key = e.key.toUpperCase()
       if (key === 'V') setTool('select')
       else if (key === 'H') setTool('pan')
@@ -1867,11 +1846,16 @@ const CanvasArea = ({
           iframeRef.current?.contentWindow?.postMessage({ type: 'PM_CLEAR_MULTI_SELECTION' }, '*')
         }
         showToast(
-          next ? 'Đã bật chế độ Soi phần tử' : 'Đã tắt chế độ Soi phần tử',
+          next ? 'Đã bật chế độ Soi — chuột phải hoặc F4 để mở Thuộc tính' : 'Đã tắt chế độ Soi phần tử',
           next ? 'ok' : 'info',
           next ? 'Phím I' : undefined,
         )
       } else if (e.key === 'Escape') {
+        if (canvasContextMenu || hasOpenContextMenuRef.current) {
+          setCanvasContextMenu(null)
+          setCommentContextMenu(null)
+          return
+        }
         if (activeAnnotationPinId) {
           setActiveAnnotationPinId(null)
           return
@@ -1888,6 +1872,10 @@ const CanvasArea = ({
         }
         if (isSidecarOpen) {
           setIsSidecarOpen(false)
+          return
+        }
+        if (isPropWinOpen) {
+          setIsPropWinOpen(false)
           return
         }
         if (isSelectingForPartRef.current) {
@@ -1920,7 +1908,7 @@ const CanvasArea = ({
       window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('keyup', handleKeyUp)
     }
-  }, [isInspectMode, isSidecarOpen, selectedEl, multiSelection.length, zoomToFit, showToast, sourceLoc?.fullPath, projectPath, pendingMutation, isPageFlowOpen, eyedropperResult, eyedropperError, isAnnotateMode, activeAnnotationPinId])
+  }, [isInspectMode, isSidecarOpen, isPropWinOpen, canvasContextMenu, selectedEl, multiSelection.length, zoomToFit, showToast, sourceLoc?.fullPath, projectPath, pendingMutation, isPageFlowOpen, eyedropperResult, eyedropperError, isAnnotateMode, activeAnnotationPinId])
 
   // Xử lý zoom bằng bánh lăn chuột (Ctrl + Wheel)
   const handleWheel = (e: React.WheelEvent) => {
@@ -2271,12 +2259,46 @@ const CanvasArea = ({
   useEffect(() => {
     const handleWindowMessage = (e: MessageEvent) => {
       if (!e.data || typeof e.data !== 'object') return
+      // Chỉ nhận thông điệp từ iframe xem trước chính; bỏ qua các iframe phụ trong
+      // MultiPageCanvas (Đa màn hình liên kết) hoặc MultiViewportStage để không bị đổi trang nhầm.
+      const primaryWin = iframeRef.current?.contentWindow
+      if (!primaryWin || e.source !== primaryWin) return
+
+      if (e.data.type === 'PM_IFRAME_MOUSEDOWN') {
+        if (hasOpenContextMenuRef.current) {
+          setCanvasContextMenu(null)
+          setCommentContextMenu(null)
+        }
+        return
+      }
 
       if (e.data.type === 'PM_SCROLL') {
+        if (hasOpenContextMenuRef.current) {
+          setCanvasContextMenu(null)
+          setCommentContextMenu(null)
+        }
         setIframeScroll({
           x: Number(e.data.scrollX) || 0,
           y: Number(e.data.scrollY) || 0,
         })
+        setHoverEl(null)
+        if (e.data.selectedRect) {
+          const nextRect = e.data.selectedRect
+          const targetUid = typeof e.data.selectedUid === 'string' ? e.data.selectedUid : null
+          setSelectedEl((prev) => {
+            if (!prev) return null
+            if (targetUid && prev.uid && prev.uid !== targetUid) return prev
+            return {
+              ...prev,
+              rect: {
+                top: Number(nextRect.top) || 0,
+                left: Number(nextRect.left) || 0,
+                width: Number(nextRect.width) || 0,
+                height: Number(nextRect.height) || 0,
+              },
+            }
+          })
+        }
         return
       }
 
@@ -2308,6 +2330,7 @@ const CanvasArea = ({
           setMultiSelection([])
           setMeasureLine(null)
           setEditingCommentId(null)
+          setCanvasContextMenu(null)
           setCommentContextMenu(null)
           iframeRef.current?.contentWindow?.postMessage({ type: 'PM_CLEAR_MULTI_SELECTION' }, '*')
         }
@@ -2541,6 +2564,10 @@ const CanvasArea = ({
           setHoverEl(e.data.payload)
         }
       } else if (e.data.type === 'PM_SELECT_ELEMENT') {
+        if (hasOpenContextMenuRef.current) {
+          setCanvasContextMenu(null)
+          setCommentContextMenu(null)
+        }
         if (e.data.payload) {
           const payload = e.data.payload as RealElementInfo
           // Phát sự kiện element-picked ra toàn ứng dụng (cho AI Panel)
@@ -2585,6 +2612,10 @@ const CanvasArea = ({
           }
         }
       } else if (e.data.type === 'PM_SELECTION_CHANGED') {
+        if (hasOpenContextMenuRef.current) {
+          setCanvasContextMenu(null)
+          setCommentContextMenu(null)
+        }
         const payload = e.data.payload || {}
         const items = Array.isArray(payload.items) ? (payload.items as RealElementInfo[]) : []
         setMultiSelection(items)
@@ -2618,6 +2649,11 @@ const CanvasArea = ({
         const { key, shiftKey, ctrlKey } = e.data.payload || {}
         const lowerKey = typeof key === 'string' ? key.toLowerCase() : ''
         if (lowerKey === 'escape' || lowerKey === 'esc') {
+          if (hasOpenContextMenuRef.current) {
+            setCanvasContextMenu(null)
+            setCommentContextMenu(null)
+            return
+          }
           if (isSelectingForPartRef.current) {
             setIsSelectingForPart(false)
             showToast('Đã huỷ khoanh vùng lưu Part', 'info')
@@ -2685,18 +2721,65 @@ const CanvasArea = ({
         const item = toolboxDrag.current()
         if (item) {
           toolboxDrag.end()
-          void beginToolboxInsert(item, {
+          void beginToolboxInsertRef.current(item, {
             targetUid: e.data.payload?.targetUid,
             placement: e.data.payload?.placement,
           })
         }
+      } else if (e.data.type === 'PM_ELEMENT_DBLCLICK') {
+        if (hasOpenContextMenuRef.current) {
+          setCanvasContextMenu(null)
+          setCommentContextMenu(null)
+        }
+        const payload = e.data.payload as RealElementInfo | undefined
+        if (payload) {
+          setSelectedEl(payload)
+          setHoverEl(null)
+          setIsInspectMode(true)
+          setInspectorTab('design')
+          setIsPropWinOpen(true)
+        }
+      } else if (e.data.type === 'PM_START_DIRECT_MOVE') {
+        if (hasOpenContextMenuRef.current) {
+          setCanvasContextMenu(null)
+          setCommentContextMenu(null)
+        }
+        const payload = e.data.payload
+        if (payload?.info) {
+          const iframeEl = iframeRef.current
+          const iframeRect = iframeEl?.getBoundingClientRect()
+          const scale = iframeEl && iframeEl.offsetWidth > 0 && iframeRect ? iframeRect.width / iframeEl.offsetWidth : 1
+          const startScreenX = iframeRect ? iframeRect.left + payload.startClientX * scale : payload.startClientX
+          const startScreenY = iframeRect ? iframeRect.top + payload.startClientY * scale : payload.startClientY
+          startDirectMoveRef.current(
+            startScreenX,
+            startScreenY,
+            payload.info as RealElementInfo,
+            Boolean(payload.isMulti),
+            Array.isArray(payload.items) ? (payload.items as RealElementInfo[]) : undefined,
+          )
+        }
       } else if (e.data.type === 'PM_ELEMENT_CONTEXTMENU') {
         const payload = e.data.payload
         if (payload?.info) {
+          const iframeEl = iframeRef.current
+          const iframeRect = iframeEl?.getBoundingClientRect()
+          const scale = iframeEl && iframeEl.offsetWidth > 0 && iframeRect ? iframeRect.width / iframeEl.offsetWidth : 1
+          const screenX = iframeRect ? Math.round(iframeRect.left + payload.clientX * scale) : payload.clientX
+          const screenY = iframeRect ? Math.round(iframeRect.top + payload.clientY * scale) : payload.clientY
+          if (!payload.inMultiSelection) {
+            setMultiSelection([])
+          }
           setSelectedEl(payload.info)
+          if (!originalStyles) {
+            setOriginalStyles({
+              text: payload.info.textSnippet,
+              styles: { ...payload.info.computedStyles },
+            })
+          }
           setCanvasContextMenu({
-            x: payload.clientX,
-            y: payload.clientY,
+            x: screenX,
+            y: screenY,
             info: payload.info,
           })
         }
@@ -2707,14 +2790,43 @@ const CanvasArea = ({
     return () => window.removeEventListener('message', handleWindowMessage)
   }, [isInspectMode, selectedEl, originalStyles, showToast, sourceLoc?.fullPath, projectPath])
 
+  const isAnyContextMenuOpen = Boolean(canvasContextMenu || commentContextMenu)
+
   useEffect(() => {
-    const handleDismissMenu = () => {
+    hasOpenContextMenuRef.current = isAnyContextMenuOpen
+    if (!isAnyContextMenuOpen) return
+
+    const dismissMenus = () => {
       setCanvasContextMenu(null)
       setCommentContextMenu(null)
     }
-    window.addEventListener('click', handleDismissMenu)
-    return () => window.removeEventListener('click', handleDismissMenu)
-  }, [])
+
+    const handleParentMouseDown = (e: MouseEvent) => {
+      const rawTarget = e.target as Node | null
+      const targetEl = rawTarget instanceof Element ? rawTarget : rawTarget?.parentElement
+      if (targetEl?.closest('.pm-ctx, [data-pm-ctx-menu]')) return
+      dismissMenus()
+    }
+
+    window.addEventListener('mousedown', handleParentMouseDown, true)
+    window.addEventListener('blur', dismissMenus)
+
+    let iframeWin: Window | null = null
+    try {
+      iframeWin = iframeRef.current?.contentWindow || null
+      iframeWin?.addEventListener('mousedown', dismissMenus, true)
+    } catch {
+      iframeWin = null
+    }
+
+    return () => {
+      window.removeEventListener('mousedown', handleParentMouseDown, true)
+      window.removeEventListener('blur', dismissMenus)
+      try {
+        iframeWin?.removeEventListener('mousedown', dismissMenus, true)
+      } catch { }
+    }
+  }, [isAnyContextMenuOpen])
 
   // Đồng bộ trạng thái inspect mode xuống Electron main process và iframe
   useEffect(() => {
@@ -3427,11 +3539,38 @@ const CanvasArea = ({
       }
     }
 
+    const toParentMouseEvent = (ev: MouseEvent): MouseEvent => {
+      const iframeEl = iframeRef.current
+      const iframeRect = iframeEl?.getBoundingClientRect()
+      const scale = iframeEl && iframeEl.offsetWidth > 0 && iframeRect ? iframeRect.width / iframeEl.offsetWidth : 1
+      return {
+        clientX: iframeRect ? iframeRect.left + ev.clientX * scale : ev.clientX,
+        clientY: iframeRect ? iframeRect.top + ev.clientY * scale : ev.clientY,
+        shiftKey: ev.shiftKey,
+        altKey: ev.altKey,
+        ctrlKey: ev.ctrlKey,
+        preventDefault: () => ev.preventDefault(),
+      } as MouseEvent
+    }
+
+    const handleIframeMouseMove = (ev: MouseEvent) => handleMouseMove(toParentMouseEvent(ev))
+    const handleIframeMouseUp = () => handleMouseUp()
+
     window.addEventListener('mousemove', handleMouseMove)
     window.addEventListener('mouseup', handleMouseUp)
+    const iframeWin = iframeRef.current?.contentWindow
+    try {
+      iframeWin?.addEventListener('mousemove', handleIframeMouseMove, true)
+      iframeWin?.addEventListener('mouseup', handleIframeMouseUp, true)
+    } catch { }
+
     return () => {
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
+      try {
+        iframeWin?.removeEventListener('mousemove', handleIframeMouseMove, true)
+        iframeWin?.removeEventListener('mouseup', handleIframeMouseUp, true)
+      } catch { }
       setSmartGuides([])
     }
   }, [resizingEl, zoom, handleApplyLiveChange, selectedEl, sourceLoc])
@@ -3441,29 +3580,80 @@ const CanvasArea = ({
   selectedElRef.current = selectedEl
   const lastFreeMoveRef = useRef<{ left: number; top: number; position: string } | null>(null)
   const dragModeRef = useRef<'move' | 'reparent'>('move')
+  const multiMoveStartRef = useRef<{
+    startX: number
+    startY: number
+    lastDx: number
+    lastDy: number
+    items: Array<{
+      info: RealElementInfo
+      initialLeft: number
+      initialTop: number
+      isAbsolute: boolean
+      beforeStyles: Record<string, string>
+      beforeRect: RealElementInfo['rect']
+    }>
+  } | null>(null)
+  const startDirectMoveRef = useRef<
+    (startX: number, startY: number, el: RealElementInfo, isMulti: boolean, items?: RealElementInfo[]) => void
+  >(() => {})
 
-  const handleStartElementMove = (e: React.MouseEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-    if (!selectedEl) return
+  const beginDirectMove = (
+    startX: number,
+    startY: number,
+    targetEl: RealElementInfo,
+    isMulti: boolean,
+    items?: RealElementInfo[],
+  ) => {
+    setHoverEl(null)
+    setCanvasContextMenu(null)
+    setSelectedEl(targetEl)
+    selectedElRef.current = targetEl
 
+    if (isMulti && items && items.length >= 2) {
+      setMultiSelection(items)
+      multiMoveStartRef.current = {
+        startX,
+        startY,
+        lastDx: 0,
+        lastDy: 0,
+        items: items.map((item) => {
+          const pos = item.computedStyles?.position || ''
+          return {
+            info: item,
+            initialLeft: parseInt(item.computedStyles?.left || '0', 10) || 0,
+            initialTop: parseInt(item.computedStyles?.top || '0', 10) || 0,
+            isAbsolute: pos === 'absolute' || pos === 'fixed',
+            beforeStyles: { ...item.computedStyles },
+            beforeRect: { ...item.rect },
+          }
+        }),
+      }
+      lastFreeMoveRef.current = null
+      dragModeRef.current = 'move'
+      setIsMovingEl(true)
+      return
+    }
+
+    multiMoveStartRef.current = null
+    setMultiSelection([])
     setIsMovingEl(true)
     lastFreeMoveRef.current = null
     dragModeRef.current = 'move'
-    const curLeft = parseInt(selectedEl.computedStyles.left || '0', 10) || 0
-    const curTop = parseInt(selectedEl.computedStyles.top || '0', 10) || 0
+    const curLeft = parseInt(targetEl.computedStyles.left || '0', 10) || 0
+    const curTop = parseInt(targetEl.computedStyles.top || '0', 10) || 0
 
     const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-    const parentRect = selectedEl.parent?.rect || null
+    const parentRect = targetEl.parent?.rect || null
     const containerSize = { width: currentVp.w, height: currentVp.h }
-    candidateRectsRef.current = collectCandidateRects(doc, selectedEl.uid, parentRect, containerSize)
+    candidateRectsRef.current = collectCandidateRects(doc, targetEl.uid, parentRect, containerSize)
 
-    let domOldParentUid = selectedEl.parent?.uid || ''
+    let domOldParentUid = targetEl.parent?.uid || ''
     let domOldIndex = -1
-    let liveParentRect = selectedEl.parent?.rect ? { ...selectedEl.parent.rect } : null
+    let liveParentRect = targetEl.parent?.rect ? { ...targetEl.parent.rect } : null
     try {
-      if (doc && selectedEl.uid) {
-        const el = doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`)
+      if (doc && targetEl.uid) {
+        const el = doc.querySelector(`[data-pm-uid="${targetEl.uid}"]`)
         if (el && el.parentElement) {
           if (!el.parentElement.getAttribute('data-pm-uid')) {
             el.parentElement.setAttribute('data-pm-uid', 'pm_' + Math.random().toString(36).slice(2, 9))
@@ -3479,33 +3669,83 @@ const CanvasArea = ({
     } catch { }
 
     moveStartRef.current = {
-      startX: e.clientX,
-      startY: e.clientY,
+      startX,
+      startY,
       initialLeft: curLeft,
       initialTop: curTop,
-      beforeStyles: { ...selectedEl.computedStyles },
-      beforeRect: { ...selectedEl.rect },
+      beforeStyles: { ...targetEl.computedStyles },
+      beforeRect: { ...targetEl.rect },
       parentRect: liveParentRect,
-      siblingContainerRects: selectedEl.siblingContainers || [],
-      beforeText: selectedEl.textSnippet,
+      siblingContainerRects: targetEl.siblingContainers || [],
+      beforeText: targetEl.textSnippet,
       oldParentUid: domOldParentUid,
       oldIndex: domOldIndex,
     }
   }
+  startDirectMoveRef.current = beginDirectMove
 
   useEffect(() => {
     if (!isMovingEl) return
 
     const handleMouseMove = (e: MouseEvent) => {
       e.preventDefault()
-      const currentEl = selectedElRef.current
-      if (!currentEl) return
-      const scale = zoom / 100
-      const dx = (e.clientX - moveStartRef.current.startX) / scale
-      const dy = (e.clientY - moveStartRef.current.startY) / scale
-
       const iframe = iframeRef.current
       const iframeRect = iframe?.getBoundingClientRect()
+      const scale =
+        iframe && iframe.offsetWidth > 0 && iframeRect
+          ? iframeRect.width / iframe.offsetWidth
+          : zoom / 100
+
+      // ─── Kéo đồng thời nhiều phần tử đang bôi đen ───
+      const multiMove = multiMoveStartRef.current
+      if (multiMove) {
+        const dx = Math.round((e.clientX - multiMove.startX) / scale)
+        const dy = Math.round((e.clientY - multiMove.startY) / scale)
+        multiMove.lastDx = dx
+        multiMove.lastDy = dy
+
+        const doc = iframe?.contentDocument || iframe?.contentWindow?.document
+        const primaryUid = selectedElRef.current?.uid
+        for (const item of multiMove.items) {
+          const nextPos = item.isAbsolute ? item.beforeStyles.position : 'relative'
+          const nextLeft = `${item.initialLeft + dx}px`
+          const nextTop = `${item.initialTop + dy}px`
+          const domEl = (
+            item.info.uid ? doc?.querySelector(`[data-pm-uid="${item.info.uid}"]`) : null
+          ) as HTMLElement | null
+          if (domEl) {
+            domEl.style.position = nextPos
+            domEl.style.left = nextLeft
+            domEl.style.top = nextTop
+          }
+          if (primaryUid && item.info.uid === primaryUid) {
+            setSelectedEl((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    rect: {
+                      ...item.beforeRect,
+                      left: Math.round(item.beforeRect.left + dx),
+                      top: Math.round(item.beforeRect.top + dy),
+                    },
+                    computedStyles: {
+                      ...prev.computedStyles,
+                      position: nextPos,
+                      left: nextLeft,
+                      top: nextTop,
+                    },
+                  }
+                : null,
+            )
+          }
+        }
+        return
+      }
+
+      const currentEl = selectedElRef.current
+      if (!currentEl) return
+      const dx = (e.clientX - moveStartRef.current.startX) / scale
+      const dy = (e.clientY - moveStartRef.current.startY) / scale
       const pointerX = iframeRect ? (e.clientX - iframeRect.left) / scale : 0
       const pointerY = iframeRect ? (e.clientY - iframeRect.top) / scale : 0
 
@@ -3670,6 +3910,107 @@ const CanvasArea = ({
       setIsMovingEl(false)
       setSmartGuides([])
       setDropTargetHover(null)
+
+      // ─── Hoàn tất kéo đồng thời nhiều phần tử ───
+      const multiMove = multiMoveStartRef.current
+      if (multiMove) {
+        multiMoveStartRef.current = null
+        const { lastDx, lastDy, items } = multiMove
+        if (lastDx === 0 && lastDy === 0) return
+
+        const iframeWin = iframeRef.current?.contentWindow
+        const nextMulti: RealElementInfo[] = items.map((item) => {
+          const nextPos = item.isAbsolute ? item.beforeStyles.position : 'relative'
+          const deltaStyles = {
+            position: nextPos,
+            left: `${item.initialLeft + lastDx}px`,
+            top: `${item.initialTop + lastDy}px`,
+          }
+          iframeWin?.postMessage(
+            {
+              type: 'PM_APPLY_STYLE',
+              payload: {
+                target: item.info,
+                styles: deltaStyles,
+                silent: true,
+              },
+            },
+            '*',
+          )
+          const updatedItem: RealElementInfo = {
+            ...item.info,
+            rect: {
+              ...item.beforeRect,
+              left: Math.round(item.beforeRect.left + lastDx),
+              top: Math.round(item.beforeRect.top + lastDy),
+            },
+            computedStyles: {
+              ...item.info.computedStyles,
+              ...deltaStyles,
+            },
+          }
+
+          const pushItemMove = (loc?: { filePath: string; fullPath: string; lineNumber: number }) => {
+            editorBuffer.pushAction({
+              type: 'MOVE',
+              description: `Di chuyển nhóm <${item.info.tagName.toLowerCase()}> (${deltaStyles.left}, ${deltaStyles.top})`,
+              target: {
+                tagName: item.info.tagName,
+                id: item.info.id,
+                className: item.info.className,
+                domPath: item.info.domPath,
+                uid: item.info.uid,
+                selector: item.info.selector,
+                textSnippet: item.info.textSnippet,
+              },
+              sourceLoc: loc,
+              before: {
+                styles: item.beforeStyles,
+                text: item.info.textSnippet,
+                rect: item.beforeRect,
+              },
+              after: {
+                styles: updatedItem.computedStyles,
+                text: item.info.textSnippet,
+                rect: updatedItem.rect,
+              },
+              deltaStyles,
+              projectPath,
+            })
+          }
+
+          if (projectPath && api?.inspect?.locateSource) {
+            void api.inspect
+              .locateSource({
+                projectPath,
+                textSnippet: item.info.textSnippet,
+                tagName: item.info.tagName,
+                className: item.info.className,
+                currentPath: item.info.currentPath || currentRouteRef.current,
+                id: item.info.id,
+                selector: item.info.selector,
+                domPath: item.info.domPath,
+              })
+              .then((loc) =>
+                pushItemMove(
+                  loc
+                    ? { filePath: loc.filePath, fullPath: loc.fullPath, lineNumber: loc.lineNumber }
+                    : undefined,
+                ),
+              )
+              .catch(() => pushItemMove(undefined))
+          } else {
+            pushItemMove(undefined)
+          }
+
+          return updatedItem
+        })
+
+        setMultiSelection(nextMulti)
+        showToast(`Đã di chuyển ${items.length} phần tử (${lastDx}px, ${lastDy}px)`, 'ok')
+        return
+      }
+
       const initial = moveStartRef.current
       const currentEl = selectedElRef.current
       const mode = dragModeRef.current
@@ -3684,7 +4025,7 @@ const CanvasArea = ({
         const iframe = iframeRef.current
         if (iframe?.contentWindow && !isAbsolute) {
           const iframeRect = iframe.getBoundingClientRect()
-          const scale = zoom / 100
+          const scale = iframe.offsetWidth > 0 ? iframeRect.width / iframe.offsetWidth : zoom / 100
           const x = (e.clientX - iframeRect.left) / scale
           const y = (e.clientY - iframeRect.top) / scale
           iframe.contentWindow.postMessage(
@@ -3775,21 +4116,55 @@ const CanvasArea = ({
       }
     }
 
+    const toParentMouseEvent = (ev: MouseEvent): MouseEvent => {
+      const iframeEl = iframeRef.current
+      const iframeRect = iframeEl?.getBoundingClientRect()
+      const scale = iframeEl && iframeEl.offsetWidth > 0 && iframeRect ? iframeRect.width / iframeEl.offsetWidth : 1
+      return {
+        clientX: iframeRect ? iframeRect.left + ev.clientX * scale : ev.clientX,
+        clientY: iframeRect ? iframeRect.top + ev.clientY * scale : ev.clientY,
+        shiftKey: ev.shiftKey,
+        altKey: ev.altKey,
+        ctrlKey: ev.ctrlKey,
+        preventDefault: () => ev.preventDefault(),
+      } as MouseEvent
+    }
+
+    const handleIframeMouseMove = (ev: MouseEvent) => handleMouseMove(toParentMouseEvent(ev))
+    const handleIframeMouseUp = (ev: MouseEvent) => handleMouseUp(toParentMouseEvent(ev))
+
     window.addEventListener('mousemove', handleMouseMove)
     window.addEventListener('mouseup', handleMouseUp)
+    const iframeWin = iframeRef.current?.contentWindow
+    try {
+      iframeWin?.addEventListener('mousemove', handleIframeMouseMove, true)
+      iframeWin?.addEventListener('mouseup', handleIframeMouseUp, true)
+    } catch { }
+
     return () => {
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
+      try {
+        iframeWin?.removeEventListener('mousemove', handleIframeMouseMove, true)
+        iframeWin?.removeEventListener('mouseup', handleIframeMouseUp, true)
+      } catch { }
       setSmartGuides([])
     }
   }, [isMovingEl, zoom, sourceLoc])
 
-  // ─── ĐẶT LẠI VỊ TRÍ PHẦN TỬ VỀ TỰ NHIÊN (RESET RELATIVE/TOP/LEFT) ───
+  // ─── ĐẶT LẠI VỊ TRÍ PHẦN TỬ VỀ TỰ NHIÊN (RESET RELATIVE/TOP/LEFT + LƯU BUFFER) ───
   const handleResetElementPosition = () => {
-    if (iframeRef.current?.contentWindow) {
+    const targets = multiSelectionRef.current.length > 1 ? multiSelectionRef.current : selectedEl ? [selectedEl] : []
+    if (targets.length === 0) return
+    handleApplyLiveChange(
+      { position: '', left: '', top: '', right: '', bottom: '' },
+      undefined,
+      { description: 'Đặt lại vị trí tự nhiên', actionType: 'MOVE' },
+    )
+    if (targets.length === 1 && iframeRef.current?.contentWindow) {
       iframeRef.current.contentWindow.postMessage({ type: 'PM_RESET_POSITION', uid: selectedEl?.uid }, '*')
     }
-    showToast('Đã đặt lại phần tử về vị trí tự nhiên trong khung cha!')
+    showToast('Đã đặt lại vị trí tự nhiên trong khung cha!', 'ok')
   }
 
   // ─── TỰ ĐỘNG DÒ TÌM TỆP MÃ NGUỒN CHỨA PHẦN TỬ (CODE LOCATOR) ───
@@ -3800,6 +4175,7 @@ const CanvasArea = ({
     }
 
     let isMounted = true
+    const reqId = ++sourceLocEpochRef.current
     setSourceLoc(null)
     setIsLocatingSource(true)
 
@@ -3816,13 +4192,13 @@ const CanvasArea = ({
           domPath: selectedEl.domPath,
         })
         .then((loc) => {
-          if (isMounted) {
+          if (isMounted && sourceLocEpochRef.current === reqId) {
             setSourceLoc(loc as any)
             setIsLocatingSource(false)
           }
         })
         .catch(() => {
-          if (isMounted) setIsLocatingSource(false)
+          if (isMounted && sourceLocEpochRef.current === reqId) setIsLocatingSource(false)
         })
     }
 
@@ -4104,6 +4480,87 @@ const CanvasArea = ({
     [selectedEl?.uid, sourceLoc?.fullPath, sourceLoc?.lineNumber],
   )
 
+  // Xác định tệp nguồn đích cho thao tác chèn/dán: luôn ưu tiên tệp của trang đang mở
+  // thay vì _Layout.cshtml hay tệp trang khác mà locateSource có thể bắt nhầm.
+  const resolveInsertTargetFile = useCallback(
+    async (info: RealElementInfo | null) => {
+      const activeRoute = info?.currentPath || currentRouteRef.current || currentRoute || '/'
+      const pageFile = pageFileForRoute(pages, activeRoute)
+      const pageFullPath =
+        projectPath && pageFile
+          ? `${projectPath.replace(/[\\/]+$/, '')}/${pageFile.replace(/\\/g, '/')}`
+          : undefined
+      const normPath = (value?: string) => (value ? value.replace(/\\/g, '/').toLowerCase() : '')
+
+      let resolvedFullPath: string | undefined
+      let resolvedLineNumber: number | undefined
+
+      const selectedMatchesInfo = Boolean(info?.uid && info.uid === selectedEl?.uid)
+      const currentSourcePath = selectedMatchesInfo ? sourceLoc?.fullPath : undefined
+
+      if (pageFullPath) {
+        resolvedFullPath = pageFullPath
+        if (
+          currentSourcePath &&
+          !isSharedLayoutFile(currentSourcePath) &&
+          normPath(currentSourcePath) === normPath(pageFullPath)
+        ) {
+          resolvedLineNumber = sourceLoc?.lineNumber
+        } else if (projectPath && info && api?.inspect?.locateSource) {
+          try {
+            const loc = await api.inspect.locateSource({
+              projectPath,
+              textSnippet: info.textSnippet,
+              tagName: info.tagName,
+              className: info.className,
+              currentPath: activeRoute,
+              id: info.id,
+              selector: info.selector,
+              domPath: info.domPath,
+            })
+            if (
+              loc?.fullPath &&
+              !isSharedLayoutFile(loc.fullPath) &&
+              normPath(loc.fullPath) === normPath(pageFullPath)
+            ) {
+              resolvedLineNumber = loc.lineNumber
+            }
+          } catch { }
+        }
+      } else {
+        const cleanRoute = activeRoute.split(/[?#]/)[0].replace(/\/+$/, '') || '/'
+        // Chỉ dùng kết quả dò tự do khi đang ở trang chủ (/); với route con chưa có trong pages,
+        // để backend tự dò chính xác theo route (tránh ghi nhầm sang trang chủ hay _Layout).
+        if (cleanRoute === '/') {
+          if (currentSourcePath && !isSharedLayoutFile(currentSourcePath)) {
+            resolvedFullPath = currentSourcePath
+            resolvedLineNumber = sourceLoc?.lineNumber
+          } else if (projectPath && info && api?.inspect?.locateSource) {
+            try {
+              const loc = await api.inspect.locateSource({
+                projectPath,
+                textSnippet: info.textSnippet,
+                tagName: info.tagName,
+                className: info.className,
+                currentPath: activeRoute,
+                id: info.id,
+                selector: info.selector,
+                domPath: info.domPath,
+              })
+              if (loc?.fullPath && !isSharedLayoutFile(loc.fullPath)) {
+                resolvedFullPath = loc.fullPath
+                resolvedLineNumber = loc.lineNumber
+              }
+            } catch { }
+          }
+        }
+      }
+
+      return { activeRoute, resolvedFullPath, resolvedLineNumber }
+    },
+    [projectPath, pages, currentRoute, selectedEl?.uid, sourceLoc?.fullPath, sourceLoc?.lineNumber],
+  )
+
   const beginToolboxInsert = useCallback(
     async (item: ToolboxDragItem, target?: { targetUid?: string; placement?: InsertPlacement }) => {
       if (!projectPath) {
@@ -4130,40 +4587,11 @@ const CanvasArea = ({
           if (data?.info) info = data.info as RealElementInfo
         }
 
-        // Tự động định vị tệp và dòng mã nguồn của phần tử mục tiêu
-        let resolvedFullPath = info?.uid && info.uid === selectedEl?.uid ? sourceLoc?.fullPath : undefined
-        let resolvedLineNumber = info?.uid && info.uid === selectedEl?.uid ? sourceLoc?.lineNumber : undefined
-
-        if (!resolvedFullPath && info && api?.inspect?.locateSource) {
-          try {
-            const loc = await api.inspect.locateSource({
-              projectPath,
-              textSnippet: info.textSnippet,
-              tagName: info.tagName,
-              className: info.className,
-              currentPath: info.currentPath || currentRouteRef.current,
-              id: info.id,
-              selector: info.selector,
-              domPath: info.domPath,
-            })
-            if (loc?.fullPath) {
-              resolvedFullPath = loc.fullPath
-              resolvedLineNumber = loc.lineNumber
-            }
-          } catch { }
-        }
-
-        // Trang mới chưa có phần tử nào để dò: ghi thẳng vào tệp của trang đang mở.
-        // Nếu để bộ dò tự tìm, nó rơi về trang chủ (index.html) và part biến mất khỏi trang.
-        if (!resolvedFullPath) {
-          const pageFile = pageFileForRoute(pages, currentRoute || currentRouteRef.current)
-          if (pageFile) {
-            resolvedFullPath = `${projectPath.replace(/[\\/]+$/, '')}/${pageFile.replace(/\\/g, '/')}`
-          }
-        }
+        const { activeRoute, resolvedFullPath, resolvedLineNumber } = await resolveInsertTargetFile(info)
 
         const targetObj = {
           ...buildTarget(info, placement),
+          currentPath: activeRoute,
           fullPath: resolvedFullPath,
           lineNumber: resolvedLineNumber,
         }
@@ -4183,7 +4611,7 @@ const CanvasArea = ({
         const r = domData?.result
 
         // 2. Tự động ghi đồng bộ vào mã nguồn tệp tương ứng trên ổ đĩa
-        let writeResult: any = null
+        let writeResult: Awaited<ReturnType<typeof api.toolbox.mutate>> | null = null
         try {
           writeResult = await api.toolbox.mutate({
             kind: 'insert',
@@ -4196,6 +4624,18 @@ const CanvasArea = ({
           })
         } catch (err) {
           console.warn('Lỗi ghi mã nguồn khi chèn công cụ:', err)
+        }
+
+        if (writeResult?.success && writeResult.fullPath) {
+          // Chặn kết quả locateSource cũ (chạy trước khi tệp kịp ghi) ghi đè sourceLoc về _Layout/null
+          sourceLocEpochRef.current += 1
+          setSourceLoc({
+            filePath: writeResult.filePath || '',
+            fullPath: writeResult.fullPath,
+            lineNumber: writeResult.startLine || 1,
+            lineContent: '',
+          })
+          setIsLocatingSource(false)
         }
 
         // 3. Đưa vào bộ đệm hoàn tác (Ctrl+Z / Ctrl+Y)
@@ -4239,10 +4679,10 @@ const CanvasArea = ({
           docEpoch: startEpoch,
         })
 
-        if (writeResult?.success === false) {
-          showToast(`${writeResult.error || 'Không ghi được vào tệp nguồn'} — part chỉ mới hiện trên canvas.`, 'warn')
+        if (!writeResult?.success) {
+          showToast(`${writeResult?.error || 'Không ghi được vào tệp nguồn'} — part chỉ mới hiện trên canvas.`, 'warn')
         } else {
-          showToast(`Đã chèn “${item.name}” vào trang (Ctrl+Z để hoàn tác)`, 'ok')
+          showToast(`Đã chèn “${item.name}” vào ${writeResult.filePath || 'trang'} (Ctrl+Z để hoàn tác)`, 'ok')
         }
       } finally {
         window.setTimeout(() => {
@@ -4250,8 +4690,9 @@ const CanvasArea = ({
         }, 400)
       }
     },
-    [projectPath, selectedEl, sourceLoc, buildTarget, sendToolboxMessage, showToast, pages, currentRoute],
+    [projectPath, selectedEl, buildTarget, resolveInsertTargetFile, sendToolboxMessage, showToast],
   )
+  beginToolboxInsertRef.current = beginToolboxInsert
 
   const beginToolboxDelete = useCallback(async () => {
     if (!projectPath || !selectedEl) {
@@ -5046,34 +5487,11 @@ const CanvasArea = ({
       const domTargetUid = info?.uid || 'pm_body'
       const domHtml = clip.html
 
-      // Tự dò tệp mã nguồn của phần tử đích (nếu có) để ghi đúng chỗ
-      let resolvedFullPath: string | undefined
-      let resolvedLineNumber: number | undefined
-      if (projectPath && info && info.uid === selectedEl?.uid && sourceLoc?.fullPath) {
-        resolvedFullPath = sourceLoc.fullPath
-        resolvedLineNumber = sourceLoc.lineNumber
-      }
-      if (!resolvedFullPath && projectPath && info && api?.inspect?.locateSource) {
-        try {
-          const loc = await api.inspect.locateSource({
-            projectPath,
-            textSnippet: info.textSnippet,
-            tagName: info.tagName,
-            className: info.className,
-            currentPath: info.currentPath || currentRouteRef.current,
-            id: info.id,
-            selector: info.selector,
-            domPath: info.domPath,
-          })
-          if (loc?.fullPath) {
-            resolvedFullPath = loc.fullPath
-            resolvedLineNumber = loc.lineNumber
-          }
-        } catch { }
-      }
+      const { activeRoute, resolvedFullPath, resolvedLineNumber } = await resolveInsertTargetFile(info)
 
       const targetObj = {
         ...buildTarget(info, placement),
+        currentPath: activeRoute,
         fullPath: resolvedFullPath,
         lineNumber: resolvedLineNumber,
       }
@@ -5105,12 +5523,20 @@ const CanvasArea = ({
             html: domHtml,
             dryRun: false,
           })
-          if (!writeResult.success) {
-            showToast(writeResult.error || 'Không ghi được mã nguồn, chỉ dán trên canvas.', 'warn')
-          }
         } catch (err) {
           console.warn('Lỗi ghi mã nguồn khi dán phần tử:', err)
         }
+      }
+
+      if (writeResult?.success && writeResult.fullPath) {
+        sourceLocEpochRef.current += 1
+        setSourceLoc({
+          filePath: writeResult.filePath || '',
+          fullPath: writeResult.fullPath,
+          lineNumber: writeResult.startLine || 1,
+          lineContent: '',
+        })
+        setIsLocatingSource(false)
       }
 
       // 3. Đưa vào bộ đệm hoàn tác (Ctrl+Z / Ctrl+Y)
@@ -5159,12 +5585,17 @@ const CanvasArea = ({
       }
       setMultiSelection([])
 
-      const crossPage = Boolean(clip.sourceRoute && clip.sourceRoute !== currentRouteRef.current)
-      showToast(
-        `Đã dán ${clip.count} phần tử${crossPage ? ' sang trang này' : ''} (Ctrl+Z để hoàn tác).`,
-        'ok',
-        'Ctrl+V',
-      )
+      if (projectPath && !writeResult?.success) {
+        showToast(writeResult?.error || 'Không ghi được mã nguồn, chỉ dán trên canvas.', 'warn')
+      } else {
+        const crossPage = Boolean(clip.sourceRoute && clip.sourceRoute !== currentRouteRef.current)
+        const targetLabel = writeResult?.filePath ? ` vào ${writeResult.filePath}` : crossPage ? ' sang trang này' : ''
+        showToast(
+          `Đã dán ${clip.count} phần tử${targetLabel} (Ctrl+Z để hoàn tác).`,
+          'ok',
+          'Ctrl+V',
+        )
+      }
     } finally {
       window.setTimeout(() => {
         isInsertingRef.current = false
@@ -5173,8 +5604,8 @@ const CanvasArea = ({
   }, [
     projectPath,
     selectedEl,
-    sourceLoc,
     buildTarget,
+    resolveInsertTargetFile,
     sendToolboxMessage,
     showToast,
   ])
@@ -5794,39 +6225,47 @@ const CanvasArea = ({
     })
   }, [selectedEl?.uid, selectedEl?.id, selectedEl?.className, selectedEl?.textSnippet])
 
-  // ─── KÉO CO GIÃN ĐỘ RỘNG SIDE PANEL CẠNH PHẢI ───
-  const handleSidebarResizeStart = (e: React.MouseEvent) => {
+  // ─── KÉO DI CHUYỂN & CO GIÃN CỬA SỔ THUỘC TÍNH NỔI (CLASSIC IDE) ───
+  const handlePropWinDragStart = (mode: 'move' | 'resize', e: React.MouseEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    setIsResizingSidebar(true)
-    sidebarDragRef.current = {
+    propWinDragRef.current = {
       startX: e.clientX,
-      startWidth: inspectorWidth,
+      startY: e.clientY,
+      startRect: { ...propWinRect },
     }
+    setPropWinDragMode(mode)
   }
 
   useEffect(() => {
-    if (!isResizingSidebar) return
+    if (!propWinDragMode) return
+    document.body.classList.add('pm-dragging-propwin')
 
     const handleMouseMove = (e: MouseEvent) => {
       e.preventDefault()
-      const dx = sidebarDragRef.current.startX - e.clientX
-      const nextW = Math.max(280, Math.min(680, sidebarDragRef.current.startWidth + dx))
-      setInspectorWidth(nextW)
+      const dx = e.clientX - propWinDragRef.current.startX
+      const dy = e.clientY - propWinDragRef.current.startY
+      const start = propWinDragRef.current.startRect
+      const next: FloatingRect =
+        propWinDragMode === 'move'
+          ? { ...start, x: start.x + dx, y: start.y + dy }
+          : { ...start, width: start.width + dx, height: start.height + dy }
+      setPropWinRect(clampFloatingRect(next, window.innerWidth, window.innerHeight))
     }
 
     const handleMouseUp = () => {
-      setIsResizingSidebar(false)
+      setPropWinDragMode(null)
     }
 
     window.addEventListener('mousemove', handleMouseMove)
     window.addEventListener('mouseup', handleMouseUp)
     return () => {
+      document.body.classList.remove('pm-dragging-propwin')
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
       setSmartGuides([])
     }
-  }, [isResizingSidebar])
+  }, [propWinDragMode])
 
   // Khôi phục thuộc tính gốc
   const handleResetOriginal = useCallback(() => {
@@ -5909,35 +6348,45 @@ const CanvasArea = ({
     showToast(`Đã sao chép CSS Selector: ${selector}`)
   }
 
-  // Sao chép toàn bộ classes
-  const handleCopyClasses = () => {
-    if (!selectedEl?.className) return
-    navigator.clipboard.writeText(selectedEl.className)
-    showToast('Đã sao chép danh sách class!')
-  }
-
   // D2-11 — State Switcher: Giả lập trạng thái tương tác (:hover, :focus, :active, :disabled)
   const handleTogglePseudoState = useCallback((targetState: PseudoStateKey) => {
     if (!selectedEl) return
-    const win = iframeRef.current?.contentWindow
-    const doc = win?.document || iframeRef.current?.contentDocument
+    let doc: Document | null = null
+    try {
+      doc = iframeRef.current?.contentWindow?.document || iframeRef.current?.contentDocument || null
+    } catch {
+      doc = null
+    }
     if (!doc) return
 
-    const el = (selectedEl.uid ? doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`) : null) as HTMLElement | null
-      || (selectedEl.selector ? doc.querySelector(selectedEl.selector) : null) as HTMLElement | null
+    let el: HTMLElement | null = null
+    if (selectedEl.uid) {
+      el = doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`) as HTMLElement | null
+    }
+    if (!el && selectedEl.selector) {
+      try {
+        el = doc.querySelector(selectedEl.selector) as HTMLElement | null
+      } catch {
+        el = null
+      }
+    }
+
+    const existingSnapshot = pseudoSnapshotRef.current
 
     // 1. Nếu đang có snapshot trước đó, khôi phục lại phần tử trước
-    if (pseudoSnapshotRef.current && el) {
-      restoreElementFromPseudoState(el, pseudoSnapshotRef.current)
+    if (existingSnapshot && el) {
+      restoreElementFromPseudoState(el, existingSnapshot)
     }
 
     // 2. Nếu bấm lại chính state đang bật hoặc bấm 'default' -> trở về Normal
     if (targetState === 'default' || targetState === activePseudoState) {
-      if (pseudoSnapshotRef.current) {
-        setSelectedEl((prev) =>
-          prev ? { ...prev, computedStyles: { ...prev.computedStyles, ...pseudoSnapshotRef.current!.originalStyles } } : prev
-        )
+      if (existingSnapshot) {
+        // Chụp bản sao trước khi xoá ref vì updater của setSelectedEl chạy bất đồng bộ ở nhịp render sau
+        const restoredStyles = { ...existingSnapshot.originalStyles }
         pseudoSnapshotRef.current = null
+        setSelectedEl((prev) =>
+          prev ? { ...prev, computedStyles: restoredStyles } : prev
+        )
       }
       setActivePseudoState('default')
       return
@@ -5946,7 +6395,7 @@ const CanvasArea = ({
     if (!el) return
 
     // 3. Lưu snapshot trước khi áp dụng pseudo state mới
-    const snapshot: PseudoSnapshot = pseudoSnapshotRef.current || {
+    const snapshot = existingSnapshot || {
       uid: selectedEl.uid,
       selector: selectedEl.selector,
       inlineCssText: el.style.cssText,
@@ -5962,9 +6411,10 @@ const CanvasArea = ({
     applyPseudoStateToElement(el, targetState, pseudoStyles)
 
     // 6. Cập nhật state & computedStyles để Inspector hiển thị đúng
+    const mergedStyles = { ...snapshot.originalStyles, ...pseudoStyles }
     setActivePseudoState(targetState)
     setSelectedEl((prev) =>
-      prev ? { ...prev, computedStyles: { ...prev.computedStyles, ...pseudoStyles } } : prev
+      prev ? { ...prev, computedStyles: mergedStyles } : prev
     )
   }, [selectedEl, activePseudoState])
 
@@ -6089,27 +6539,6 @@ const CanvasArea = ({
   )
 
   handlePickColorRef.current = handlePickColor
-
-  // ─── GRID VISUAL EDITOR: trạng thái & thao tác ───
-  const isFlexLayout = selectedEl?.computedStyles.display === 'flex'
-  const isGridLayout = selectedEl?.computedStyles.display === 'grid'
-  const gridColCount = countGridTracks(selectedEl?.computedStyles.gridTemplateColumns)
-  const gridRowCount = countGridTracks(selectedEl?.computedStyles.gridTemplateRows)
-  const matrixAlign = normalizeAlignValue(selectedEl?.computedStyles.alignItems)
-  const matrixJustify = normalizeAlignValue(selectedEl?.computedStyles.justifyContent)
-
-  const setGridTracks = (axis: 'columns' | 'rows', nextCount: number) => {
-    const safe = Math.max(1, Math.min(GRID_MAX_TRACKS, nextCount))
-    const template = `repeat(${safe}, minmax(0, 1fr))`
-    handleApplyLiveChange(
-      axis === 'columns' ? { gridTemplateColumns: template } : { gridTemplateRows: template },
-      undefined,
-      {
-        description: `Grid ${axis === 'columns' ? 'cột' : 'hàng'}: ${safe}`,
-        actionType: 'STYLE',
-      }
-    )
-  }
 
   // Tính toán dòng Diff Preview cho Tab Mã nguồn thật
   const diffPreview = (() => {
@@ -6292,7 +6721,7 @@ const CanvasArea = ({
             className="canvas__inspect-hover-tag"
             style={
               hoverEl.rect.top < 24
-                ? { top: 2, left: 2, borderRadius: 3, boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }
+                ? { top: 'auto', bottom: -21, left: 0 }
                 : undefined
             }
           >
@@ -6302,85 +6731,44 @@ const CanvasArea = ({
         </div>
       )}
 
-      {/* Khung viền phần tử ĐÃ CHỌN (Selection Box) */}
-      {isInspectMode && selectedEl && (
-        <div
-          className="canvas__inspect-selected"
-          style={{
-            top: selectedEl.rect.top,
-            left: selectedEl.rect.left,
-            width: selectedEl.rect.width,
-            height: selectedEl.rect.height,
-          }}
-        >
-          {/* Nút kéo di chuyển vị trí phần tử */}
+      {/* Khung viền phần tử ĐÃ CHỌN (Selection Box gọn — không che chữ bên trong) */}
+      {isInspectMode && selectedEl && (() => {
+        const isCompactBox = selectedEl.rect.width < 56 || selectedEl.rect.height < 28
+        const handles = isCompactBox
+          ? RESIZE_HANDLES.filter((h) => h.key.length === 2)
+          : RESIZE_HANDLES
+        return (
           <div
-            className="canvas__inspect-move-bar"
-            style={selectedEl.rect.top < 26 ? { top: 2, right: 2 } : undefined}
-            onMouseDown={handleStartElementMove}
-            title="Bấm giữ và kéo để di chuyển vị trí phần tử"
+            className="canvas__inspect-selected"
+            style={{
+              top: selectedEl.rect.top,
+              left: selectedEl.rect.left,
+              width: selectedEl.rect.width,
+              height: selectedEl.rect.height,
+            }}
           >
-            <Move size={12} strokeWidth={2.4} />
+            <div className={`canvas__inspect-bar ${selectedEl.rect.top >= 0 && selectedEl.rect.top < 24 ? 'is-below' : ''}`}>
+              <span className="canvas__inspect-selected-tag">
+                {selectedEl.tagName}
+                {selectedEl.id ? `#${selectedEl.id}` : ''}
+                {multiSelection.length > 1 ? ` (+${multiSelection.length - 1})` : ''}
+                {activePseudoState !== 'default' ? ` :${activePseudoState}` : ''}
+                {' · '}
+                {Math.round(selectedEl.rect.width)}×{Math.round(selectedEl.rect.height)}
+              </span>
+            </div>
+
+            {handles.map((h) => (
+              <span
+                key={h.key}
+                className={`canvas__inspect-handle ${h.key}`}
+                onMouseDown={(e) => handleStartElementResize(e, h.key)}
+                title={`Kéo để thay đổi kích thước (${h.label})`}
+              />
+            ))}
           </div>
-
-          {/* D2-03: Nút mở AI Sidecar trên góc khung viền chọn */}
-          <button
-            type="button"
-            className={`canvas__inspect-ai-btn ${isSidecarOpen ? 'active' : ''}`}
-            style={selectedEl.rect.top < 26 ? { top: 2, right: 28 } : undefined}
-            onClick={(e) => {
-              e.stopPropagation()
-              setIsSidecarOpen((open) => !open)
-            }}
-            title={
-              isSidecarOpen
-                ? 'Đóng trợ lý AI (Esc)'
-                : 'Nhờ AI sửa phần tử này (Ctrl+K hoặc Shift+A)'
-            }
-          >
-            <Sparkles size={11} />
-            <span>AI</span>
-          </button>
-
-          {/* D2-11: Nút bật/tắt nhanh trạng thái :hover ngay trên khung viền chọn */}
-          <button
-            type="button"
-            className={`canvas__inspect-state-btn ${activePseudoState !== 'default' ? 'is-active' : ''}`}
-            style={selectedEl.rect.top < 26 ? { top: 2, right: 62 } : undefined}
-            onClick={(e) => {
-              e.stopPropagation()
-              handleTogglePseudoState(activePseudoState === 'hover' ? 'default' : 'hover')
-            }}
-            title={activePseudoState !== 'default' ? `Đang giả lập :${activePseudoState} (Bấm để về Normal)` : 'Bật giả lập :hover'}
-          >
-            <span>{activePseudoState !== 'default' ? `:${activePseudoState}` : ':hov'}</span>
-          </button>
-
-          <span
-            className="canvas__inspect-selected-tag"
-            style={
-              selectedEl.rect.top < 24
-                ? { top: 2, left: 2, borderRadius: 3, boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }
-                : undefined
-            }
-          >
-            {selectedEl.tagName}
-            {selectedEl.id ? `#${selectedEl.id}` : ''}
-          </span>
-          <span className="canvas__inspect-selected-size">
-            {Math.round(selectedEl.rect.width)} × {Math.round(selectedEl.rect.height)}
-          </span>
-
-          {RESIZE_HANDLES.map((h) => (
-            <span
-              key={h.key}
-              className={`canvas__inspect-handle ${h.key}`}
-              onMouseDown={(e) => handleStartElementResize(e, h.key)}
-              title={`Kéo để thay đổi kích thước (${h.label})`}
-            />
-          ))}
-        </div>
-      )}
+        )
+      })()}
 
       {/* D2-03: Component AI Sidecar gắn vào phần tử đang chọn */}
       {isInspectMode && isSidecarOpen && selectedEl && (
@@ -6518,7 +6906,7 @@ const CanvasArea = ({
                       className="canvas__inspect-hover-tag"
                       style={
                         hoverEl.rect.top < 24
-                          ? { top: 2, left: 2, borderRadius: 3, boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }
+                          ? { top: 'auto', bottom: -21, left: 0 }
                           : undefined
                       }
                     >
@@ -6718,8 +7106,12 @@ const CanvasArea = ({
         </>
       )}
 
-      {/* Khung viền phần tử ĐÃ CHỌN (Selection Box) */}
+      {/* Khung viền phần tử ĐÃ CHỌN (Selection Box gọn — không che chữ bên trong) */}
       {isInspectMode && selectedEl && (() => {
+        const isCompactBox = selectedEl.rect.width < 56 || selectedEl.rect.height < 28
+        const handles = isCompactBox
+          ? RESIZE_HANDLES.filter((h) => h.key.length === 2)
+          : RESIZE_HANDLES
         return (
           <div
             className="canvas__inspect-selected"
@@ -6730,65 +7122,18 @@ const CanvasArea = ({
               height: selectedEl.rect.height,
             }}
           >
-            {/* Nút kéo di chuyển vị trí phần tử (Icon-only, gọn gàng và tinh tế) */}
-            <div
-              className="canvas__inspect-move-bar"
-              style={selectedEl.rect.top < 26 ? { top: 2, right: 2 } : undefined}
-              onMouseDown={handleStartElementMove}
-              title="Kéo tự do đến mọi vị trí trên trang · Giữ Shift khi kéo để đổi khung cha (Reparent)"
-            >
-              <Move size={12} strokeWidth={2.4} />
+            <div className={`canvas__inspect-bar ${selectedEl.rect.top >= 0 && selectedEl.rect.top < 24 ? 'is-below' : ''}`}>
+              <span className="canvas__inspect-selected-tag">
+                {selectedEl.tagName}
+                {selectedEl.id ? `#${selectedEl.id}` : ''}
+                {multiSelection.length > 1 ? ` (+${multiSelection.length - 1})` : ''}
+                {activePseudoState !== 'default' ? ` :${activePseudoState}` : ''}
+                {' · '}
+                {Math.round(selectedEl.rect.width)}×{Math.round(selectedEl.rect.height)}
+              </span>
             </div>
 
-                      {/* D2-03: Nút mở AI Sidecar trên góc khung viền chọn */}
-                      <button
-                        type="button"
-                        className={`canvas__inspect-ai-btn ${isSidecarOpen ? 'active' : ''}`}
-                        style={selectedEl.rect.top < 26 ? { top: 2, right: 28 } : undefined}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setIsSidecarOpen((open) => !open)
-                        }}
-                        title={
-                          isSidecarOpen
-                            ? 'Đóng trợ lý AI (Esc)'
-                            : 'Nhờ AI sửa phần tử này (Ctrl+K hoặc Shift+A)'
-                        }
-                      >
-                        <Sparkles size={11} />
-                        <span>AI</span>
-                      </button>
-
-                      {/* D2-11: Nút bật/tắt nhanh trạng thái :hover ngay trên khung viền chọn */}
-                      <button
-                        type="button"
-                        className={`canvas__inspect-state-btn ${activePseudoState !== 'default' ? 'is-active' : ''}`}
-                        style={selectedEl.rect.top < 26 ? { top: 2, right: 62 } : undefined}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          handleTogglePseudoState(activePseudoState === 'hover' ? 'default' : 'hover')
-                        }}
-                        title={activePseudoState !== 'default' ? `Đang giả lập :${activePseudoState} (Bấm để về Normal)` : 'Bật giả lập :hover'}
-                      >
-                        <span>{activePseudoState !== 'default' ? `:${activePseudoState}` : ':hov'}</span>
-                      </button>
-
-                      <span
-                        className="canvas__inspect-selected-tag"
-                        style={
-                          selectedEl.rect.top < 24
-                            ? { top: 2, left: 2, borderRadius: 3, boxShadow: '0 2px 6px rgba(0,0,0,0.5)' }
-                            : undefined
-                        }
-                      >
-                        {selectedEl.tagName}
-                        {selectedEl.id ? `#${selectedEl.id}` : ''}
-                      </span>
-                      <span className="canvas__inspect-selected-size">
-                        {Math.round(selectedEl.rect.width)} × {Math.round(selectedEl.rect.height)}
-                      </span>
-
-            {RESIZE_HANDLES.map((h) => (
+            {handles.map((h) => (
               <span
                 key={h.key}
                 className={`canvas__inspect-handle ${h.key}`}
@@ -7178,13 +7523,21 @@ const CanvasArea = ({
       )}
 
       {/* Lớp Drag Shield toàn màn hình */}
-      {(resizingEl || isResizingSidebar || isMovingEl || isProtoDragging) && (
+      {(resizingEl || propWinDragMode || isMovingEl || isProtoDragging) && (
         <div
           style={{
             position: 'fixed',
             inset: 0,
             zIndex: 9999,
-            cursor: isProtoDragging ? 'grabbing' : isMovingEl ? 'move' : resizingEl ? `${resizingEl.handle}-resize` : 'col-resize',
+            cursor: isProtoDragging
+              ? 'grabbing'
+              : propWinDragMode === 'move' || isMovingEl
+                ? 'move'
+                : propWinDragMode === 'resize'
+                  ? 'nwse-resize'
+                  : resizingEl
+                    ? `${resizingEl.handle}-resize`
+                    : 'default',
           }}
         />
       )}
@@ -7271,7 +7624,7 @@ const CanvasArea = ({
                   setMultiSelection([])
                 }
                 showToast(
-                  next ? 'Đã bật chế độ Soi phần tử' : 'Đã tắt chế độ Soi phần tử',
+                  next ? 'Đã bật chế độ Soi — chuột phải hoặc F4 để mở Thuộc tính' : 'Đã tắt chế độ Soi phần tử',
                   next ? 'ok' : 'info',
                   next ? 'Phím I' : undefined,
                 )
@@ -7291,34 +7644,6 @@ const CanvasArea = ({
               }}
             >
               <PencilFillIcon size={12} />
-            </button>
-
-            <button
-              className={`canvas__seg-btn ${isSelectingForPart ? 'active accent' : ''}`}
-              onClick={() => {
-                if (isSelectingForPart) {
-                  setIsSelectingForPart(false)
-                  showToast('Đã huỷ khoanh vùng lưu Part', 'info')
-                } else {
-                  handleStartPartLasso()
-                }
-              }}
-              title="Cây bút: Khoanh vùng nhiều phần tử trên Canvas để lưu Part"
-              style={{
-                height: 24,
-                padding: '0 8px',
-                gap: 5,
-                borderRadius: 6,
-                fontWeight: 650,
-                background: isSelectingForPart ? '#10b981' : 'var(--panel-2)',
-                color: isSelectingForPart ? '#ffffff' : 'var(--text)',
-                border: '1px solid var(--line)',
-                display: 'inline-flex',
-                alignItems: 'center',
-              }}
-            >
-              <BoxSelect size={12} />
-              <span style={{ fontSize: 11 }}></span>
             </button>
 
             {TOOLS.map((t) => (
@@ -7352,8 +7677,11 @@ const CanvasArea = ({
             {/* D2-16: Nút Xuất ảnh PNG */}
             <button
               className={`canvas__seg-btn icon-only ${isExportPngModalOpen ? 'active' : ''}`}
-              onClick={() => setIsExportPngModalOpen(true)}
-              title="Xuất ảnh PNG sắc nét (Chụp Viewport, Toàn bộ trang hoặc Phần tử)"
+              onClick={() => {
+                setIsExportPdfModalOpen(false)
+                setIsExportPngModalOpen((open) => !open)
+              }}
+              title="Xuất ảnh PNG (Chụp khung nhìn, toàn trang hoặc phần tử)"
             >
               <Camera size={13} />
             </button>
@@ -7361,32 +7689,13 @@ const CanvasArea = ({
             {/* D2-17: Nút Xuất PDF */}
             <button
               className={`canvas__seg-btn icon-only ${isExportPdfModalOpen ? 'active' : ''}`}
-              onClick={() => setIsExportPdfModalOpen(true)}
-              title="Xuất giao diện ra file PDF (Khổ giấy A4, A3, Letter)"
+              onClick={() => {
+                setIsExportPngModalOpen(false)
+                setIsExportPdfModalOpen((open) => !open)
+              }}
+              title="Xuất tệp PDF (Khổ giấy A4, A3, Letter)"
             >
               <FileText size={13} />
-            </button>
-
-            {/* D2-20: Nút Mô phỏng Prototype */}
-            <button
-              className={`canvas__seg-btn icon-only ${isPrototypeMode ? 'active' : ''}`}
-              style={
-                isPrototypeMode
-                  ? {
-                      background: 'rgba(168, 85, 247, 0.25)',
-                      borderColor: '#a855f7',
-                      color: '#d8b4fe',
-                    }
-                  : undefined
-              }
-              onClick={togglePrototypeMode}
-              title={
-                isPrototypeMode
-                  ? 'Đang bật Mô phỏng Prototype (Bấm để tắt)'
-                  : 'Bật chế độ Mô phỏng Prototype (Test luồng tương tác)'
-              }
-            >
-              <Workflow size={13} />
             </button>
           </div>
 
@@ -7716,6 +8025,7 @@ const CanvasArea = ({
             if (!targetComment) return null
             return (
               <div
+                data-pm-ctx-menu="true"
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
                 style={{
@@ -8185,181 +8495,6 @@ const CanvasArea = ({
             </div>
           )}
 
-          {isInspectMode && multiSelection.length >= 2 && (
-            <div
-              style={{
-                position: 'absolute',
-                top: 12,
-                left: '50%',
-                transform: 'translateX(-50%)',
-                zIndex: 100,
-                display: 'flex',
-                alignItems: 'center',
-                gap: 7,
-                padding: '6px 10px',
-                borderRadius: 10,
-                background: 'rgba(15, 23, 42, 0.94)',
-                border: '1px solid #6d5df5',
-                boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
-                backdropFilter: 'blur(8px)',
-                color: '#e2e8f0',
-                fontSize: 11.5,
-                whiteSpace: 'nowrap',
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, color: '#c4b5fd' }}>
-                <Layers size={13} />
-                Đang chọn {multiSelection.length} phần tử
-              </span>
-              <span style={{ width: 1, height: 16, background: 'rgba(148,163,184,0.35)' }} />
-
-              {/* ── CĂN LỀ NGANG ── */}
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: 'rgba(255,255,255,0.06)', borderRadius: 6, padding: 2 }}>
-                <button
-                  className="pm-ibtn"
-                  style={{ width: 22, height: 22 }}
-                  onClick={() => handleAlignSelection('left')}
-                  title="Căn lề trái các phần tử đang chọn"
-                >
-                  <AlignLeft size={12} />
-                </button>
-                <button
-                  className="pm-ibtn"
-                  style={{ width: 22, height: 22 }}
-                  onClick={() => handleAlignSelection('center')}
-                  title="Căn giữa ngang các phần tử đang chọn"
-                >
-                  <AlignCenter size={12} />
-                </button>
-                <button
-                  className="pm-ibtn"
-                  style={{ width: 22, height: 22 }}
-                  onClick={() => handleAlignSelection('right')}
-                  title="Căn lề phải các phần tử đang chọn"
-                >
-                  <AlignRight size={12} />
-                </button>
-              </div>
-
-              {/* ── CĂN LỀ DỌC ── */}
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: 'rgba(255,255,255,0.06)', borderRadius: 6, padding: 2 }}>
-                <button
-                  className="pm-ibtn"
-                  style={{ width: 22, height: 22 }}
-                  onClick={() => handleAlignSelection('top')}
-                  title="Căn lề trên các phần tử đang chọn"
-                >
-                  <AlignStartVertical size={12} />
-                </button>
-                <button
-                  className="pm-ibtn"
-                  style={{ width: 22, height: 22 }}
-                  onClick={() => handleAlignSelection('middle')}
-                  title="Căn giữa dọc các phần tử đang chọn"
-                >
-                  <AlignCenterVertical size={12} />
-                </button>
-                <button
-                  className="pm-ibtn"
-                  style={{ width: 22, height: 22 }}
-                  onClick={() => handleAlignSelection('bottom')}
-                  title="Căn lề dưới các phần tử đang chọn"
-                >
-                  <AlignEndVertical size={12} />
-                </button>
-              </div>
-
-              {/* ── PHÂN BỔ KHOẢNG CÁCH ĐỀU ── */}
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: 'rgba(255,255,255,0.06)', borderRadius: 6, padding: 2 }}>
-                <button
-                  className="pm-ibtn"
-                  style={{ width: 22, height: 22 }}
-                  onClick={() => handleDistributeSelection('horizontal')}
-                  title="Phân bổ khoảng cách ngang đều nhau (tối thiểu 3 phần tử)"
-                >
-                  <AlignHorizontalDistributeCenter size={12} />
-                </button>
-                <button
-                  className="pm-ibtn"
-                  style={{ width: 22, height: 22 }}
-                  onClick={() => handleDistributeSelection('vertical')}
-                  title="Phân bổ khoảng cách dọc đều nhau (tối thiểu 3 phần tử)"
-                >
-                  <AlignVerticalDistributeCenter size={12} />
-                </button>
-              </div>
-
-              <span style={{ width: 1, height: 16, background: 'rgba(148,163,184,0.35)' }} />
-
-              {multiSelection.length <= 1 && (
-                <button
-                  className="btn secondary"
-                  style={{ height: 24, fontSize: 11, padding: '0 8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  onClick={() => void beginToolboxDuplicate()}
-                  title="Nhân bản phần tử (Ctrl+D)"
-                >
-                  <Copy size={11} /> Nhân bản
-                </button>
-              )}
-
-              <button
-                className="btn secondary"
-                style={{ height: 24, fontSize: 11, padding: '0 8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                onClick={copySelection}
-                title="Sao chép phần tử đang chọn (Ctrl+C)"
-              >
-                <Copy size={11} /> Sao chép
-              </button>
-              <button
-                className="btn secondary"
-                style={{ height: 24, fontSize: 11, padding: '0 8px' }}
-                onClick={() => void pasteSelection()}
-                title="Dán phần tử vào trang hiện tại (Ctrl+V)"
-              >
-                Dán
-              </button>
-              <button
-                className="btn secondary canvas__attrs-danger"
-                style={{ height: 24, fontSize: 11, padding: '0 8px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                onClick={() => void beginDeleteSelection()}
-                title="Xoá phần tử đang chọn (Delete) — có thể hoàn tác bằng Ctrl+Z"
-              >
-                <Trash2 size={11} /> Xoá
-              </button>
-              <button
-                className="btn secondary"
-                style={{
-                  height: 24,
-                  fontSize: 11,
-                  padding: '0 8px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  background: 'rgba(99, 102, 241, 0.18)',
-                  borderColor: 'rgba(99, 102, 241, 0.4)',
-                  color: '#c7d2fe',
-                }}
-                onClick={() => void handleOpenSavePart()}
-                title="Lưu các phần tử đang chọn thành Part mới trong Toolbox"
-              >
-                <PackagePlus size={11} /> Lưu Part {multiSelection.length > 1 ? `(${multiSelection.length})` : ''}
-              </button>
-              <button
-                className="canvas__tool-btn"
-                style={{ width: 24, height: 24 }}
-                title="Bỏ chọn (Esc)"
-                onClick={() => {
-                  setMultiSelection([])
-                  setSelectedEl(null)
-                  iframeRef.current?.contentWindow?.postMessage({ type: 'PM_CLEAR_MULTI_SELECTION' }, '*')
-                }}
-              >
-                <X size={12} />
-              </button>
-            </div>
-          )}
-
           <div className="canvas__hint">
             {isSelectingForPart ? (
               <span style={{ color: '#34d399', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -8367,1943 +8502,176 @@ const CanvasArea = ({
                 Đang ở chế độ Khoanh vùng lưu Part: Hãy kéo chuột khoanh các phần tử trên Canvas (hoặc click để chọn, bấm Esc để huỷ)
               </span>
             ) : (
-              <span>▷ Soi phần tử (I) · Kéo vùng để chọn nhiều · Shift + Click để cộng/trừ · Ctrl+C / Ctrl+V sao chép-dán · F vừa khung</span>
+              <span>▷ Soi (I) · Kéo trực tiếp phần tử để di chuyển · Kéo nền trống để chọn nhiều · Chuột phải mở menu &amp; Thuộc tính (F4)</span>
             )}
           </div>
         </div>
 
         {/* ═══════════════════════════════════════════════
-            INSPECTOR SIDE PANEL CỐ ĐỊNH Ở CẠNH PHẢI (CHỈ XUẤT HIỆN KHI BẬT SOI)
+            CỬA SỔ THUỘC TÍNH NỔI PHONG CÁCH CLASSIC DESKTOP IDE (KÉO THẢ & CO GIÃN TỰ DO)
             ═══════════════════════════════════════════════ */}
-        {isInspectMode && (
-          <aside
-            className="canvas__inspector-sidebar"
-            style={{ width: inspectorWidth, position: 'relative' }}
+        {isPropWinOpen && typeof document !== 'undefined' && createPortal(
+          <div
+            className={`pm-propwin ${propWinDragMode ? 'is-dragging' : ''}`}
+            role="dialog"
+            aria-label="Thuộc tính phần tử"
+            style={{
+              left: propWinRect.x,
+              top: propWinRect.y,
+              width: propWinRect.width,
+              height: propWinRect.height,
+            }}
             onWheel={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
           >
-            {/* Thanh kéo co giãn độ rộng Side Panel */}
+            {/* Thanh tiêu đề kéo thả tự do */}
             <div
-              className={`canvas__inspector-resizer ${isResizingSidebar ? 'is-resizing' : ''}`}
-              onMouseDown={handleSidebarResizeStart}
-              title="Kéo sang trái/phải để co giãn độ rộng bảng Soi"
-            />
-
-            {/* Header đỉnh của Side Panel */}
-            <div className="canvas__inspector-hd">
-              <div className="canvas__inspector-title-area">
-                <div className="canvas__inspector-eyebrow">
-                  <div className="canvas__inspector-badge-live">
-                    <span className="pulse-dot" />
-                    <span>Live DOM</span>
-                  </div>
-                  <span className="canvas__inspector-eyebrow-text">Visual Style Editor</span>
-                </div>
-                <div className="canvas__inspector-tag-title">
-                  {selectedEl ? (
-                    <>
-                      <span>{selectedEl.tagName.toUpperCase()}</span>
-                      {selectedEl.id && <code>#{selectedEl.id}</code>}
-                      {multiSelection.length > 1 && (
-                        <span
-                          style={{
-                            marginLeft: 6,
-                            padding: '1px 7px',
-                            borderRadius: 999,
-                            background: 'rgba(109,93,245,0.18)',
-                            border: '1px solid rgba(109,93,245,0.45)',
-                            color: '#c4b5fd',
-                            fontSize: 10.5,
-                            fontWeight: 700,
-                          }}
-                        >
-                          +{multiSelection.length - 1}
-                        </span>
-                      )}
-                    </>
-                  ) : (
-                    <span>Chế độ Soi phần tử</span>
-                  )}
-                </div>
+              className="pm-propwin__titlebar"
+              onMouseDown={(e) => handlePropWinDragStart('move', e)}
+              title="Kéo để di chuyển cửa sổ Thuộc tính"
+            >
+              <div className="pm-propwin__title">
+                <Sliders size={12} style={{ flex: 'none', color: 'var(--classic-accent)' }} />
+                {selectedEl ? (
+                  <>
+                    <code>
+                      &lt;{selectedEl.tagName.toLowerCase()}&gt;
+                      {selectedEl.id ? `#${selectedEl.id}` : ''}
+                    </code>
+                    <span>— Thuộc tính</span>
+                    {multiSelection.length > 1 && (
+                      <span className="pm-propwin__badge">+{multiSelection.length - 1}</span>
+                    )}
+                  </>
+                ) : (
+                  <span>Thuộc tính phần tử</span>
+                )}
               </div>
 
-              {selectedEl && (
-                <>
-                  <button
-                    className="canvas__tool-btn"
-                    title="Sao chép CSS Selector"
-                    onClick={handleCopySelector}
-                  >
-                    <Copy size={13} />
-                  </button>
-                  <button
-                    className="canvas__tool-btn"
-                    title="Nhân bản phần tử (Ctrl+D)"
-                    onClick={() => void beginToolboxDuplicate()}
-                  >
-                    <Copy size={13} />
-                  </button>
-                  <button
-                    className="canvas__tool-btn"
-                    title="Lưu phần tử thành Part (Linh kiện mẫu vào Toolbox)"
-                    onClick={() => handleOpenSavePart()}
-                  >
-                    <PackagePlus size={13} />
-                  </button>
-                  <button
-                    className="canvas__tool-btn canvas__tool-btn--danger"
-                    title={
-                      multiSelection.length > 1
-                        ? `Xoá ${multiSelection.length} phần tử đang chọn (Delete) — hoàn tác bằng Ctrl+Z`
-                        : 'Xoá phần tử (Delete) — hoàn tác bằng Ctrl+Z'
-                    }
-                    onClick={() => void beginDeleteSelection()}
-                  >
-                    <Trash2 size={13} />
-                  </button>
-                </>
-              )}
-
-              <button
-                className="canvas__tool-btn"
-                title="Tắt chế độ Soi phần tử (Esc hoặc I)"
-                onClick={() => {
-                  setIsInspectMode(false)
-                  setSelectedEl(null)
-                  setHoverEl(null)
-                  setMultiSelection([])
-                  iframeRef.current?.contentWindow?.postMessage({ type: 'PM_CLEAR_MULTI_SELECTION' }, '*')
-                  showToast('Đã tắt chế độ Soi phần tử', 'info')
-                }}
+              <div
+                className="pm-propwin__title-actions"
+                onMouseDown={(e) => e.stopPropagation()}
               >
-                <X size={14} />
-              </button>
+                {selectedEl && (
+                  <>
+                    <button
+                      type="button"
+                      className="pm-propwin__iconbtn"
+                      title="Sao chép CSS Selector"
+                      onClick={handleCopySelector}
+                    >
+                      <Hash size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="pm-propwin__iconbtn"
+                      title="Nhân bản phần tử (Ctrl+D)"
+                      onClick={() => void beginToolboxDuplicate()}
+                    >
+                      <Copy size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="pm-propwin__iconbtn"
+                      title="Lưu phần tử thành Part (Toolbox)"
+                      onClick={() => void handleOpenSavePart()}
+                    >
+                      <PackagePlus size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="pm-propwin__iconbtn danger"
+                      title={
+                        multiSelection.length > 1
+                          ? `Xoá ${multiSelection.length} phần tử đang chọn (Delete)`
+                          : 'Xoá phần tử (Delete)'
+                      }
+                      onClick={() => void beginDeleteSelection()}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="pm-propwin__iconbtn"
+                  title="Đóng cửa sổ Thuộc tính (Esc hoặc F4)"
+                  onClick={() => setIsPropWinOpen(false)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
             </div>
 
-            {/* TAB BAR: CHUYỂN ĐỔI THIẾT KẾ & ĐỒNG BỘ MÃ NGUỒN THẬT */}
-            <div className="canvas__inspector-tabs">
+            {/* 4 Tab phẳng kiểu Desktop IDE */}
+            <div className="pm-propwin__tabs" role="tablist">
               <button
-                className={`canvas__inspector-tab-btn ${inspectorTab === 'design' ? 'active' : ''}`}
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'design'}
+                className={`pm-propwin__tab ${inspectorTab === 'design' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('design')}
               >
-                <Sliders size={12} />
-                <span>Thiết kế & Kiểu dáng</span>
-              </button>
-              <button
-                className={`canvas__inspector-tab-btn ${inspectorTab === 'code' ? 'active' : ''}`}
-                onClick={() => setInspectorTab('code')}
-              >
-                <Code2 size={12} />
-                <span>Mã nguồn thật {modifiedCount > 0 ? `(${modifiedCount})` : sourceLoc ? '●' : ''}</span>
-              </button>
-              <button
-                className={`canvas__inspector-tab-btn ${inspectorTab === 'attrs' ? 'active' : ''}`}
-                onClick={() => setInspectorTab('attrs')}
-              >
-                <SlidersHorizontal size={12} />
                 <span>Thuộc tính</span>
               </button>
               <button
-                className={`canvas__inspector-tab-btn ${inspectorTab === 'proto' ? 'active' : ''}`}
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'code'}
+                className={`pm-propwin__tab ${inspectorTab === 'code' ? 'active' : ''}`}
+                onClick={() => setInspectorTab('code')}
+              >
+                <span>Mã nguồn{modifiedCount > 0 ? ` (${modifiedCount})` : sourceLoc ? ' •' : ''}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'attrs'}
+                className={`pm-propwin__tab ${inspectorTab === 'attrs' ? 'active' : ''}`}
+                onClick={() => setInspectorTab('attrs')}
+              >
+                <span>Thẻ &amp; Bố cục</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspectorTab === 'proto'}
+                className={`pm-propwin__tab ${inspectorTab === 'proto' ? 'active' : ''}`}
                 onClick={() => setInspectorTab('proto')}
               >
-                <Workflow size={12} />
                 <span>
-                  Prototype
-                  {prototypeInteractions.length > 0 ? ` (${prototypeInteractions.length})` : ''}
+                  Tương tác{prototypeInteractions.length > 0 ? ` (${prototypeInteractions.length})` : ''}
                 </span>
               </button>
             </div>
 
             {selectedEl ? (
               <>
-                <div
-                  className="canvas__inspector-bd"
-                  onWheel={(e) => e.stopPropagation()}
-                >
+                <div className="pm-propwin__body">
                   {inspectorTab === 'design' ? (
-                    <>
-                      {/* Hero Card thông tin phần tử */}
-                      <div className="canvas__inspector-hero">
-                        <div className="canvas__inspector-hero-top">
-                          <span className="canvas__inspector-hero-tag">
-                            <Code2 size={15} style={{ color: 'var(--accent, #6d5df5)' }} />
-                            &lt;{selectedEl.tagName}&gt;
-                          </span>
-                          <span style={{ fontSize: 11, color: '#a78bfa', fontFamily: 'monospace' }}>
-                            {selectedEl.computedStyles.width} × {selectedEl.computedStyles.height}
-                          </span>
-                          <button
-                            type="button"
-                            className="pm-ibtn"
-                            style={{
-                              marginLeft: 'auto',
-                              height: 22,
-                              fontSize: 11,
-                              padding: '0 7px',
-                              width: 'auto',
-                              gap: 4,
-                              display: 'inline-flex',
-                              background: 'linear-gradient(135deg, rgba(99,102,241,0.25) 0%, rgba(168,85,247,0.25) 100%)',
-                              border: '1px solid rgba(168,85,247,0.4)',
-                              borderRadius: 4,
-                              color: '#c4b5fd',
-                              fontWeight: 600,
-                            }}
-                            onClick={() => setIsSidecarOpen((open) => !open)}
-                            title="Mở AI Sidecar cho phần tử này (Ctrl+K hoặc Shift+A)"
-                          >
-                            <Sparkles size={11} style={{ color: '#fde047' }} />
-                            <span>AI Sửa</span>
-                          </button>
-                        </div>
-
-                        {/* Phân cấp DOM Path */}
-                        <div style={{ fontSize: 11, color: '#94a3b8', wordBreak: 'break-all', lineHeight: 1.4 }}>
-                          <span style={{ color: '#64748b', marginRight: 4 }}>Path:</span>
-                          {selectedEl.domPath || selectedEl.tagName}
-                        </div>
-
-                        {/* Đường dẫn tệp mã nguồn */}
-                        <div style={{ fontSize: 11, color: '#38bdf8', display: 'flex', alignItems: 'center', gap: 5, lineHeight: 1.4, wordBreak: 'break-all' }}>
-                          <span style={{ color: '#64748b' }}>Source:</span>
-                          {isLocatingSource ? (
-                            <span style={{ color: '#94a3b8', fontStyle: 'italic' }}>Đang dò tệp mã nguồn...</span>
-                          ) : sourceLoc ? (
-                            <span
-                              title={`${sourceLoc.fullPath} (Bấm để xem diff & mã nguồn)`}
-                              style={{ fontFamily: 'monospace', color: '#38bdf8', cursor: 'pointer', textDecoration: 'underline' }}
-                              onClick={() => setInspectorTab('code')}
-                            >
-                              {sourceLoc.filePath}:{sourceLoc.lineNumber}
-                            </span>
-                          ) : (
-                            <span style={{ color: '#64748b', fontStyle: 'italic' }}>Chưa xác định</span>
-                          )}
-                        </div>
-
-                        {/* Class badges */}
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 2 }}>
-                          <span style={{ fontSize: 10.5, color: '#94a3b8', fontWeight: 600 }}>
-                            CLASSES ({selectedEl.className ? selectedEl.className.split(/\s+/).filter(Boolean).length : 0}):
-                          </span>
-                          {selectedEl.className && (
-                            <button
-                              className="canvas__tool-btn"
-                              style={{ width: 18, height: 18, padding: 0 }}
-                              title="Sao chép toàn bộ classes"
-                              onClick={handleCopyClasses}
-                            >
-                              <Copy size={10} />
-                            </button>
-                          )}
-                        </div>
-
-                        {selectedEl.className ? (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                            {selectedEl.className.split(/\s+/).filter(Boolean).map((cls, idx) => (
-                              <span
-                                key={idx}
-                                style={{
-                                  padding: '2px 6px',
-                                  borderRadius: 4,
-                                  background: 'rgba(255, 255, 255, 0.06)',
-                                  border: '1px solid rgba(255, 255, 255, 0.1)',
-                                  fontSize: 10.5,
-                                  color: '#cbd5e1',
-                                  fontFamily: 'monospace',
-                                  lineHeight: 1.2,
-                                }}
-                              >
-                                .{cls}
-                              </span>
-                            ))}
-                          </div>
-                        ) : (
-                          <span style={{ fontSize: 10.5, color: '#64748b', fontStyle: 'italic' }}>
-                            Không có class CSS riêng
-                          </span>
-                        )}
-
-                        {/* D2-11 — State Switcher (Giả lập trạng thái tương tác) */}
-                        <div className="canvas__inspector-state-switcher">
-                          <div className="canvas__inspector-state-label">
-                            <span>Giả lập trạng thái:</span>
-                            {activePseudoState !== 'default' && (
-                              <span className="canvas__inspector-state-badge">
-                                Active: :{activePseudoState}
-                              </span>
-                            )}
-                          </div>
-                          <div className="canvas__inspector-state-btns">
-                            {PSEUDO_STATES.map((s) => (
-                              <button
-                                key={s.key}
-                                type="button"
-                                className={`canvas__inspector-state-btn ${activePseudoState === s.key ? 'is-active' : ''}`}
-                                title={s.title}
-                                onClick={() => handleTogglePseudoState(s.key)}
-                              >
-                                {s.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* 1. NỘI DUNG VĂN BẢN TRỰC TIẾP */}
-                      {selectedEl.isLeaf || !selectedEl.childrenCount ? (
-                        <div className="canvas__inspector-card">
-                          <div className="canvas__inspector-card-hd">
-                            <Type size={13} style={{ color: '#38bdf8' }} />
-                            <span>Nội dung chữ (Text Content)</span>
-                          </div>
-                          <div className="canvas__inspector-field">
-                            <input
-                              type="text"
-                              className="canvas__inspector-field-input"
-                              value={selectedEl.textSnippet}
-                              onFocus={() => {
-                                initialTextRef.current = selectedEl.textSnippet
-                              }}
-                              onChange={(e) => handleApplyLiveChange(undefined, e.target.value, { skipHistory: true })}
-                              onBlur={() => {
-                                if (selectedEl.textSnippet !== initialTextRef.current) {
-                                  editorBuffer.pushAction({
-                                    type: 'TEXT',
-                                    description: `Sửa chữ: "${selectedEl.textSnippet.slice(0, 20)}..."`,
-                                    target: {
-                                      tagName: selectedEl.tagName,
-                                      id: selectedEl.id,
-                                      className: selectedEl.className,
-                                      domPath: selectedEl.domPath,
-                                      uid: selectedEl.uid,
-                                      selector: selectedEl.selector,
-                                      textSnippet: selectedEl.textSnippet,
-                                    },
-                                    sourceLoc: sourceLoc
-                                      ? {
-                                        filePath: sourceLoc.filePath,
-                                        fullPath: sourceLoc.fullPath,
-                                        lineNumber: sourceLoc.lineNumber,
-                                      }
-                                      : undefined,
-                                    before: {
-                                      styles: { ...selectedEl.computedStyles },
-                                      text: initialTextRef.current,
-                                      rect: { ...selectedEl.rect },
-                                    },
-                                    after: {
-                                      styles: { ...selectedEl.computedStyles },
-                                      text: selectedEl.textSnippet,
-                                      rect: { ...selectedEl.rect },
-                                    },
-                                  })
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') (e.target as HTMLElement).blur()
-                              }}
-                              placeholder="Nhập nội dung chữ để đổi trực tiếp..."
-                            />
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="canvas__inspector-card" style={{ background: 'rgba(255, 255, 255, 0.02)' }}>
-                          <div className="canvas__inspector-card-hd">
-                            <Layers size={13} style={{ color: '#94a3b8' }} />
-                            <span>Khối bao bọc ({selectedEl.childrenCount} phần tử con)</span>
-                          </div>
-                          <p style={{ fontSize: 11, color: '#94a3b8', margin: 0, lineHeight: 1.45 }}>
-                            Đây là thẻ cha (Container chứa nhiều thẻ con như chữ, nút bấm, ảnh). Hãy nhấp chuột vào phần tử con cụ thể để chỉnh sửa chữ.
-                          </p>
-                        </div>
-                      )}
-
-                      {/* 2. BỐ CỤC (LAYOUT: FLEXBOX / GRID / BLOCK) */}
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <Layers size={13} style={{ color: '#a78bfa' }} />
-                          <span>Bố cục (Display Layout)</span>
-                        </div>
-
-                        <div className="canvas__btn-group">
-                          {['block', 'flex', 'grid', 'inline-block', 'inline'].map((d) => (
-                            <button
-                              key={d}
-                              className={`canvas__btn-group-item ${selectedEl.computedStyles.display === d ? 'active' : ''}`}
-                              onClick={() => handleApplyLiveChange({ display: d })}
-                            >
-                              {d}
-                            </button>
-                          ))}
-                        </div>
-
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-                          {/* Ma trận căn chỉnh 3×3: Align Items × Justify Content — luôn hiển thị */}
-                          <div>
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                              <span className="canvas__inspector-field-lbl">Căn chỉnh 3×3 (Align × Justify)</span>
-                              <span style={{ fontFamily: 'monospace', fontSize: 10, color: '#38bdf8' }}>
-                                {isFlexLayout || isGridLayout
-                                  ? `${matrixAlign} / ${matrixJustify}`
-                                  : `display: ${selectedEl.computedStyles.display || 'block'}`}
-                              </span>
-                            </div>
-                            <div className="canvas__align-matrix">
-                              {ALIGN_MATRIX_VALUES.map((alignValue) =>
-                                ALIGN_MATRIX_VALUES.map((justifyValue) => {
-                                  const active =
-                                    (isFlexLayout || isGridLayout) &&
-                                    matrixAlign === alignValue &&
-                                    matrixJustify === justifyValue
-                                  const row = alignValue === 'flex-start' ? 'flex-start' : alignValue === 'flex-end' ? 'flex-end' : 'center'
-                                  const column = justifyValue === 'flex-start' ? 'flex-start' : justifyValue === 'flex-end' ? 'flex-end' : 'center'
-                                  return (
-                                    <button
-                                      key={`${alignValue}-${justifyValue}`}
-                                      type="button"
-                                      className={`canvas__align-matrix-cell ${active ? 'active' : ''}`}
-                                      title={`align-items: ${alignValue} · justify-content: ${justifyValue}`}
-                                      aria-label={`Căn ${alignValue} theo trục phụ, ${justifyValue} theo trục chính`}
-                                      onClick={() => {
-                                        const styles: Record<string, string> = {
-                                          alignItems: alignValue,
-                                          justifyContent: justifyValue,
-                                        }
-                                        // Nếu phần tử chưa phải flex/grid, tự bật flex để ma trận có tác dụng.
-                                        if (!isFlexLayout && !isGridLayout) styles.display = 'flex'
-                                        handleApplyLiveChange(styles, undefined, {
-                                          description: `Căn chỉnh ${alignValue} / ${justifyValue}`,
-                                          actionType: 'STYLE',
-                                        })
-                                      }}
-                                    >
-                                      <span className="canvas__align-matrix-box" style={{ alignItems: row, justifyContent: column }}>
-                                        <span className="canvas__align-matrix-dot" />
-                                      </span>
-                                    </button>
-                                  )
-                                })
-                              )}
-                            </div>
-                            <div className="canvas__align-matrix-caption">
-                              Hàng: align-items · Cột: justify-content
-                            </div>
-                            {!(isFlexLayout || isGridLayout) && (
-                              <div className="canvas__align-matrix-hint">
-                                Phần tử đang là <b>{selectedEl.computedStyles.display || 'block'}</b>. Bấm một ô
-                                bất kỳ để tự chuyển sang <b>flex</b> và căn chỉnh các phần tử con.
-                              </div>
-                            )}
-                          </div>
-
-                          {(isFlexLayout || isGridLayout) && (
-                            <>
-                              {/* Align Items — giá trị mở rộng */}
-                              <div>
-                                <span className="canvas__inspector-field-lbl">Căn trục phụ (Align Items)</span>
-                                <div className="canvas__btn-group">
-                                  {[
-                                    { label: 'Đầu', val: 'flex-start' },
-                                    { label: 'Giữa', val: 'center' },
-                                    { label: 'Cuối', val: 'flex-end' },
-                                    { label: 'Giãn', val: 'stretch' },
-                                    { label: 'Baseline', val: 'baseline' },
-                                  ].map((item) => (
-                                    <button
-                                      key={item.val}
-                                      className={`canvas__btn-group-item ${selectedEl.computedStyles.alignItems === item.val ? 'active' : ''}`}
-                                      onClick={() => handleApplyLiveChange({ alignItems: item.val })}
-                                    >
-                                      {item.label}
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-
-                              {/* Justify Content — giá trị mở rộng */}
-                              <div>
-                                <span className="canvas__inspector-field-lbl">Căn trục chính (Justify Content)</span>
-                                <div className="canvas__btn-group">
-                                  {[
-                                    { label: 'Đầu', val: 'flex-start' },
-                                    { label: 'Giữa', val: 'center' },
-                                    { label: 'Cuối', val: 'flex-end' },
-                                    { label: 'Space between', val: 'space-between' },
-                                    { label: 'Space around', val: 'space-around' },
-                                    { label: 'Space evenly', val: 'space-evenly' },
-                                  ].map((item) => (
-                                    <button
-                                      key={item.val}
-                                      className={`canvas__btn-group-item ${selectedEl.computedStyles.justifyContent === item.val ? 'active' : ''}`}
-                                      onClick={() => handleApplyLiveChange({ justifyContent: item.val })}
-                                    >
-                                      {item.label}
-                                    </button>
-                                  ))}
-                                </div>
-                              </div>
-
-                              {/* Gap */}
-                              <div>
-                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                  <span className="canvas__inspector-field-lbl">Khoảng cách giữa các phần tử (Gap)</span>
-                                  <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#38bdf8' }}>
-                                    {selectedEl.computedStyles.gap || '0px'}
-                                  </span>
-                                </div>
-                                <div className="canvas__slider-row">
-                                  <input
-                                    type="range"
-                                    min="0"
-                                    max="48"
-                                    value={parseInt(selectedEl.computedStyles.gap) || 0}
-                                    onChange={(e) => handleApplyLiveChange({ gap: `${e.target.value}px` })}
-                                  />
-                                  <span className="canvas__slider-val">{selectedEl.computedStyles.gap || '0px'}</span>
-                                </div>
-                              </div>
-
-                              {/* Flex Direction */}
-                              {isFlexLayout && (
-                                <div>
-                                  <span className="canvas__inspector-field-lbl">Hướng sắp xếp (Direction)</span>
-                                  <div className="canvas__btn-group">
-                                    {[
-                                      { label: 'Ngang ➔', val: 'row', icon: ArrowRight },
-                                      { label: 'Dọc ⬇', val: 'column', icon: ArrowDown },
-                                      { label: 'Đảo ⬅', val: 'row-reverse', icon: ArrowLeft },
-                                      { label: 'Đảo ⬆', val: 'column-reverse', icon: ArrowUp },
-                                    ].map((item) => (
-                                      <button
-                                        key={item.val}
-                                        className={`canvas__btn-group-item ${selectedEl.computedStyles.flexDirection === item.val ? 'active' : ''}`}
-                                        onClick={() => handleApplyLiveChange({ flexDirection: item.val })}
-                                      >
-                                        {item.label}
-                                      </button>
-                                    ))}
-                                  </div>
-                                </div>
-                              )}
-
-                              {/* Flex Wrap */}
-                              {isFlexLayout && (
-                                <div>
-                                  <span className="canvas__inspector-field-lbl">Xuống dòng (Flex Wrap)</span>
-                                  <div className="canvas__btn-group">
-                                    {[
-                                      { label: 'Không (nowrap)', val: 'nowrap' },
-                                      { label: 'Tự xuống dòng (wrap)', val: 'wrap' },
-                                      { label: 'Đảo (wrap-reverse)', val: 'wrap-reverse' },
-                                    ].map((item) => (
-                                      <button
-                                        key={item.val}
-                                        className={`canvas__btn-group-item ${selectedEl.computedStyles.flexWrap === item.val ? 'active' : ''}`}
-                                        onClick={() => handleApplyLiveChange({ flexWrap: item.val })}
-                                      >
-                                        {item.label}
-                                      </button>
-                                    ))}
-                                  </div>
-                                </div>
-                              )}
-
-                              {/* Grid visual editor — chỉ hiện khi display: grid */}
-                              {isGridLayout && (
-                                <div className="canvas__grid-editor">
-                                  <div className="canvas__grid-editor-hd">
-                                    <span>Trình chỉnh Grid</span>
-                                    <span className="canvas__grid-editor-size">
-                                      {gridColCount} × {gridRowCount}
-                                    </span>
-                                  </div>
-
-                                  <div
-                                    className="canvas__grid-preview"
-                                    style={{
-                                      gridTemplateColumns: `repeat(${Math.min(gridColCount, GRID_MAX_TRACKS)}, 1fr)`,
-                                      gridTemplateRows: `repeat(${Math.min(gridRowCount, GRID_MAX_TRACKS)}, 1fr)`,
-                                    }}
-                                  >
-                                    {Array.from({ length: gridColCount * gridRowCount }).map((_, index) => (
-                                      <span key={index} className="canvas__grid-preview-cell" />
-                                    ))}
-                                  </div>
-
-                                  <div className="canvas__grid-steppers">
-                                    <div className="canvas__grid-stepper">
-                                      <span>Cột</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => setGridTracks('columns', gridColCount - 1)}
-                                        disabled={gridColCount <= 1}
-                                        aria-label="Giảm số cột"
-                                      >
-                                        −
-                                      </button>
-                                      <b>{gridColCount}</b>
-                                      <button
-                                        type="button"
-                                        onClick={() => setGridTracks('columns', gridColCount + 1)}
-                                        disabled={gridColCount >= GRID_MAX_TRACKS}
-                                        aria-label="Tăng số cột"
-                                      >
-                                        +
-                                      </button>
-                                    </div>
-                                    <div className="canvas__grid-stepper">
-                                      <span>Hàng</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => setGridTracks('rows', gridRowCount - 1)}
-                                        disabled={gridRowCount <= 1}
-                                        aria-label="Giảm số hàng"
-                                      >
-                                        −
-                                      </button>
-                                      <b>{gridRowCount}</b>
-                                      <button
-                                        type="button"
-                                        onClick={() => setGridTracks('rows', gridRowCount + 1)}
-                                        disabled={gridRowCount >= GRID_MAX_TRACKS}
-                                        aria-label="Tăng số hàng"
-                                      >
-                                        +
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  <GridTrackInput
-                                    label="grid-template-columns"
-                                    value={displayGridTracks(selectedEl.computedStyles.gridTemplateColumns, gridColCount)}
-                                    onApply={(value) =>
-                                      handleApplyLiveChange(
-                                        { gridTemplateColumns: value },
-                                        undefined,
-                                        { description: `grid-template-columns: ${value}`, actionType: 'STYLE' }
-                                      )
-                                    }
-                                  />
-                                  <GridTrackInput
-                                    label="grid-template-rows"
-                                    value={displayGridTracks(selectedEl.computedStyles.gridTemplateRows, gridRowCount)}
-                                    onApply={(value) =>
-                                      handleApplyLiveChange(
-                                        { gridTemplateRows: value },
-                                        undefined,
-                                        { description: `grid-template-rows: ${value}`, actionType: 'STYLE' }
-                                      )
-                                    }
-                                  />
-                                </div>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* 3. KHOẢNG CÁCH TRỰC QUAN WEBFLOW & DEVTOOLS BOX MODEL */}
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <Box size={13} style={{ color: '#f59e0b' }} />
-                          <span>Khoảng cách Box Model (Margin & Padding)</span>
-                        </div>
-
-                        {/* Sơ đồ lồng hộp tương tác trực tiếp 8 cạnh */}
-                        <div className="canvas__box-model">
-                          <div className="canvas__box-model-margin">
-                            <span className="canvas__box-model-label" style={{ color: '#f59e0b' }}>Margin</span>
-                            {/* Margin Top */}
-                            <input
-                              type="text"
-                              className="canvas__box-model-input canvas__box-model-pos-top"
-                              title="Lề trên (Margin Top)"
-                              value={selectedEl.computedStyles.marginTop || '0px'}
-                              onChange={(e) => {
-                                const raw = e.target.value.replace(/px/g, '').trim()
-                                const val = raw === 'auto' ? 'auto' : `${parseInt(raw) || 0}px`
-                                handleApplyLiveChange({ marginTop: val }, undefined, { description: `Margin Top: ${val}`, actionType: 'STYLE' })
-                              }}
-                            />
-                            {/* Margin Bottom */}
-                            <input
-                              type="text"
-                              className="canvas__box-model-input canvas__box-model-pos-bottom"
-                              title="Lề dưới (Margin Bottom)"
-                              value={selectedEl.computedStyles.marginBottom || '0px'}
-                              onChange={(e) => {
-                                const raw = e.target.value.replace(/px/g, '').trim()
-                                const val = raw === 'auto' ? 'auto' : `${parseInt(raw) || 0}px`
-                                handleApplyLiveChange({ marginBottom: val }, undefined, { description: `Margin Bottom: ${val}`, actionType: 'STYLE' })
-                              }}
-                            />
-                            {/* Margin Left */}
-                            <input
-                              type="text"
-                              className="canvas__box-model-input canvas__box-model-pos-left"
-                              title="Lề trái (Margin Left)"
-                              value={selectedEl.computedStyles.marginLeft || '0px'}
-                              onChange={(e) => {
-                                const raw = e.target.value.replace(/px/g, '').trim()
-                                const val = raw === 'auto' ? 'auto' : `${parseInt(raw) || 0}px`
-                                handleApplyLiveChange({ marginLeft: val }, undefined, { description: `Margin Left: ${val}`, actionType: 'STYLE' })
-                              }}
-                            />
-                            {/* Margin Right */}
-                            <input
-                              type="text"
-                              className="canvas__box-model-input canvas__box-model-pos-right"
-                              title="Lề phải (Margin Right)"
-                              value={selectedEl.computedStyles.marginRight || '0px'}
-                              onChange={(e) => {
-                                const raw = e.target.value.replace(/px/g, '').trim()
-                                const val = raw === 'auto' ? 'auto' : `${parseInt(raw) || 0}px`
-                                handleApplyLiveChange({ marginRight: val }, undefined, { description: `Margin Right: ${val}`, actionType: 'STYLE' })
-                              }}
-                            />
-
-                            {/* Khối lồng Padding trong */}
-                            <div className="canvas__box-model-padding">
-                              <span className="canvas__box-model-label" style={{ color: '#10b981' }}>Padding</span>
-                              {/* Padding Top */}
-                              <input
-                                type="text"
-                                className="canvas__box-model-input canvas__box-model-pos-top"
-                                title="Đệm trên (Padding Top)"
-                                value={selectedEl.computedStyles.paddingTop || '0px'}
-                                onChange={(e) => {
-                                  const raw = e.target.value.replace(/px/g, '').trim()
-                                  const val = `${parseInt(raw) || 0}px`
-                                  handleApplyLiveChange({ paddingTop: val }, undefined, { description: `Padding Top: ${val}`, actionType: 'STYLE' })
-                                }}
-                              />
-                              {/* Padding Bottom */}
-                              <input
-                                type="text"
-                                className="canvas__box-model-input canvas__box-model-pos-bottom"
-                                title="Đệm dưới (Padding Bottom)"
-                                value={selectedEl.computedStyles.paddingBottom || '0px'}
-                                onChange={(e) => {
-                                  const raw = e.target.value.replace(/px/g, '').trim()
-                                  const val = `${parseInt(raw) || 0}px`
-                                  handleApplyLiveChange({ paddingBottom: val }, undefined, { description: `Padding Bottom: ${val}`, actionType: 'STYLE' })
-                                }}
-                              />
-                              {/* Padding Left */}
-                              <input
-                                type="text"
-                                className="canvas__box-model-input canvas__box-model-pos-left"
-                                title="Đệm trái (Padding Left)"
-                                value={selectedEl.computedStyles.paddingLeft || '0px'}
-                                onChange={(e) => {
-                                  const raw = e.target.value.replace(/px/g, '').trim()
-                                  const val = `${parseInt(raw) || 0}px`
-                                  handleApplyLiveChange({ paddingLeft: val }, undefined, { description: `Padding Left: ${val}`, actionType: 'STYLE' })
-                                }}
-                              />
-                              {/* Padding Right */}
-                              <input
-                                type="text"
-                                className="canvas__box-model-input canvas__box-model-pos-right"
-                                title="Đệm phải (Padding Right)"
-                                value={selectedEl.computedStyles.paddingRight || '0px'}
-                                onChange={(e) => {
-                                  const raw = e.target.value.replace(/px/g, '').trim()
-                                  const val = `${parseInt(raw) || 0}px`
-                                  handleApplyLiveChange({ paddingRight: val }, undefined, { description: `Padding Right: ${val}`, actionType: 'STYLE' })
-                                }}
-                              />
-
-                              {/* Kích thước nội dung chính */}
-                              <div className="canvas__box-model-center" title="Kích thước thực tế">
-                                {selectedEl.computedStyles.width} × {selectedEl.computedStyles.height}
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Bộ điều khiển chi tiết Lề ngoài (Margin) */}
-                        <div className="canvas__spacing-group">
-                          <div className="canvas__spacing-hd">
-                            <span className="canvas__spacing-title" style={{ color: '#f59e0b' }}>
-                              Lề ngoài (Margin)
-                            </span>
-                            <div className="canvas__spacing-actions">
-                              <button
-                                className="canvas__btn-group-item"
-                                style={{ background: '#1c202d', borderRadius: 4, padding: '2px 6px', fontSize: 10 }}
-                                title="Căn giữa nội dung ngang"
-                                onClick={() => handleApplyLiveChange({ marginLeft: 'auto', marginRight: 'auto' }, undefined, { description: 'Margin: Auto Giữa', actionType: 'STYLE' })}
-                              >
-                                Auto
-                              </button>
-                              <button
-                                className="canvas__btn-group-item"
-                                style={{ background: '#1c202d', borderRadius: 4, padding: '2px 6px', fontSize: 10 }}
-                                onClick={() => handleApplyLiveChange({ marginTop: '0px', marginRight: '0px', marginBottom: '0px', marginLeft: '0px' }, undefined, { description: 'Xóa Margin', actionType: 'STYLE' })}
-                              >
-                                0px
-                              </button>
-                              <button
-                                className="canvas__btn-group-item"
-                                style={{ background: '#1c202d', borderRadius: 4, padding: '2px 6px', fontSize: 10 }}
-                                onClick={() => handleApplyLiveChange({ marginTop: '16px', marginRight: '16px', marginBottom: '16px', marginLeft: '16px' }, undefined, { description: 'Margin: 16px', actionType: 'STYLE' })}
-                              >
-                                16px
-                              </button>
-                            </div>
-                          </div>
-                          <div className="canvas__spacing-value" title={selectedEl.computedStyles.margin}>
-                            {selectedEl.computedStyles.margin}
-                          </div>
-
-                          <div className="canvas__box-model-4col">
-                            {/* Margin Top */}
-                            <div className="canvas__inspector-prop-card" style={{ padding: '4px 6px' }}>
-                              <span className="canvas__inspector-prop-lbl">Trên (T)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.marginTop) || 0
-                                    const next = Math.max(0, cur - 2)
-                                    handleApplyLiveChange({ marginTop: `${next}px` }, undefined, { description: `Margin Top: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '0 2px', height: 20, textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}
-                                  value={parseInt(selectedEl.computedStyles.marginTop) || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    handleApplyLiveChange({ marginTop: `${val}px` }, undefined, { description: `Margin Top: ${val}px`, actionType: 'STYLE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.marginTop) || 0
-                                    const next = cur + 2
-                                    handleApplyLiveChange({ marginTop: `${next}px` }, undefined, { description: `Margin Top: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Margin Right */}
-                            <div className="canvas__inspector-prop-card" style={{ padding: '4px 6px' }}>
-                              <span className="canvas__inspector-prop-lbl">Phải (R)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.marginRight) || 0
-                                    const next = Math.max(0, cur - 2)
-                                    handleApplyLiveChange({ marginRight: `${next}px` }, undefined, { description: `Margin Right: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '0 2px', height: 20, textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}
-                                  value={parseInt(selectedEl.computedStyles.marginRight) || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    handleApplyLiveChange({ marginRight: `${val}px` }, undefined, { description: `Margin Right: ${val}px`, actionType: 'STYLE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.marginRight) || 0
-                                    const next = cur + 2
-                                    handleApplyLiveChange({ marginRight: `${next}px` }, undefined, { description: `Margin Right: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Margin Bottom */}
-                            <div className="canvas__inspector-prop-card" style={{ padding: '4px 6px' }}>
-                              <span className="canvas__inspector-prop-lbl">Dưới (B)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.marginBottom) || 0
-                                    const next = Math.max(0, cur - 2)
-                                    handleApplyLiveChange({ marginBottom: `${next}px` }, undefined, { description: `Margin Bottom: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '0 2px', height: 20, textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}
-                                  value={parseInt(selectedEl.computedStyles.marginBottom) || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    handleApplyLiveChange({ marginBottom: `${val}px` }, undefined, { description: `Margin Bottom: ${val}px`, actionType: 'STYLE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.marginBottom) || 0
-                                    const next = cur + 2
-                                    handleApplyLiveChange({ marginBottom: `${next}px` }, undefined, { description: `Margin Bottom: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Margin Left */}
-                            <div className="canvas__inspector-prop-card" style={{ padding: '4px 6px' }}>
-                              <span className="canvas__inspector-prop-lbl">Trái (L)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.marginLeft) || 0
-                                    const next = Math.max(0, cur - 2)
-                                    handleApplyLiveChange({ marginLeft: `${next}px` }, undefined, { description: `Margin Left: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '0 2px', height: 20, textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}
-                                  value={parseInt(selectedEl.computedStyles.marginLeft) || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    handleApplyLiveChange({ marginLeft: `${val}px` }, undefined, { description: `Margin Left: ${val}px`, actionType: 'STYLE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.marginLeft) || 0
-                                    const next = cur + 2
-                                    handleApplyLiveChange({ marginLeft: `${next}px` }, undefined, { description: `Margin Left: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Bộ điều khiển chi tiết Đệm trong (Padding) */}
-                        <div className="canvas__spacing-group">
-                          <div className="canvas__spacing-hd">
-                            <span className="canvas__spacing-title" style={{ color: '#10b981' }}>
-                              Đệm trong (Padding)
-                            </span>
-                            <div className="canvas__spacing-actions">
-                              <button
-                                className="canvas__btn-group-item"
-                                style={{ background: '#1c202d', borderRadius: 4, padding: '2px 6px', fontSize: 10 }}
-                                title="Đệm tiêu chuẩn cho nút bấm"
-                                onClick={() => handleApplyLiveChange({ paddingTop: '8px', paddingBottom: '8px', paddingLeft: '16px', paddingRight: '16px' }, undefined, { description: 'Padding: Nút (8x16)', actionType: 'STYLE' })}
-                              >
-                                Nút
-                              </button>
-                              <button
-                                className="canvas__btn-group-item"
-                                style={{ background: '#1c202d', borderRadius: 4, padding: '2px 6px', fontSize: 10 }}
-                                title="Đệm tiêu chuẩn cho Thẻ Card"
-                                onClick={() => handleApplyLiveChange({ paddingTop: '16px', paddingBottom: '16px', paddingLeft: '24px', paddingRight: '24px' }, undefined, { description: 'Padding: Card (16x24)', actionType: 'STYLE' })}
-                              >
-                                Card
-                              </button>
-                              <button
-                                className="canvas__btn-group-item"
-                                style={{ background: '#1c202d', borderRadius: 4, padding: '2px 6px', fontSize: 10 }}
-                                onClick={() => handleApplyLiveChange({ paddingTop: '0px', paddingBottom: '0px', paddingLeft: '0px', paddingRight: '0px' }, undefined, { description: 'Xóa Padding', actionType: 'STYLE' })}
-                              >
-                                0px
-                              </button>
-                            </div>
-                          </div>
-                          <div className="canvas__spacing-value" title={selectedEl.computedStyles.padding}>
-                            {selectedEl.computedStyles.padding}
-                          </div>
-
-                          <div className="canvas__box-model-4col">
-                            {/* Padding Top */}
-                            <div className="canvas__inspector-prop-card" style={{ padding: '4px 6px' }}>
-                              <span className="canvas__inspector-prop-lbl">Trên (T)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.paddingTop) || 0
-                                    const next = Math.max(0, cur - 2)
-                                    handleApplyLiveChange({ paddingTop: `${next}px` }, undefined, { description: `Padding Top: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '0 2px', height: 20, textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}
-                                  value={parseInt(selectedEl.computedStyles.paddingTop) || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    handleApplyLiveChange({ paddingTop: `${val}px` }, undefined, { description: `Padding Top: ${val}px`, actionType: 'STYLE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.paddingTop) || 0
-                                    const next = cur + 2
-                                    handleApplyLiveChange({ paddingTop: `${next}px` }, undefined, { description: `Padding Top: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Padding Right */}
-                            <div className="canvas__inspector-prop-card" style={{ padding: '4px 6px' }}>
-                              <span className="canvas__inspector-prop-lbl">Phải (R)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.paddingRight) || 0
-                                    const next = Math.max(0, cur - 2)
-                                    handleApplyLiveChange({ paddingRight: `${next}px` }, undefined, { description: `Padding Right: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '0 2px', height: 20, textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}
-                                  value={parseInt(selectedEl.computedStyles.paddingRight) || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    handleApplyLiveChange({ paddingRight: `${val}px` }, undefined, { description: `Padding Right: ${val}px`, actionType: 'STYLE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.paddingRight) || 0
-                                    const next = cur + 2
-                                    handleApplyLiveChange({ paddingRight: `${next}px` }, undefined, { description: `Padding Right: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Padding Bottom */}
-                            <div className="canvas__inspector-prop-card" style={{ padding: '4px 6px' }}>
-                              <span className="canvas__inspector-prop-lbl">Dưới (B)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.paddingBottom) || 0
-                                    const next = Math.max(0, cur - 2)
-                                    handleApplyLiveChange({ paddingBottom: `${next}px` }, undefined, { description: `Padding Bottom: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '0 2px', height: 20, textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}
-                                  value={parseInt(selectedEl.computedStyles.paddingBottom) || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    handleApplyLiveChange({ paddingBottom: `${val}px` }, undefined, { description: `Padding Bottom: ${val}px`, actionType: 'STYLE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.paddingBottom) || 0
-                                    const next = cur + 2
-                                    handleApplyLiveChange({ paddingBottom: `${next}px` }, undefined, { description: `Padding Bottom: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Padding Left */}
-                            <div className="canvas__inspector-prop-card" style={{ padding: '4px 6px' }}>
-                              <span className="canvas__inspector-prop-lbl">Trái (L)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.paddingLeft) || 0
-                                    const next = Math.max(0, cur - 2)
-                                    handleApplyLiveChange({ paddingLeft: `${next}px` }, undefined, { description: `Padding Left: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '0 2px', height: 20, textAlign: 'center', fontFamily: 'monospace', fontSize: 10 }}
-                                  value={parseInt(selectedEl.computedStyles.paddingLeft) || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    handleApplyLiveChange({ paddingLeft: `${val}px` }, undefined, { description: `Padding Left: ${val}px`, actionType: 'STYLE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 18, height: 18, fontSize: 11 }}
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.paddingLeft) || 0
-                                    const next = cur + 2
-                                    handleApplyLiveChange({ paddingLeft: `${next}px` }, undefined, { description: `Padding Left: ${next}px`, actionType: 'STYLE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* 4. VỊ TRÍ & KÍCH THƯỚC (WINFORMS LOCATION & SIZE) */}
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <Compass size={13} style={{ color: '#06b6d4' }} />
-                          <span>Vị trí & Kích thước (Location & Size)</span>
-                          {((parseInt(selectedEl.computedStyles.left || '0') !== 0) || (parseInt(selectedEl.computedStyles.top || '0') !== 0)) && (
-                            <button
-                              type="button"
-                              onClick={handleResetElementPosition}
-                              className="canvas__tool-btn"
-                              style={{ marginLeft: 'auto', fontSize: 10.5, height: 20, padding: '0 6px', color: '#f59e0b', gap: 3 }}
-                              title="Xóa tọa độ kéo lệch, đưa phần tử về đúng vị trí tự nhiên trong khung cha"
-                            >
-                              <RotateCcw size={10} />
-                              <span>Reset vị trí</span>
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Nhóm 1: Vị trí tọa độ (Location: X, Y) */}
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                          <span className="canvas__inspector-field-lbl" style={{ color: '#38bdf8', fontWeight: 600 }}>
-                            Vị trí tọa độ (Location: X, Y)
-                          </span>
-                          <div className="canvas__inspector-grid">
-                            {/* Tọa độ X (Left) */}
-                            <div className="canvas__inspector-prop-card">
-                              <span className="canvas__inspector-prop-lbl">Tọa độ X (Left)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="Giảm X (-5px)"
-                                  onClick={() => {
-                                    const curX = parseInt(selectedEl.computedStyles.left || '0') || 0
-                                    const nextX = curX - 5
-                                    const curPos = selectedEl.computedStyles.position
-                                    const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                    handleApplyLiveChange(
-                                      {
-                                        position: targetPos,
-                                        left: `${nextX}px`,
-                                      },
-                                      undefined,
-                                      { description: `Dịch X: ${nextX}px`, actionType: 'MOVE' }
-                                    )
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '2px 6px', height: 24, textAlign: 'center', fontFamily: 'monospace' }}
-                                  value={parseInt(selectedEl.computedStyles.left || '0') || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    const curPos = selectedEl.computedStyles.position
-                                    const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                    handleApplyLiveChange(
-                                      {
-                                        position: targetPos,
-                                        left: `${val}px`,
-                                      },
-                                      undefined,
-                                      { description: `Tọa độ X: ${val}px`, actionType: 'MOVE' }
-                                    )
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="Tăng X (+5px)"
-                                  onClick={() => {
-                                    const curX = parseInt(selectedEl.computedStyles.left || '0') || 0
-                                    const nextX = curX + 5
-                                    const curPos = selectedEl.computedStyles.position
-                                    const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                    handleApplyLiveChange(
-                                      {
-                                        position: targetPos,
-                                        left: `${nextX}px`,
-                                      },
-                                      undefined,
-                                      { description: `Dịch X: ${nextX}px`, actionType: 'MOVE' }
-                                    )
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Tọa độ Y (Top) */}
-                            <div className="canvas__inspector-prop-card">
-                              <span className="canvas__inspector-prop-lbl">Tọa độ Y (Top)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="Giảm Y (-5px)"
-                                  onClick={() => {
-                                    const curY = parseInt(selectedEl.computedStyles.top || '0') || 0
-                                    const nextY = curY - 5
-                                    const curPos = selectedEl.computedStyles.position
-                                    const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                    handleApplyLiveChange(
-                                      {
-                                        position: targetPos,
-                                        top: `${nextY}px`,
-                                      },
-                                      undefined,
-                                      { description: `Dịch Y: ${nextY}px`, actionType: 'MOVE' }
-                                    )
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '2px 6px', height: 24, textAlign: 'center', fontFamily: 'monospace' }}
-                                  value={parseInt(selectedEl.computedStyles.top || '0') || 0}
-                                  onChange={(e) => {
-                                    const val = parseInt(e.target.value) || 0
-                                    const curPos = selectedEl.computedStyles.position
-                                    const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                    handleApplyLiveChange(
-                                      {
-                                        position: targetPos,
-                                        top: `${val}px`,
-                                      },
-                                      undefined,
-                                      { description: `Tọa độ Y: ${val}px`, actionType: 'MOVE' }
-                                    )
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="Tăng Y (+5px)"
-                                  onClick={() => {
-                                    const curY = parseInt(selectedEl.computedStyles.top || '0') || 0
-                                    const nextY = curY + 5
-                                    const curPos = selectedEl.computedStyles.position
-                                    const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                    handleApplyLiveChange(
-                                      {
-                                        position: targetPos,
-                                        top: `${nextY}px`,
-                                      },
-                                      undefined,
-                                      { description: `Dịch Y: ${nextY}px`, actionType: 'MOVE' }
-                                    )
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Preset vị trí */}
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            <button
-                              className="canvas__btn-group-item"
-                              style={{ background: '#1c202d', borderRadius: 4, padding: '3px 8px', fontSize: 10.5 }}
-                              onClick={() => {
-                                const curPos = selectedEl.computedStyles.position
-                                const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                handleApplyLiveChange({ position: targetPos, left: '0px' }, undefined, { description: 'Đặt X = 0', actionType: 'MOVE' })
-                              }}
-                            >
-                              X: 0
-                            </button>
-                            <button
-                              className="canvas__btn-group-item"
-                              style={{ background: '#1c202d', borderRadius: 4, padding: '3px 8px', fontSize: 10.5 }}
-                              onClick={() => {
-                                const curPos = selectedEl.computedStyles.position
-                                const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                handleApplyLiveChange({ position: targetPos, top: '0px' }, undefined, { description: 'Đặt Y = 0', actionType: 'MOVE' })
-                              }}
-                            >
-                              Y: 0
-                            </button>
-                            <button
-                              className="canvas__btn-group-item"
-                              style={{ background: '#1c202d', borderRadius: 4, padding: '3px 8px', fontSize: 10.5 }}
-                              onClick={() => {
-                                const curPos = selectedEl.computedStyles.position
-                                const targetPos = curPos === 'absolute' || curPos === 'fixed' ? curPos : 'relative'
-                                handleApplyLiveChange({ position: targetPos, left: '0px', top: '0px' }, undefined, { description: 'Về gốc (0, 0)', actionType: 'MOVE' })
-                              }}
-                            >
-                              Về gốc (0, 0)
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Nhóm 2: Kích thước (Size: Width, Height) */}
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
-                          <span className="canvas__inspector-field-lbl" style={{ color: '#06b6d4', fontWeight: 600 }}>
-                            Kích thước (Size: Width, Height)
-                          </span>
-                          <div className="canvas__inspector-grid">
-                            {/* Chiều rộng (Width) */}
-                            <div className="canvas__inspector-prop-card">
-                              <span className="canvas__inspector-prop-lbl">Chiều rộng (W)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="Thu hẹp (-10px)"
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.width) || Math.round(selectedEl.rect.width) || 50
-                                    const nextW = Math.max(10, cur - 10)
-                                    handleApplyLiveChange({ width: `${nextW}px` }, undefined, { description: `Rộng: ${nextW}px`, actionType: 'RESIZE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '2px 6px', height: 24, textAlign: 'center', fontFamily: 'monospace' }}
-                                  value={parseInt(selectedEl.computedStyles.width) || Math.round(selectedEl.rect.width) || 0}
-                                  onChange={(e) => {
-                                    const val = Math.max(10, parseInt(e.target.value) || 10)
-                                    handleApplyLiveChange({ width: `${val}px` }, undefined, { description: `Rộng: ${val}px`, actionType: 'RESIZE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="Mở rộng (+10px)"
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.width) || Math.round(selectedEl.rect.width) || 50
-                                    const nextW = cur + 10
-                                    handleApplyLiveChange({ width: `${nextW}px` }, undefined, { description: `Rộng: ${nextW}px`, actionType: 'RESIZE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Chiều cao (Height) */}
-                            <div className="canvas__inspector-prop-card">
-                              <span className="canvas__inspector-prop-lbl">Chiều cao (H)</span>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="Giảm cao (-10px)"
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.height) || Math.round(selectedEl.rect.height) || 30
-                                    const nextH = Math.max(10, cur - 10)
-                                    handleApplyLiveChange({ height: `${nextH}px` }, undefined, { description: `Cao: ${nextH}px`, actionType: 'RESIZE' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <input
-                                  type="number"
-                                  className="canvas__inspector-field-input"
-                                  style={{ padding: '2px 6px', height: 24, textAlign: 'center', fontFamily: 'monospace' }}
-                                  value={parseInt(selectedEl.computedStyles.height) || Math.round(selectedEl.rect.height) || 0}
-                                  onChange={(e) => {
-                                    const val = Math.max(10, parseInt(e.target.value) || 10)
-                                    handleApplyLiveChange({ height: `${val}px` }, undefined, { description: `Cao: ${val}px`, actionType: 'RESIZE' })
-                                  }}
-                                />
-                                <button
-                                  className="canvas__tool-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="Tăng cao (+10px)"
-                                  onClick={() => {
-                                    const cur = parseInt(selectedEl.computedStyles.height) || Math.round(selectedEl.rect.height) || 30
-                                    const nextH = cur + 10
-                                    handleApplyLiveChange({ height: `${nextH}px` }, undefined, { description: `Cao: ${nextH}px`, actionType: 'RESIZE' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Preset kích thước */}
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            <button
-                              className="canvas__btn-group-item"
-                              style={{ background: '#1c202d', borderRadius: 4, padding: '3px 8px', fontSize: 10.5 }}
-                              onClick={() => handleApplyLiveChange({ width: 'auto' }, undefined, { description: 'Rộng: Auto', actionType: 'RESIZE' })}
-                            >
-                              Auto W
-                            </button>
-                            <button
-                              className="canvas__btn-group-item"
-                              style={{ background: '#1c202d', borderRadius: 4, padding: '3px 8px', fontSize: 10.5 }}
-                              onClick={() => handleApplyLiveChange({ width: '100%' }, undefined, { description: 'Rộng: 100%', actionType: 'RESIZE' })}
-                            >
-                              100% W
-                            </button>
-                            <button
-                              className="canvas__btn-group-item"
-                              style={{ background: '#1c202d', borderRadius: 4, padding: '3px 8px', fontSize: 10.5 }}
-                              onClick={() => handleApplyLiveChange({ height: 'auto' }, undefined, { description: 'Cao: Auto', actionType: 'RESIZE' })}
-                            >
-                              Auto H
-                            </button>
-                            <button
-                              className="canvas__btn-group-item"
-                              style={{ background: '#1c202d', borderRadius: 4, padding: '3px 8px', fontSize: 10.5 }}
-                              onClick={() => handleApplyLiveChange({ width: '100%', height: '100%' }, undefined, { description: 'Fill 100%', actionType: 'RESIZE' })}
-                            >
-                              Fill
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* 5. PHÔNG CHỮ & KIỂU DÁNG (TYPOGRAPHY) */}
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <SlidersHorizontal size={13} style={{ color: '#10b981' }} />
-                          <span>Phông chữ & Kiểu dáng (Typography)</span>
-                        </div>
-
-                        {/* Cỡ chữ */}
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                          <span className="canvas__inspector-field-lbl">Cỡ chữ (Font size)</span>
-                          <div className="canvas__inspector-stepper">
-                            <button
-                              onClick={() => {
-                                const curr = parseInt(selectedEl.computedStyles.fontSize) || 16
-                                handleApplyLiveChange({ fontSize: Math.max(10, curr - 2) + 'px' })
-                              }}
-                            >
-                              -
-                            </button>
-                            <span className="canvas__inspector-stepper-val">
-                              {selectedEl.computedStyles.fontSize}
-                            </span>
-                            <button
-                              onClick={() => {
-                                const curr = parseInt(selectedEl.computedStyles.fontSize) || 16
-                                handleApplyLiveChange({ fontSize: Math.min(72, curr + 2) + 'px' })
-                              }}
-                            >
-                              +
-                            </button>
-                          </div>
-                        </div>
-
-                        {/* Độ đậm */}
-                        <div className="canvas__inspector-field">
-                          <span className="canvas__inspector-field-lbl">
-                            Độ đậm (Font weight: {selectedEl.computedStyles.fontWeight})
-                          </span>
-                          <div className="canvas__btn-group">
-                            {[
-                              { label: 'Nhẹ', val: '300' },
-                              { label: 'Thường', val: '400' },
-                              { label: 'Vừa', val: '500' },
-                              { label: 'Đậm', val: '600' },
-                              { label: 'Rất đậm', val: '700' },
-                            ].map((w) => (
-                              <button
-                                key={w.val}
-                                className={`canvas__btn-group-item ${selectedEl.computedStyles.fontWeight === w.val ? 'active' : ''}`}
-                                onClick={() => handleApplyLiveChange({ fontWeight: w.val })}
-                              >
-                                {w.label}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Căn lề chữ */}
-                        <div className="canvas__inspector-field">
-                          <span className="canvas__inspector-field-lbl">Căn lề chữ (Text Align)</span>
-                          <div className="canvas__btn-group">
-                            {[
-                              { label: 'Trái', val: 'left', icon: AlignLeft },
-                              { label: 'Giữa', val: 'center', icon: AlignCenter },
-                              { label: 'Phải', val: 'right', icon: AlignRight },
-                              { label: 'Đều', val: 'justify', icon: AlignJustify },
-                            ].map((item) => (
-                              <button
-                                key={item.val}
-                                className={`canvas__btn-group-item ${selectedEl.computedStyles.textAlign === item.val ? 'active' : ''}`}
-                                onClick={() => handleApplyLiveChange({ textAlign: item.val })}
-                                title={`Căn ${item.label}`}
-                              >
-                                <item.icon size={13} style={{ margin: '0 auto' }} />
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Trang trí & Viết hoa */}
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                          <div>
-                            <span className="canvas__inspector-field-lbl">Kiểu chữ</span>
-                            <div className="canvas__btn-group">
-                              <button
-                                className={`canvas__btn-group-item ${selectedEl.computedStyles.textDecoration === 'none' ? 'active' : ''}`}
-                                onClick={() => handleApplyLiveChange({ textDecoration: 'none' })}
-                              >
-                                None
-                              </button>
-                              <button
-                                className={`canvas__btn-group-item ${selectedEl.computedStyles.textDecoration.includes('underline') ? 'active' : ''}`}
-                                onClick={() => handleApplyLiveChange({ textDecoration: 'underline' })}
-                              >
-                                <UnderlineIcon size={12} style={{ margin: '0 auto' }} />
-                              </button>
-                              <button
-                                className={`canvas__btn-group-item ${selectedEl.computedStyles.textDecoration.includes('line-through') ? 'active' : ''}`}
-                                onClick={() => handleApplyLiveChange({ textDecoration: 'line-through' })}
-                              >
-                                <StrikethroughIcon size={12} style={{ margin: '0 auto' }} />
-                              </button>
-                            </div>
-                          </div>
-
-                          <div>
-                            <span className="canvas__inspector-field-lbl">Chữ hoa/thường</span>
-                            <div className="canvas__btn-group">
-                              {[
-                                { label: 'Aa', val: 'none' },
-                                { label: 'AA', val: 'uppercase' },
-                                { label: 'aa', val: 'lowercase' },
-                              ].map((item) => (
-                                <button
-                                  key={item.val}
-                                  className={`canvas__btn-group-item ${selectedEl.computedStyles.textTransform === item.val ? 'active' : ''}`}
-                                  onClick={() => handleApplyLiveChange({ textTransform: item.val })}
-                                >
-                                  {item.label}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Màu chữ */}
-                        <div className="canvas__inspector-field" style={{ marginTop: 6 }}>
-                          <span className="canvas__inspector-field-lbl">Màu chữ (Text Color)</span>
-                          <div className="canvas__inspector-color-row">
-                            <input
-                              type="color"
-                              value={selectedEl.computedStyles.color.startsWith('#') ? selectedEl.computedStyles.color : '#ffffff'}
-                              onChange={(e) => handleApplyLiveChange({ color: e.target.value })}
-                            />
-                            <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#ffffff' }}>
-                              {selectedEl.computedStyles.color}
-                            </span>
-                            <button
-                              type="button"
-                              className="canvas__inspector-pipette-btn"
-                              title="Hút màu trực tiếp từ màn hình vào Màu chữ (E)"
-                              onClick={() => handlePickColor('color')}
-                            >
-                              <Pipette size={11} />
-                            </button>
-                          </div>
-                          <div className="canvas__swatch-row">
-                            {COLOR_SWATCHES.map((hex) => (
-                              <button
-                                key={hex}
-                                className="canvas__swatch-btn"
-                                style={{ background: hex }}
-                                onClick={() => handleApplyLiveChange({ color: hex })}
-                              />
-                            ))}
-                          </div>
-                          {projectTokens?.colors && projectTokens.colors.length > 0 && (
-                            <div style={{ marginTop: 6 }}>
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 3 }}>
-                                <span style={{ fontSize: 10, color: '#94a3b8' }}>Màu Theme (Design Tokens):</span>
-                                <button
-                                  style={{ background: 'none', border: 'none', color: '#38bdf8', fontSize: 10, cursor: 'pointer' }}
-                                  onClick={() => setIsTokensDialogOpen(true)}
-                                >
-                                  Quản lý Tokens
-                                </button>
-                              </div>
-                              <div className="canvas__swatch-row">
-                                {projectTokens.colors.slice(0, 10).map((c) => (
-                                  <button
-                                    key={c.id}
-                                    className="canvas__swatch-btn"
-                                    style={{ background: c.value }}
-                                    title={`${c.name} (${c.value})`}
-                                    onClick={() => handleApplyLiveChange({ color: c.value })}
-                                  />
-                                ))}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* 6. MÀU NỀN & GRADIENT & ĐỘ MỜ */}
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <Palette size={13} style={{ color: '#ec4899' }} />
-                          <span>Màu nền & Gradient & Hiệu ứng</span>
-                        </div>
-
-                        <div className="canvas__inspector-field">
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <span className="canvas__inspector-field-lbl">Màu nền (Background Color)</span>
-                            <button
-                              style={{ background: 'transparent', border: 'none', color: '#38bdf8', fontSize: 10, cursor: 'pointer' }}
-                              onClick={() => handleApplyLiveChange({ backgroundColor: 'transparent', backgroundImage: 'none' })}
-                            >
-                              Trong suốt
-                            </button>
-                          </div>
-                          <div className="canvas__inspector-color-row">
-                            <input
-                              type="color"
-                              value={selectedEl.computedStyles.backgroundColor.startsWith('#') ? selectedEl.computedStyles.backgroundColor : '#1e293b'}
-                              onChange={(e) => handleApplyLiveChange({ backgroundColor: e.target.value, backgroundImage: 'none' })}
-                            />
-                            <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#ffffff' }}>
-                              {selectedEl.computedStyles.backgroundColor || 'transparent'}
-                            </span>
-                            <button
-                              type="button"
-                              className="canvas__inspector-pipette-btn"
-                              title="Hút màu trực tiếp từ màn hình vào Màu nền (E)"
-                              onClick={() => handlePickColor('backgroundColor')}
-                            >
-                              <Pipette size={11} />
-                            </button>
-                          </div>
-                          <div className="canvas__swatch-row">
-                            {COLOR_SWATCHES.map((hex) => (
-                              <button
-                                key={hex}
-                                className="canvas__swatch-btn"
-                                style={{ background: hex }}
-                                onClick={() => handleApplyLiveChange({ backgroundColor: hex, backgroundImage: 'none' })}
-                              />
-                            ))}
-                          </div>
-                          {projectTokens?.colors && projectTokens.colors.length > 0 && (
-                            <div style={{ marginTop: 6 }}>
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 3 }}>
-                                <span style={{ fontSize: 10, color: '#94a3b8' }}>Màu Theme (Design Tokens):</span>
-                                <button
-                                  style={{ background: 'none', border: 'none', color: '#38bdf8', fontSize: 10, cursor: 'pointer' }}
-                                  onClick={() => setIsTokensDialogOpen(true)}
-                                >
-                                  Quản lý Tokens
-                                </button>
-                              </div>
-                              <div className="canvas__swatch-row">
-                                {projectTokens.colors.slice(0, 10).map((c) => (
-                                  <button
-                                    key={c.id}
-                                    className="canvas__swatch-btn"
-                                    style={{ background: c.value }}
-                                    title={`${c.name} (${c.value})`}
-                                    onClick={() => handleApplyLiveChange({ backgroundColor: c.value, backgroundImage: 'none' })}
-                                  />
-                                ))}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Preset Gradients */}
-                        <div className="canvas__inspector-field">
-                          <span className="canvas__inspector-field-lbl">Dải màu Gradient sẵn có</span>
-                          <div className="canvas__gradient-row">
-                            {GRADIENT_PRESETS.map((g) => (
-                              <button
-                                key={g.name}
-                                className="canvas__gradient-btn"
-                                style={{ background: g.val }}
-                                onClick={() => handleApplyLiveChange({ backgroundImage: g.val })}
-                              >
-                                {g.name}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Độ trong suốt (Opacity) */}
-                        <div className="canvas__inspector-field">
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <span className="canvas__inspector-field-lbl">Độ trong suốt (Opacity)</span>
-                            <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#38bdf8' }}>
-                              {Math.round((parseFloat(selectedEl.computedStyles.opacity) || 1) * 100)}%
-                            </span>
-                          </div>
-                          <div className="canvas__slider-row">
-                            <input
-                              type="range"
-                              min="0"
-                              max="100"
-                              value={Math.round((parseFloat(selectedEl.computedStyles.opacity) || 1) * 100)}
-                              onChange={(e) => handleApplyLiveChange({ opacity: `${parseInt(e.target.value) / 100}` })}
-                            />
-                            <span className="canvas__slider-val">
-                              {Math.round((parseFloat(selectedEl.computedStyles.opacity) || 1) * 100)}%
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* 7. ĐƯỜNG VIỀN & BO GÓC (BORDERS & RADIUS) */}
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <Square size={13} style={{ color: '#eab308' }} />
-                          <span>Đường viền & Bo góc (Borders & Radius)</span>
-                        </div>
-
-                        {/* Kiểu viền */}
-                        <div className="canvas__inspector-field">
-                          <span className="canvas__inspector-field-lbl">Kiểu viền (Border Style)</span>
-                          <div className="canvas__btn-group">
-                            {['none', 'solid', 'dashed', 'dotted'].map((s) => (
-                              <button
-                                key={s}
-                                className={`canvas__btn-group-item ${selectedEl.computedStyles.borderStyle === s ? 'active' : ''}`}
-                                onClick={() => handleApplyLiveChange({ borderStyle: s })}
-                              >
-                                {s}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {selectedEl.computedStyles.borderStyle !== 'none' && (
-                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, marginTop: 4 }}>
-                            <div>
-                              <span className="canvas__inspector-field-lbl">Độ dày viền</span>
-                              <div className="canvas__inspector-stepper">
-                                <button
-                                  onClick={() => {
-                                    const curr = parseInt(selectedEl.computedStyles.borderWidth) || 0
-                                    handleApplyLiveChange({ borderWidth: Math.max(0, curr - 1) + 'px' })
-                                  }}
-                                >
-                                  -
-                                </button>
-                                <span className="canvas__inspector-stepper-val">
-                                  {selectedEl.computedStyles.borderWidth}
-                                </span>
-                                <button
-                                  onClick={() => {
-                                    const curr = parseInt(selectedEl.computedStyles.borderWidth) || 0
-                                    handleApplyLiveChange({ borderWidth: Math.min(12, curr + 1) + 'px' })
-                                  }}
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-
-                            <div>
-                              <span className="canvas__inspector-field-lbl">Màu viền</span>
-                              <div className="canvas__inspector-color-row">
-                                <input
-                                  type="color"
-                                  value={selectedEl.computedStyles.borderColor.startsWith('#') ? selectedEl.computedStyles.borderColor : '#6d5df5'}
-                                  onChange={(e) => handleApplyLiveChange({ borderColor: e.target.value })}
-                                />
-                                <span style={{ fontFamily: 'monospace', fontSize: 10, color: '#ffffff' }}>
-                                  {selectedEl.computedStyles.borderColor || '#6d5df5'}
-                                </span>
-                                <button
-                                  type="button"
-                                  className="canvas__inspector-pipette-btn"
-                                  title="Hút màu trực tiếp từ màn hình vào Màu viền (E)"
-                                  onClick={() => handlePickColor('borderColor')}
-                                >
-                                  <Pipette size={11} />
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Bo góc (Radius) */}
-                        <div style={{ marginTop: 8 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <span className="canvas__inspector-field-lbl">Bo góc (Border radius)</span>
-                            <span style={{ fontFamily: 'monospace', fontSize: 11, color: '#38bdf8' }}>
-                              {selectedEl.computedStyles.borderRadius}
-                            </span>
-                          </div>
-                          <div className="canvas__slider-row">
-                            <input
-                              type="range"
-                              min="0"
-                              max="50"
-                              value={parseInt(selectedEl.computedStyles.borderRadius) || 0}
-                              onChange={(e) => handleApplyLiveChange({ borderRadius: `${e.target.value}px` })}
-                            />
-                            <span className="canvas__slider-val">{selectedEl.computedStyles.borderRadius}</span>
-                          </div>
-                          <div style={{ display: 'flex', gap: 4, marginTop: 4 }}>
-                            {['0px', '4px', '8px', '16px', '9999px'].map((r) => (
-                              <button
-                                key={r}
-                                className="canvas__btn-group-item"
-                                style={{ background: '#1c202d', borderRadius: 4, padding: '3px 6px', fontSize: 10 }}
-                                onClick={() => handleApplyLiveChange({ borderRadius: r })}
-                              >
-                                {r === '9999px' ? 'Tròn' : r}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* 8. ĐỔ BÓNG (BOX SHADOW) */}
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <Sparkles size={13} style={{ color: '#a855f7' }} />
-                          <span>Đổ bóng (Box Shadow)</span>
-                        </div>
-                        <div className="canvas__shadow-grid">
-                          {SHADOW_PRESETS.map((sh) => (
-                            <button
-                              key={sh.label}
-                              className={`canvas__shadow-card ${selectedEl.computedStyles.boxShadow === sh.val ? 'active' : ''}`}
-                              onClick={() => handleApplyLiveChange({ boxShadow: sh.val })}
-                            >
-                              {sh.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* 9. CON TRỎ CHUỘT & TƯƠNG TÁC (CURSOR) */}
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <MousePointer2 size={13} style={{ color: '#06b6d4' }} />
-                          <span>Con trỏ chuột & Tương tác (Cursor)</span>
-                        </div>
-                        <div className="canvas__btn-group">
-                          {[
-                            { label: 'Mặc định', val: 'default' },
-                            { label: 'Bàn tay (pointer)', val: 'pointer' },
-                            { label: 'Chữ (text)', val: 'text' },
-                            { label: 'Cấm (not-allowed)', val: 'not-allowed' },
-                          ].map((c) => (
-                            <button
-                              key={c.val}
-                              className={`canvas__btn-group-item ${(selectedEl.computedStyles as any).cursor === c.val ? 'active' : ''}`}
-                              onClick={() => handleApplyLiveChange({ cursor: c.val }, undefined, { description: `Con trỏ: ${c.val}`, actionType: 'STYLE' })}
-                            >
-                              {c.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* D2-14: Biến CSS theo phần tử trong Inspector */}
-                      <CssVariablesCard
-                        variables={elementCssVariables}
-                        designTokens={projectTokens}
-                        computedStyles={selectedEl.computedStyles}
-                        onApplyVariable={handleApplyVariableChange}
-                        onApplyPropertyToken={handleApplyPropertyToken}
-                        onOpenDesignTokensDialog={() => setIsTokensDialogOpen(true)}
-                      />
-
-                      {/* D2-20: Tương tác Prototype theo phần tử */}
-                      <PrototypeInspectorCard
-                        selectedEl={selectedEl}
-                        projectPath={projectPath}
-                        pages={pages}
-                        interactions={prototypeInteractions}
-                        onSaveInteractions={handleSavePrototypeInteractions}
-                        onTestTrigger={executeInteraction}
-                        showToast={showToast}
-                      />
-                    </>
-                  ) : inspectorTab === 'code' ? (
+                    <ClassicPropertyGrid
+                      selectedEl={selectedEl}
+                      modifiedStyles={modifiedStyles}
+                      originalStyles={originalStyles?.styles}
+                      activePseudoState={activePseudoState}
+                      sourceFileLabel={sourceLoc ? `${sourceLoc.filePath}:${sourceLoc.lineNumber}` : null}
+                      isLocatingSource={isLocatingSource}
+                      focusKey={propFocusKey}
+                      onApplyStyle={(styles, description) =>
+                        handleApplyLiveChange(styles, undefined, { description, actionType: 'STYLE' })
+                      }
+                      onApplyText={(text) =>
+                        handleApplyLiveChange(undefined, text, { description: 'Sửa nội dung chữ', actionType: 'TEXT' })
+                      }
+                      onChangePseudoState={handleTogglePseudoState}
+                      onPickColor={(prop) => void handlePickColorRef.current(prop)}
+                      onOpenAttrsTab={() => setInspectorTab('attrs')}
+                      onOpenCodeTab={() => setInspectorTab('code')}
+                    />
+                  ) : (
+                    <div className="pm-propwin__scroll-pane">
+                      {inspectorTab === 'code' ? (
                     /* TAB 2: ĐỒNG BỘ MÃ NGUỒN THẬT (TWO-WAY CODE SYNC) */
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                       <div className="canvas__source-card">
@@ -10381,14 +8749,14 @@ const CanvasArea = ({
                         )}
                       </div>
 
-                      <div className="canvas__inspector-card">
-                        <div className="canvas__inspector-card-hd">
-                          <span>Cách hoạt động của Code Sync Engine</span>
-                        </div>
-                        <p style={{ fontSize: 11, color: '#94a3b8', lineHeight: 1.6, margin: 0 }}>
-                          Khi bạn bấm nút <b>Lưu thay đổi vào mã nguồn thật</b>, PixelMind sẽ ghi trực tiếp vào tệp mã nguồn (.cshtml, .tsx, .jsx, .html, .vue, .svelte, .py, .php...) trên máy tính. Máy chủ phát triển sẽ lập tức nhận diện tệp thay đổi và cập nhật giao diện vĩnh viễn!
-                        </p>
-                      </div>
+                      <CssVariablesCard
+                        variables={elementCssVariables}
+                        designTokens={projectTokens}
+                        computedStyles={selectedEl.computedStyles}
+                        onApplyVariable={handleApplyVariableChange}
+                        onApplyPropertyToken={handleApplyPropertyToken}
+                        onOpenDesignTokensDialog={() => setIsTokensDialogOpen(true)}
+                      />
                     </div>
                   ) : inspectorTab === 'proto' ? (
                     /* TAB 4: TƯƠNG TÁC PROTOTYPE (D2-20) */
@@ -10586,127 +8954,111 @@ const CanvasArea = ({
                       </div>
                     </div>
                   )}
+                    </div>
+                  )}
                 </div>
 
-                {/* Footer Side Panel cố định ở đáy */}
-                <div className="canvas__inspector-ft">
-                  {/* Trạng thái RAM Designer Buffer (WinForms Model) */}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, fontSize: 11 }}>
-                    {isDirtyBuffer ? (
-                      <span style={{ color: '#f59e0b', display: 'flex', alignItems: 'center', gap: 5 }}>
-                        <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#f59e0b', display: 'inline-block' }} />
-                        <span>Có thay đổi trong RAM (<b>Ctrl+S</b> hoặc <b>▶ Run</b> để lưu)</span>
-                      </span>
-                    ) : (
-                      <span style={{ color: '#10b981', display: 'flex', alignItems: 'center', gap: 5 }}>
-                        <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#10b981', display: 'inline-block' }} />
-                        <span>Mã nguồn đã đồng bộ sạch</span>
-                      </span>
-                    )}
+                {/* Thanh đáy cửa sổ phẳng chuẩn Classic Desktop IDE */}
+                <div className="pm-propwin__footer">
+                  <div className="pm-propwin__status" title={isDirtyBuffer ? 'Có thay đổi chưa lưu trong RAM (Ctrl+S)' : 'Mã nguồn đã đồng bộ sạch'}>
+                    <span className={`pm-propwin__dot ${isDirtyBuffer ? 'dirty' : ''}`} />
+                    <span>{isDirtyBuffer ? 'Chưa lưu RAM' : 'Đã đồng bộ'}</span>
                   </div>
-
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      className="btn secondary"
-                      style={{
-                        flex: 1,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 6,
-                        height: 32,
-                        fontSize: 11.5,
-                        borderRadius: 6,
-                      }}
-                      onClick={handleResetOriginal}
-                      title="Khôi phục thuộc tính và kích thước ban đầu (có thể hoàn tác Ctrl+Z)"
-                    >
-                      <RotateCcw size={13} /> Khôi phục gốc
-                    </button>
-
-                    <button
-                      className="btn primary"
-                      style={{
-                        flex: 1.2,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 6,
-                        height: 32,
-                        fontSize: 11.5,
-                        fontWeight: 700,
-                        borderRadius: 6,
-                        background: isDirtyBuffer ? '#10b981' : '#334155',
-                        color: '#fff',
-                        opacity: isDirtyBuffer ? 1 : 0.7,
-                      }}
-                      disabled={isSyncingCode}
-                      onClick={async () => {
-                        setIsSyncingCode(true)
-                        await editorBuffer.saveAllDirtyFiles(showToast)
-                        setIsSyncingCode(false)
-                      }}
-                      title="Lưu tất cả thay đổi trong RAM vào tệp mã nguồn thật trên ổ đĩa (Ctrl+S)"
-                    >
-                      <Check size={13} /> {isDirtyBuffer ? 'Lưu mã nguồn (Ctrl+S)' : 'Đã lưu (Ctrl+S)'}
-                    </button>
-                  </div>
-
+                  <button
+                    type="button"
+                    className="pm-propwin__btn"
+                    onClick={handleResetOriginal}
+                    title="Khôi phục thuộc tính và kích thước ban đầu"
+                  >
+                    <RotateCcw size={11} /> Khôi phục
+                  </button>
+                  <button
+                    type="button"
+                    className={`pm-propwin__btn ${isDirtyBuffer ? 'primary' : ''}`}
+                    disabled={isSyncingCode}
+                    onClick={async () => {
+                      setIsSyncingCode(true)
+                      await editorBuffer.saveAllDirtyFiles(showToast)
+                      setIsSyncingCode(false)
+                    }}
+                    title="Lưu tất cả thay đổi vào tệp mã nguồn thật (Ctrl+S)"
+                  >
+                    <Check size={11} /> {isDirtyBuffer ? 'Lưu (Ctrl+S)' : 'Đã lưu'}
+                  </button>
+                  <button
+                    type="button"
+                    className="pm-propwin__btn"
+                    onClick={() => setIsPropWinOpen(false)}
+                  >
+                    Đóng
+                  </button>
                 </div>
               </>
             ) : inspectorTab === 'proto' ? (
-              <div style={{ padding: '12px' }}>
-                <PrototypeInspectorCard
-                  selectedEl={null}
-                  projectPath={projectPath}
-                  pages={pages}
-                  interactions={prototypeInteractions}
-                  onSaveInteractions={handleSavePrototypeInteractions}
-                  onTestTrigger={executeInteraction}
-                  showToast={showToast}
-                />
-              </div>
+              <>
+                <div className="pm-propwin__body">
+                  <div className="pm-propwin__scroll-pane">
+                    <PrototypeInspectorCard
+                      selectedEl={null}
+                      projectPath={projectPath}
+                      pages={pages}
+                      interactions={prototypeInteractions}
+                      onSaveInteractions={handleSavePrototypeInteractions}
+                      onTestTrigger={executeInteraction}
+                      showToast={showToast}
+                    />
+                  </div>
+                </div>
+                <div className="pm-propwin__footer">
+                  <span className="pm-propwin__status">Chưa chọn phần tử trên Canvas</span>
+                  <button
+                    type="button"
+                    className="pm-propwin__btn"
+                    onClick={() => setIsPropWinOpen(false)}
+                  >
+                    Đóng
+                  </button>
+                </div>
+              </>
             ) : (
-              <div className="canvas__inspector-empty-wrap">
-                <div className="canvas__inspector-empty-hero">
-                  <div className="canvas__inspector-empty-radar">
-                    <MousePointer2 size={20} />
-                  </div>
-                  <div className="canvas__inspector-empty-copy">
-                    <h4>Chế độ Soi phần tử đang bật</h4>
-                    <p>
-                      Rê chuột vào giao diện xem trước bên trái và <b>nhấp vào bất kỳ thành phần nào</b> (nút bấm, tiêu đề, menu, thẻ) để mở bảng thông số và sửa trực tiếp.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="canvas__inspector-shortcuts">
-                  <div className="canvas__inspector-shortcuts-hd">
-                    <Sparkles size={11} />
-                    <span>Phím tắt nhanh</span>
-                  </div>
-                  <div className="canvas__inspector-shortcuts-grid">
-                    <div className="canvas__inspector-shortcut-item">
-                      <span>Bật / tắt soi</span>
-                      <kbd>I</kbd>
-                    </div>
-                    <div className="canvas__inspector-shortcut-item">
-                      <span>Di chuyển canvas</span>
-                      <kbd>Space / H</kbd>
-                    </div>
-                    <div className="canvas__inspector-shortcut-item">
-                      <span>Căn vừa khung</span>
-                      <kbd>F</kbd>
-                    </div>
-                    <div className="canvas__inspector-shortcut-item">
-                      <span>Thoát chế độ soi</span>
-                      <kbd>Esc</kbd>
-                    </div>
+              <>
+                <div className="pm-propwin__empty">
+                  <h4>Chưa chọn phần tử nào</h4>
+                  <p style={{ margin: 0 }}>
+                    Nhấp <b>chuột phải</b> lên bất kỳ thành phần nào trên trang xem trước (kể cả khi chưa bật chế độ Soi), hoặc bật chế độ Soi rồi nhấp chọn — cửa sổ này sẽ tự cập nhật theo phần tử bạn chọn.
+                  </p>
+                  <div className="pm-propwin__empty-keys">
+                    <span>Menu nhanh &amp; Thuộc tính</span>
+                    <kbd>Chuột phải</kbd>
+                    <span>Mở / đóng cửa sổ này</span>
+                    <kbd>F4</kbd>
+                    <span>Bật / tắt chọn &amp; kéo thả</span>
+                    <kbd>I</kbd>
+                    <span>Đóng cửa sổ</span>
+                    <kbd>Esc</kbd>
                   </div>
                 </div>
-              </div>
+                <div className="pm-propwin__footer">
+                  <span className="pm-propwin__status">Sẵn sàng</span>
+                  <button
+                    type="button"
+                    className="pm-propwin__btn"
+                    onClick={() => setIsPropWinOpen(false)}
+                  >
+                    Đóng
+                  </button>
+                </div>
+              </>
             )}
-          </aside>
+
+            {/* Tay kéo co giãn 2 chiều góc dưới-phải */}
+            <div
+              className="pm-propwin__resize-se"
+              onMouseDown={(e) => handlePropWinDragStart('resize', e)}
+              title="Kéo để thay đổi kích thước cửa sổ Thuộc tính"
+            />
+          </div>,
+          document.body,
         )}
 
         {isPageFlowOpen && (
@@ -10764,236 +9116,363 @@ const CanvasArea = ({
         />
       )}
 
-      {/* ── Menu ngữ cảnh chuột phải trên Canvas (Live Element Context Menu) ── */}
-      {canvasContextMenu && (
-        <div
-          className="pm-canvas-context-menu"
-          style={{
-            position: 'fixed',
-            left: Math.min(window.innerWidth - 240, canvasContextMenu.x),
-            top: Math.min(window.innerHeight - 280, canvasContextMenu.y),
-            zIndex: 9999,
-          }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="pm-canvas-context-menu__hd">
-            <span className="pm-canvas-context-menu__tag">
-              &lt;{canvasContextMenu.info.tagName.toLowerCase()}&gt;
-            </span>
-            {canvasContextMenu.info.id && (
-              <span className="pm-canvas-context-menu__id">#{canvasContextMenu.info.id}</span>
+      {/* ── Menu ngữ cảnh chuột phải chuẩn Classic IDE (chỉ giữ mục dùng được 100%) ── */}
+      {canvasContextMenu && (() => {
+        const isMulti = multiSelection.length > 1
+        const canEditLeafText =
+          !isMulti && (canvasContextMenu.info.isLeaf === true || canvasContextMenu.info.childrenCount === 0)
+        const menuW = 220
+        const menuH = 290
+        const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, canvasContextMenu.x))
+        const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, canvasContextMenu.y))
+        const flipSubmenuLeft = left + menuW + 195 > window.innerWidth
+        const subCls = `pm-ctx__submenu ${flipSubmenuLeft ? 'flip-left' : ''}`
+        return (
+          <div
+            className="pm-ctx"
+            role="menu"
+            style={{ left, top }}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <div className="pm-ctx__hd">
+              {isMulti ? (
+                <span className="pm-ctx__tag">{multiSelection.length} phần tử đang chọn</span>
+              ) : (
+                <>
+                  <span className="pm-ctx__tag">
+                    &lt;{canvasContextMenu.info.tagName.toLowerCase()}&gt;
+                  </span>
+                  {canvasContextMenu.info.id && (
+                    <span className="pm-ctx__id">#{canvasContextMenu.info.id}</span>
+                  )}
+                </>
+              )}
+            </div>
+
+            {canEditLeafText && (
+              <button
+                type="button"
+                className="pm-ctx__item"
+                onClick={() => {
+                  setInspectorTab('design')
+                  setIsPropWinOpen(true)
+                  setPropFocusKey((prev) => ({ seq: (prev?.seq ?? 0) + 1, key: 'textContent' }))
+                  setCanvasContextMenu(null)
+                }}
+              >
+                <Type size={12} />
+                <span>Sửa nội dung chữ…</span>
+              </button>
             )}
-          </div>
 
-          <button
-            className="pm-canvas-context-menu__item"
-            onClick={() => {
-              void beginToolboxDuplicate()
-              setCanvasContextMenu(null)
-            }}
-          >
-            <Copy size={13} />
-            <span>Nhân bản (Ctrl+D)</span>
-          </button>
+            {!isMulti && (
+              <button
+                type="button"
+                className="pm-ctx__item"
+                onClick={() => {
+                  setInspectorTab('attrs')
+                  setIsPropWinOpen(true)
+                  setCanvasContextMenu(null)
+                }}
+              >
+                <Hash size={12} />
+                <span>Sửa ID / Class…</span>
+              </button>
+            )}
 
-          <button
-            className="pm-canvas-context-menu__item pm-canvas-context-menu__item--danger"
-            onClick={() => {
-              void beginDeleteSelection()
-              setCanvasContextMenu(null)
-            }}
-          >
-            <Trash2 size={13} />
-            <span>
-              Xoá {multiSelection.length > 1 ? `${multiSelection.length} phần tử` : 'phần tử'} (Delete)
-            </span>
-          </button>
-
-          <div className="pm-canvas-context-menu__divider" />
-
-          <button
-            className="pm-canvas-context-menu__item"
-            onClick={() => {
-              copySelection()
-              setCanvasContextMenu(null)
-            }}
-          >
-            <Copy size={13} />
-            <span>Sao chép phần tử (Ctrl+C)</span>
-          </button>
-
-          <button
-            className="pm-canvas-context-menu__item"
-            onClick={() => {
-              void pasteSelection()
-              setCanvasContextMenu(null)
-            }}
-            disabled={!elementClipboard.has()}
-          >
-            <Copy size={13} />
-            <span>Dán phần tử (Ctrl+V)</span>
-          </button>
-
-          {multiSelection.length > 1 && (
-            <>
-              <div className="pm-canvas-context-menu__divider" />
-              <div style={{ padding: '4px 8px 2px', fontSize: 10, color: 'var(--text-3)', fontWeight: 600 }}>
-                CĂN LỀ & PHÂN BỔ
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 2, padding: '2px 6px' }}>
+            {/* Submenu: Căn lề & Bố cục (100% có hiệu lực thực + lưu buffer) */}
+            <div className="pm-ctx__subwrap">
+              <button type="button" className="pm-ctx__item">
+                <AlignLeft size={12} />
+                <span>Căn lề &amp; Vị trí</span>
+                <ChevronRight size={12} className="pm-ctx__chevron" />
+              </button>
+              <div className={subCls}>
                 <button
-                  className="pm-ibtn"
-                  style={{ width: '100%', height: 24 }}
-                  title="Căn lề trái"
+                  type="button"
+                  className="pm-ctx__item"
                   onClick={() => {
                     handleAlignSelection('left')
                     setCanvasContextMenu(null)
                   }}
                 >
                   <AlignLeft size={12} />
+                  <span>Căn lề trái</span>
                 </button>
                 <button
-                  className="pm-ibtn"
-                  style={{ width: '100%', height: 24 }}
-                  title="Căn giữa ngang"
+                  type="button"
+                  className="pm-ctx__item"
                   onClick={() => {
                     handleAlignSelection('center')
                     setCanvasContextMenu(null)
                   }}
                 >
                   <AlignCenter size={12} />
+                  <span>Căn giữa ngang</span>
                 </button>
                 <button
-                  className="pm-ibtn"
-                  style={{ width: '100%', height: 24 }}
-                  title="Căn lề phải"
+                  type="button"
+                  className="pm-ctx__item"
                   onClick={() => {
                     handleAlignSelection('right')
                     setCanvasContextMenu(null)
                   }}
                 >
                   <AlignRight size={12} />
+                  <span>Căn lề phải</span>
                 </button>
+                <div className="pm-ctx__divider" />
                 <button
-                  className="pm-ibtn"
-                  style={{ width: '100%', height: 24 }}
-                  title="Căn lề trên"
+                  type="button"
+                  className="pm-ctx__item"
                   onClick={() => {
                     handleAlignSelection('top')
                     setCanvasContextMenu(null)
                   }}
                 >
                   <AlignStartVertical size={12} />
+                  <span>Căn lề trên</span>
                 </button>
                 <button
-                  className="pm-ibtn"
-                  style={{ width: '100%', height: 24 }}
-                  title="Căn giữa dọc"
+                  type="button"
+                  className="pm-ctx__item"
                   onClick={() => {
                     handleAlignSelection('middle')
                     setCanvasContextMenu(null)
                   }}
                 >
                   <AlignCenterVertical size={12} />
+                  <span>Căn giữa dọc</span>
                 </button>
                 <button
-                  className="pm-ibtn"
-                  style={{ width: '100%', height: 24 }}
-                  title="Căn lề dưới"
+                  type="button"
+                  className="pm-ctx__item"
                   onClick={() => {
                     handleAlignSelection('bottom')
                     setCanvasContextMenu(null)
                   }}
                 >
                   <AlignEndVertical size={12} />
+                  <span>Căn lề dưới</span>
                 </button>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, padding: '3px 6px 4px' }}>
+                {multiSelection.length >= 3 && (
+                  <>
+                    <div className="pm-ctx__divider" />
+                    <button
+                      type="button"
+                      className="pm-ctx__item"
+                      onClick={() => {
+                        handleDistributeSelection('horizontal')
+                        setCanvasContextMenu(null)
+                      }}
+                    >
+                      <AlignHorizontalDistributeCenter size={12} />
+                      <span>Cách đều ngang</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pm-ctx__item"
+                      onClick={() => {
+                        handleDistributeSelection('vertical')
+                        setCanvasContextMenu(null)
+                      }}
+                    >
+                      <AlignVerticalDistributeCenter size={12} />
+                      <span>Cách đều dọc</span>
+                    </button>
+                  </>
+                )}
+                <div className="pm-ctx__divider" />
                 <button
-                  className="pm-ibtn"
-                  style={{ width: '100%', height: 22, fontSize: 10, gap: 4, padding: '0 4px', justifyContent: 'center' }}
-                  title="Phân bổ khoảng cách ngang đều nhau"
+                  type="button"
+                  className="pm-ctx__item"
                   onClick={() => {
-                    handleDistributeSelection('horizontal')
+                    handleApplyLiveChange({ width: 'auto', height: 'auto' }, undefined, {
+                      description: 'Đặt kích thước mặc định',
+                      actionType: 'STYLE',
+                    })
                     setCanvasContextMenu(null)
                   }}
                 >
-                  <AlignHorizontalDistributeCenter size={11} /> Cách đều ngang
+                  <RotateCcw size={12} />
+                  <span>Đặt lại kích thước gốc</span>
                 </button>
                 <button
-                  className="pm-ibtn"
-                  style={{ width: '100%', height: 22, fontSize: 10, gap: 4, padding: '0 4px', justifyContent: 'center' }}
-                  title="Phân bổ khoảng cách dọc đều nhau"
+                  type="button"
+                  className="pm-ctx__item"
                   onClick={() => {
-                    handleDistributeSelection('vertical')
+                    handleResetElementPosition()
                     setCanvasContextMenu(null)
                   }}
                 >
-                  <AlignVerticalDistributeCenter size={11} /> Cách đều dọc
+                  <Move size={12} />
+                  <span>Đặt lại vị trí gốc</span>
                 </button>
               </div>
-            </>
-          )}
+            </div>
 
-          <div className="pm-canvas-context-menu__divider" />
+            <div className="pm-ctx__divider" />
 
-          <button
-            className="pm-canvas-context-menu__item"
-            onClick={() => {
-              if (canvasContextMenu.info.outerHTML) {
-                void navigator.clipboard.writeText(canvasContextMenu.info.outerHTML)
-                showToast('Đã sao chép mã HTML phần tử vào bộ nhớ tạm.', 'ok')
-              }
-              setCanvasContextMenu(null)
-            }}
-          >
-            <Code2 size={13} />
-            <span>Sao chép mã HTML</span>
-          </button>
+            <button
+              type="button"
+              className="pm-ctx__item"
+              onClick={() => {
+                copySelection()
+                setCanvasContextMenu(null)
+              }}
+            >
+              <Copy size={12} />
+              <span>Sao chép</span>
+              <span className="pm-ctx__shortcut">Ctrl+C</span>
+            </button>
 
-          <button
-            className="pm-canvas-context-menu__item"
-            onClick={() => {
-              const items = multiSelection.length > 1 ? multiSelection : [canvasContextMenu.info]
-              setCanvasContextMenu(null)
-              setTimeout(() => {
-                void handleOpenSavePart(undefined, undefined, items)
-              }, 40)
-            }}
-          >
-            <PackagePlus size={13} />
-            <span>{multiSelection.length > 1 ? `Lưu ${multiSelection.length} phần tử đã chọn thành Part...` : 'Lưu thành Part (Toolbox)...'}</span>
-          </button>
+            <button
+              type="button"
+              className="pm-ctx__item"
+              onClick={() => {
+                void pasteSelection()
+                setCanvasContextMenu(null)
+              }}
+              disabled={!elementClipboard.has()}
+            >
+              <ClipboardPaste size={12} />
+              <span>Dán</span>
+              <span className="pm-ctx__shortcut">Ctrl+V</span>
+            </button>
 
-          <button
-            className="pm-canvas-context-menu__item"
-            onClick={() => {
-              if (canvasContextMenu.info.selector) {
-                void navigator.clipboard.writeText(canvasContextMenu.info.selector)
-                showToast('Đã sao chép CSS Selector.', 'ok')
-              }
-              setCanvasContextMenu(null)
-            }}
-          >
-            <Hash size={13} />
-            <span>Sao chép CSS Selector</span>
-          </button>
+            {!isMulti && (
+              <button
+                type="button"
+                className="pm-ctx__item"
+                onClick={() => {
+                  void beginToolboxDuplicate()
+                  setCanvasContextMenu(null)
+                }}
+              >
+                <Copy size={12} />
+                <span>Nhân bản</span>
+                <span className="pm-ctx__shortcut">Ctrl+D</span>
+              </button>
+            )}
 
-          <div className="pm-canvas-context-menu__divider" />
+            <button
+              type="button"
+              className="pm-ctx__item is-danger"
+              onClick={() => {
+                void beginDeleteSelection()
+                setCanvasContextMenu(null)
+              }}
+            >
+              <Trash2 size={12} />
+              <span>Xoá {isMulti ? `${multiSelection.length} phần tử` : 'phần tử'}</span>
+              <span className="pm-ctx__shortcut">Del</span>
+            </button>
 
-          <button
-            className="pm-canvas-context-menu__item"
-            onClick={() => {
-              setInspectorTab('attrs')
-              setCanvasContextMenu(null)
-            }}
-          >
-            <SlidersHorizontal size={13} />
-            <span>Chỉnh sửa thuộc tính...</span>
-          </button>
-        </div>
-      )}
+            <div className="pm-ctx__divider" />
+
+            <button
+              type="button"
+              className="pm-ctx__item"
+              onClick={() => {
+                const items = isMulti ? multiSelection : [canvasContextMenu.info]
+                setCanvasContextMenu(null)
+                setTimeout(() => {
+                  void handleOpenSavePart(undefined, undefined, items)
+                }, 40)
+              }}
+            >
+              <PackagePlus size={12} />
+              <span>{isMulti ? `Lưu ${multiSelection.length} phần tử thành Part…` : 'Lưu thành Part…'}</span>
+            </button>
+
+            {/* Submenu: Mã nguồn & Công cụ (chỉ hiện mục có dữ liệu thật) */}
+            {!isMulti && (
+              <div className="pm-ctx__subwrap">
+                <button type="button" className="pm-ctx__item">
+                  <Code2 size={12} />
+                  <span>Mã nguồn</span>
+                  <ChevronRight size={12} className="pm-ctx__chevron" />
+                </button>
+                <div className={subCls}>
+                  <button
+                    type="button"
+                    className="pm-ctx__item"
+                    onClick={() => {
+                      setInspectorTab('code')
+                      setIsPropWinOpen(true)
+                      setCanvasContextMenu(null)
+                    }}
+                  >
+                    <Code2 size={12} />
+                    <span>Xem tệp nguồn &amp; Diff…</span>
+                  </button>
+                  {canvasContextMenu.info.outerHTML && (
+                    <button
+                      type="button"
+                      className="pm-ctx__item"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(canvasContextMenu.info.outerHTML!)
+                        showToast('Đã sao chép mã HTML phần tử.', 'ok')
+                        setCanvasContextMenu(null)
+                      }}
+                    >
+                      <Copy size={12} />
+                      <span>Sao chép mã HTML</span>
+                    </button>
+                  )}
+                  {canvasContextMenu.info.selector && (
+                    <button
+                      type="button"
+                      className="pm-ctx__item"
+                      onClick={() => {
+                        if (canvasContextMenu.info.selector) {
+                          void navigator.clipboard.writeText(canvasContextMenu.info.selector)
+                          showToast('Đã sao chép CSS Selector.', 'ok')
+                        }
+                        setCanvasContextMenu(null)
+                      }}
+                    >
+                      <Hash size={12} />
+                      <span>Sao chép CSS Selector</span>
+                    </button>
+                  )}
+                  <div className="pm-ctx__divider" />
+                  <button
+                    type="button"
+                    className="pm-ctx__item"
+                    onClick={() => {
+                      setIsInspectMode(true)
+                      setIsSidecarOpen(true)
+                      setCanvasContextMenu(null)
+                    }}
+                  >
+                    <Sparkles size={12} />
+                    <span>Hỏi AI sửa phần tử…</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="pm-ctx__divider" />
+
+            <button
+              type="button"
+              className="pm-ctx__item is-primary"
+              onClick={() => {
+                setInspectorTab('design')
+                setIsPropWinOpen(true)
+                setCanvasContextMenu(null)
+              }}
+            >
+              <Sliders size={12} />
+              <span>Thuộc tính (Properties)…</span>
+              <span className="pm-ctx__shortcut">F4</span>
+            </button>
+          </div>
+        )
+      })()}
 
       <MutationDiffDialog
         open={Boolean(pendingMutation)}

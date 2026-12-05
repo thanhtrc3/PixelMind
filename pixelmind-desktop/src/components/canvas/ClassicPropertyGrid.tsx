@@ -1,0 +1,738 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ChevronDown, ChevronRight, Pipette, RotateCcw, Search, X } from 'lucide-react'
+import { PSEUDO_STATES, type PseudoStateKey } from '../../lib/pseudoStates'
+import type { RealElementInfo } from '../CanvasArea'
+
+export interface ClassicPropertyGridProps {
+  selectedEl: RealElementInfo
+  modifiedStyles: Record<string, string>
+  originalStyles?: Record<string, string> | null
+  activePseudoState: PseudoStateKey
+  sourceFileLabel?: string | null
+  isLocatingSource?: boolean
+  focusKey?: { seq: number; key: string } | null
+  onApplyStyle: (styles: Record<string, string>, description?: string) => void
+  onApplyText: (text: string) => void
+  onChangePseudoState: (state: PseudoStateKey) => void
+  onPickColor?: (prop: 'color' | 'backgroundColor' | 'borderColor') => void
+  onOpenAttrsTab: () => void
+  onOpenCodeTab: () => void
+}
+
+type FieldKind = 'text' | 'color' | 'select' | 'readonly-action' | 'pseudo' | 'element-text'
+
+interface PropertyRowDef {
+  key: string
+  label: string
+  cssName: string
+  description: string
+  kind: FieldKind
+  options?: string[]
+  placeholder?: string
+  colorProp?: 'color' | 'backgroundColor' | 'borderColor'
+}
+
+interface PropertyGroupDef {
+  id: string
+  title: string
+  defaultOpen?: boolean
+  rows: PropertyRowDef[]
+}
+
+const PROPERTY_GROUPS: PropertyGroupDef[] = [
+  {
+    id: 'identity',
+    title: 'Nội dung & Nhận diện',
+    defaultOpen: true,
+    rows: [
+      {
+        key: 'textContent',
+        label: 'text',
+        cssName: 'textContent',
+        description: 'Văn bản hiển thị bên trong phần tử (nhập trực tiếp để cập nhật trên Canvas).',
+        kind: 'element-text',
+        placeholder: '(không có văn bản trực tiếp)',
+      },
+      {
+        key: 'id',
+        label: 'id',
+        cssName: 'HTML id',
+        description: 'Định danh duy nhất của thẻ HTML — nhấn … để sửa và ghi diff vào mã nguồn.',
+        kind: 'readonly-action',
+      },
+      {
+        key: 'className',
+        label: 'class',
+        cssName: 'HTML class',
+        description: 'Danh sách lớp CSS / Tailwind của thẻ — nhấn … để chỉnh sửa trong tab Thẻ.',
+        kind: 'readonly-action',
+      },
+      {
+        key: 'pseudoState',
+        label: 'state',
+        cssName: 'Pseudo-class',
+        description: 'Giả lập trạng thái tương tác (:hover, :focus, :active, :disabled) trực tiếp trên Canvas.',
+        kind: 'pseudo',
+      },
+    ],
+  },
+  {
+    id: 'appearance',
+    title: 'Màu sắc & Nền',
+    defaultOpen: true,
+    rows: [
+      {
+        key: 'backgroundColor',
+        label: 'background',
+        cssName: 'background-color',
+        description: 'Màu nền của phần tử (hỗ trợ hex, rgb, rgba hoặc transparent).',
+        kind: 'color',
+        colorProp: 'backgroundColor',
+      },
+      {
+        key: 'color',
+        label: 'color',
+        cssName: 'color',
+        description: 'Màu chữ chính của phần tử.',
+        kind: 'color',
+        colorProp: 'color',
+      },
+      {
+        key: 'opacity',
+        label: 'opacity',
+        cssName: 'opacity',
+        description: 'Độ mờ đục từ 0 (ẩn hoàn toàn) đến 1 (rõ hoàn toàn).',
+        kind: 'text',
+        placeholder: '1',
+      },
+    ],
+  },
+  {
+    id: 'typography',
+    title: 'Chữ & Kiểu chữ',
+    defaultOpen: true,
+    rows: [
+      {
+        key: 'fontFamily',
+        label: 'fontFamily',
+        cssName: 'font-family',
+        description: 'Họ phông chữ dùng cho văn bản trong phần tử.',
+        kind: 'text',
+        placeholder: 'Inter, Segoe UI, sans-serif',
+      },
+      {
+        key: 'fontSize',
+        label: 'fontSize',
+        cssName: 'font-size',
+        description: 'Cỡ chữ (vd: 14px, 1rem, 24px).',
+        kind: 'text',
+        placeholder: '14px',
+      },
+      {
+        key: 'fontWeight',
+        label: 'fontWeight',
+        cssName: 'font-weight',
+        description: 'Độ đậm nét chữ từ 300 (mảnh) tới 800 (rất đậm).',
+        kind: 'select',
+        options: ['300', '400', '500', '600', '700', '800'],
+      },
+      {
+        key: 'textAlign',
+        label: 'textAlign',
+        cssName: 'text-align',
+        description: 'Căn lề văn bản theo chiều ngang.',
+        kind: 'select',
+        options: ['left', 'center', 'right', 'justify', 'start'],
+      },
+      {
+        key: 'lineHeight',
+        label: 'lineHeight',
+        cssName: 'line-height',
+        description: 'Chiều cao dòng văn bản (vd: 1.5 hoặc 24px).',
+        kind: 'text',
+        placeholder: 'normal',
+      },
+      {
+        key: 'letterSpacing',
+        label: 'letterSpacing',
+        cssName: 'letter-spacing',
+        description: 'Khoảng cách giữa các ký tự (vd: 0px, 0.02em).',
+        kind: 'text',
+        placeholder: 'normal',
+      },
+      {
+        key: 'textTransform',
+        label: 'textTransform',
+        cssName: 'text-transform',
+        description: 'Kiểu viết hoa/thường tự động của văn bản.',
+        kind: 'select',
+        options: ['none', 'uppercase', 'lowercase', 'capitalize'],
+      },
+    ],
+  },
+  {
+    id: 'box',
+    title: 'Kích thước & Khoảng cách',
+    defaultOpen: true,
+    rows: [
+      {
+        key: 'width',
+        label: 'width',
+        cssName: 'width',
+        description: 'Chiều rộng phần tử (vd: auto, 100%, 240px).',
+        kind: 'text',
+        placeholder: 'auto',
+      },
+      {
+        key: 'height',
+        label: 'height',
+        cssName: 'height',
+        description: 'Chiều cao phần tử (vd: auto, 40px, 100%).',
+        kind: 'text',
+        placeholder: 'auto',
+      },
+      {
+        key: 'padding',
+        label: 'padding',
+        cssName: 'padding',
+        description: 'Khoảng đệm bên trong phần tử (vd: 8px 16px).',
+        kind: 'text',
+        placeholder: '0px',
+      },
+      {
+        key: 'margin',
+        label: 'margin',
+        cssName: 'margin',
+        description: 'Khoảng lề bên ngoài phần tử (vd: 0 auto, 12px 0).',
+        kind: 'text',
+        placeholder: '0px',
+      },
+    ],
+  },
+  {
+    id: 'layout',
+    title: 'Bố cục (Layout)',
+    defaultOpen: false,
+    rows: [
+      {
+        key: 'display',
+        label: 'display',
+        cssName: 'display',
+        description: 'Cách hiển thị hộp phần tử (block, flex, grid, inline-flex, none…).',
+        kind: 'select',
+        options: ['block', 'flex', 'inline-flex', 'grid', 'inline-block', 'inline', 'none'],
+      },
+      {
+        key: 'flexDirection',
+        label: 'flexDirection',
+        cssName: 'flex-direction',
+        description: 'Hướng sắp xếp các phần tử con trong Flexbox.',
+        kind: 'select',
+        options: ['row', 'column', 'row-reverse', 'column-reverse'],
+      },
+      {
+        key: 'justifyContent',
+        label: 'justifyContent',
+        cssName: 'justify-content',
+        description: 'Căn chỉnh dọc trục chính trong Flexbox / Grid.',
+        kind: 'select',
+        options: ['normal', 'flex-start', 'center', 'flex-end', 'space-between', 'space-around', 'space-evenly'],
+      },
+      {
+        key: 'alignItems',
+        label: 'alignItems',
+        cssName: 'align-items',
+        description: 'Căn chỉnh theo trục vuông góc trong Flexbox / Grid.',
+        kind: 'select',
+        options: ['normal', 'stretch', 'flex-start', 'center', 'flex-end', 'baseline'],
+      },
+      {
+        key: 'gap',
+        label: 'gap',
+        cssName: 'gap',
+        description: 'Khoảng cách giữa các phần tử con trong Flex / Grid.',
+        kind: 'text',
+        placeholder: '0px',
+      },
+      {
+        key: 'position',
+        label: 'position',
+        cssName: 'position',
+        description: 'Cơ chế định vị CSS (static, relative, absolute, fixed, sticky).',
+        kind: 'select',
+        options: ['static', 'relative', 'absolute', 'fixed', 'sticky'],
+      },
+    ],
+  },
+  {
+    id: 'border',
+    title: 'Viền & Đổ bóng',
+    defaultOpen: false,
+    rows: [
+      {
+        key: 'borderWidth',
+        label: 'borderWidth',
+        cssName: 'border-width',
+        description: 'Độ dày đường viền (vd: 1px, 2px).',
+        kind: 'text',
+        placeholder: '0px',
+      },
+      {
+        key: 'borderStyle',
+        label: 'borderStyle',
+        cssName: 'border-style',
+        description: 'Kiểu nét viền (none, solid, dashed, dotted).',
+        kind: 'select',
+        options: ['none', 'solid', 'dashed', 'dotted', 'double'],
+      },
+      {
+        key: 'borderColor',
+        label: 'borderColor',
+        cssName: 'border-color',
+        description: 'Màu đường viền của phần tử.',
+        kind: 'color',
+        colorProp: 'borderColor',
+      },
+      {
+        key: 'borderRadius',
+        label: 'borderRadius',
+        cssName: 'border-radius',
+        description: 'Độ bo tròn các góc (vd: 4px, 8px, 999px).',
+        kind: 'text',
+        placeholder: '0px',
+      },
+      {
+        key: 'boxShadow',
+        label: 'boxShadow',
+        cssName: 'box-shadow',
+        description: 'Hiệu ứng đổ bóng hộp (vd: 0 2px 8px rgba(0,0,0,0.15)).',
+        kind: 'text',
+        placeholder: 'none',
+      },
+    ],
+  },
+]
+
+/** Chuyển màu rgb(...) / #hex sang định dạng #rrggbb hợp lệ cho <input type="color">. */
+function toSafeColorHex(raw: string | undefined): string {
+  if (!raw) return '#000000'
+  const trimmed = raw.trim()
+  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase()
+  if (/^#[0-9a-f]{3}$/i.test(trimmed)) {
+    return `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`.toLowerCase()
+  }
+  const m = trimmed.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i)
+  if (m) {
+    const hex = (n: string) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0')
+    return `#${hex(m[1])}${hex(m[2])}${hex(m[3])}`
+  }
+  return '#000000'
+}
+
+const ClassicPropertyGrid = ({
+  selectedEl,
+  modifiedStyles,
+  originalStyles,
+  activePseudoState,
+  sourceFileLabel,
+  isLocatingSource = false,
+  focusKey,
+  onApplyStyle,
+  onApplyText,
+  onChangePseudoState,
+  onPickColor,
+  onOpenAttrsTab,
+  onOpenCodeTab,
+}: ClassicPropertyGridProps) => {
+  const [filterText, setFilterText] = useState('')
+  const [selectedRowKey, setSelectedRowKey] = useState<string>('textContent')
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {}
+    for (const g of PROPERTY_GROUPS) init[g.id] = g.defaultOpen !== false
+    return init
+  })
+  const [textDraft, setTextDraft] = useState(selectedEl.textSnippet || '')
+  const [styleDrafts, setStyleDrafts] = useState<Record<string, string>>({})
+  const textInputRef = useRef<HTMLInputElement | null>(null)
+  const lastFocusSeqRef = useRef(0)
+
+  // Đồng bộ giá trị hiển thị khi đổi phần tử đang chọn
+  useEffect(() => {
+    setTextDraft(selectedEl.textSnippet || '')
+    setStyleDrafts({})
+  }, [selectedEl.uid])
+
+  useEffect(() => {
+    setTextDraft(selectedEl.textSnippet || '')
+  }, [selectedEl.textSnippet])
+
+  // Hỗ trợ menu chuột phải "Sửa nội dung chữ…" nhảy thẳng con trỏ vào ô text
+  useEffect(() => {
+    if (!focusKey || focusKey.seq <= lastFocusSeqRef.current) return
+    lastFocusSeqRef.current = focusKey.seq
+    if (focusKey.key === 'textContent') {
+      setOpenGroups((prev) => ({ ...prev, identity: true }))
+      setSelectedRowKey('textContent')
+      window.setTimeout(() => {
+        textInputRef.current?.focus()
+        textInputRef.current?.select()
+      }, 20)
+    }
+  }, [focusKey])
+
+  const query = filterText.trim().toLowerCase()
+
+  const isLeafElement = selectedEl.isLeaf === true || selectedEl.childrenCount === 0
+  const currentDisplay = (modifiedStyles.display ?? selectedEl.computedStyles?.display ?? '').toLowerCase()
+  const isFlexOrGrid =
+    currentDisplay === 'flex' ||
+    currentDisplay === 'inline-flex' ||
+    currentDisplay === 'grid' ||
+    currentDisplay === 'inline-grid'
+
+  const filteredGroups = useMemo(() => {
+    const visibleByContext = (row: PropertyRowDef) => {
+      // Chỉ hiện ô sửa chữ cho phần tử lá (không có thẻ con) để tránh ô nhập vô tác dụng
+      if (row.key === 'textContent' && !isLeafElement) return false
+      // Chỉ hiện thuộc tính Flex/Grid khi display thực sự là flex/grid (tránh nút bấm "cho có")
+      if (
+        !query &&
+        !isFlexOrGrid &&
+        (row.key === 'flexDirection' ||
+          row.key === 'justifyContent' ||
+          row.key === 'alignItems' ||
+          row.key === 'gap')
+      ) {
+        return false
+      }
+      return true
+    }
+
+    return PROPERTY_GROUPS.map((g) => ({
+      ...g,
+      rows: g.rows.filter(
+        (r) =>
+          visibleByContext(r) &&
+          (!query ||
+            r.label.toLowerCase().includes(query) ||
+            r.cssName.toLowerCase().includes(query) ||
+            r.description.toLowerCase().includes(query)),
+      ),
+    })).filter((g) => g.rows.length > 0)
+  }, [query, isLeafElement, isFlexOrGrid])
+
+  const activeRowDef = useMemo(() => {
+    for (const g of PROPERTY_GROUPS) {
+      const hit = g.rows.find((r) => r.key === selectedRowKey)
+      if (hit) return hit
+    }
+    return PROPERTY_GROUPS[0].rows[0]
+  }, [selectedRowKey])
+
+  const getStyleValue = (key: string): string => {
+    if (Object.prototype.hasOwnProperty.call(styleDrafts, key)) return styleDrafts[key]
+    if (Object.prototype.hasOwnProperty.call(modifiedStyles, key)) return modifiedStyles[key]
+    return selectedEl.computedStyles?.[key] ?? ''
+  }
+
+  const buildStylePatch = (key: string, value: string): Record<string, string> => {
+    const patch: Record<string, string> = { [key]: value }
+    const curBorderStyle = (modifiedStyles.borderStyle ?? selectedEl.computedStyles?.borderStyle ?? 'none').toLowerCase()
+    const curBorderWidth = (modifiedStyles.borderWidth ?? selectedEl.computedStyles?.borderWidth ?? '0px').trim()
+    // Nếu đặt độ dày/màu viền khi border-style đang là none → tự bật solid để thấy hiệu quả ngay
+    if (key === 'borderWidth' && value && value !== '0' && value !== '0px' && curBorderStyle === 'none') {
+      patch.borderStyle = 'solid'
+    }
+    if (key === 'borderColor' && value) {
+      if (curBorderStyle === 'none') patch.borderStyle = 'solid'
+      if (!curBorderWidth || curBorderWidth === '0' || curBorderWidth === '0px') patch.borderWidth = '1px'
+    }
+    return patch
+  }
+
+  const commitStyleField = (key: string, label: string, rawValue: string) => {
+    const trimmed = rawValue.trim()
+    setStyleDrafts((prev) => {
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+    const current = modifiedStyles[key] ?? selectedEl.computedStyles?.[key] ?? ''
+    if (trimmed === current) return
+    onApplyStyle(buildStylePatch(key, trimmed), `Đổi ${label} thành ${trimmed || '(mặc định)'}`)
+  }
+
+  const resetSingleProperty = (key: string, label: string) => {
+    const fallback = originalStyles?.[key] ?? ''
+    setStyleDrafts((prev) => {
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+    onApplyStyle({ [key]: fallback }, `Khôi phục ${label}`)
+  }
+
+  const modifiedCount = Object.keys(modifiedStyles).length
+
+  return (
+    <div className="pm-propgrid">
+      {/* Thanh lọc thuộc tính gọn kiểu Classic IDE */}
+      <div className="pm-propgrid__toolbar">
+        <div className="pm-propgrid__search">
+          <Search size={11} className="pm-propgrid__search-ico" />
+          <input
+            type="text"
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder="Lọc thuộc tính (vd: color, padding, font…)"
+            aria-label="Lọc thuộc tính"
+          />
+          {filterText && (
+            <button
+              type="button"
+              className="pm-propgrid__search-clr"
+              onClick={() => setFilterText('')}
+              title="Xoá bộ lọc"
+            >
+              <X size={11} />
+            </button>
+          )}
+        </div>
+        {modifiedCount > 0 && (
+          <span className="pm-propgrid__mod-count" title="Số thuộc tính đã sửa so với gốc">
+            {modifiedCount} sửa
+          </span>
+        )}
+      </div>
+
+      {/* Tiêu đề 2 cột cố định */}
+      <div className="pm-propgrid__head" role="row">
+        <div className="pm-propgrid__head-cell pm-propgrid__col-key">Thuộc tính</div>
+        <div className="pm-propgrid__head-cell pm-propgrid__col-val">Giá trị</div>
+      </div>
+
+      {/* Thân bảng lưới thuộc tính cuộn độc lập */}
+      <div className="pm-propgrid__body">
+        {filteredGroups.length === 0 ? (
+          <div className="pm-propgrid__empty">Không có thuộc tính khớp “{filterText}”.</div>
+        ) : (
+          filteredGroups.map((group) => {
+            const isOpen = query ? true : openGroups[group.id] !== false
+            return (
+              <div key={group.id} className="pm-propgrid__group">
+                <button
+                  type="button"
+                  className="pm-propgrid__group-hd"
+                  onClick={() =>
+                    setOpenGroups((prev) => ({ ...prev, [group.id]: !(prev[group.id] !== false) }))
+                  }
+                >
+                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  <span>{group.title}</span>
+                </button>
+
+                {isOpen &&
+                  group.rows.map((row) => {
+                    const isSelected = selectedRowKey === row.key
+                    const isModified = Object.prototype.hasOwnProperty.call(modifiedStyles, row.key)
+                    return (
+                      <div
+                        key={row.key}
+                        className={`pm-propgrid__row ${isSelected ? 'is-selected' : ''} ${isModified ? 'is-modified' : ''}`}
+                        onMouseDown={() => setSelectedRowKey(row.key)}
+                      >
+                        <div className="pm-propgrid__col-key" title={row.cssName}>
+                          <span className="pm-propgrid__key-label">{row.label}</span>
+                          {isModified && (
+                            <button
+                              type="button"
+                              className="pm-propgrid__row-reset"
+                              title={`Khôi phục ${row.label}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                resetSingleProperty(row.key, row.label)
+                              }}
+                            >
+                              <RotateCcw size={10} />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="pm-propgrid__col-val">
+                          {row.kind === 'element-text' && (
+                            <input
+                              ref={textInputRef}
+                              type="text"
+                              className="pm-propgrid__input"
+                              value={textDraft}
+                              placeholder={row.placeholder}
+                              onFocus={() => setSelectedRowKey(row.key)}
+                              onChange={(e) => {
+                                const val = e.target.value
+                                setTextDraft(val)
+                                onApplyText(val)
+                              }}
+                            />
+                          )}
+
+                          {row.kind === 'readonly-action' && (
+                            <div className="pm-propgrid__action-cell">
+                              <span
+                                className="pm-propgrid__readonly-val"
+                                title={
+                                  row.key === 'id'
+                                    ? selectedEl.id || '(chưa đặt)'
+                                    : selectedEl.className || '(trống)'
+                                }
+                              >
+                                {row.key === 'id'
+                                  ? selectedEl.id || '<trống>'
+                                  : selectedEl.className || '<trống>'}
+                              </span>
+                              <button
+                                type="button"
+                                className="pm-propgrid__ellipsis"
+                                onClick={onOpenAttrsTab}
+                                title="Mở tab Thẻ & Bố cục để sửa vào mã nguồn"
+                              >
+                                …
+                              </button>
+                            </div>
+                          )}
+
+                          {row.kind === 'pseudo' && (
+                            <select
+                              className="pm-propgrid__select"
+                              value={activePseudoState}
+                              onFocus={() => setSelectedRowKey(row.key)}
+                              onChange={(e) => onChangePseudoState(e.target.value as PseudoStateKey)}
+                            >
+                              {PSEUDO_STATES.map((s) => (
+                                <option key={s.key} value={s.key}>
+                                  {s.label}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          {row.kind === 'select' && (
+                            <select
+                              className="pm-propgrid__select"
+                              value={
+                                row.options?.includes(getStyleValue(row.key))
+                                  ? getStyleValue(row.key)
+                                  : ''
+                              }
+                              onFocus={() => setSelectedRowKey(row.key)}
+                              onChange={(e) => {
+                                if (!e.target.value) return
+                                onApplyStyle({ [row.key]: e.target.value }, `Đổi ${row.label}`)
+                              }}
+                            >
+                              {!row.options?.includes(getStyleValue(row.key)) && (
+                                <option value="">{getStyleValue(row.key) || '<mặc định>'}</option>
+                              )}
+                              {row.options?.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+
+                          {row.kind === 'color' && (
+                            <div className="pm-propgrid__color-cell">
+                              <input
+                                type="color"
+                                className="pm-propgrid__swatch"
+                                value={toSafeColorHex(getStyleValue(row.key))}
+                                onFocus={() => setSelectedRowKey(row.key)}
+                                onChange={(e) => {
+                                  const val = e.target.value
+                                  setStyleDrafts((prev) => ({ ...prev, [row.key]: val }))
+                                  onApplyStyle(buildStylePatch(row.key, val), `Đổi ${row.label}`)
+                                }}
+                                title={`Chọn màu ${row.label}`}
+                              />
+                              <input
+                                type="text"
+                                className="pm-propgrid__input"
+                                value={getStyleValue(row.key)}
+                                onFocus={() => setSelectedRowKey(row.key)}
+                                onChange={(e) =>
+                                  setStyleDrafts((prev) => ({ ...prev, [row.key]: e.target.value }))
+                                }
+                                onBlur={(e) => commitStyleField(row.key, row.label, e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    commitStyleField(row.key, row.label, e.currentTarget.value)
+                                    e.currentTarget.blur()
+                                  }
+                                }}
+                              />
+                              {onPickColor && row.colorProp && (
+                                <button
+                                  type="button"
+                                  className="pm-propgrid__ellipsis"
+                                  onClick={() => onPickColor(row.colorProp!)}
+                                  title="Hút màu trực tiếp từ Canvas"
+                                >
+                                  <Pipette size={11} />
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {row.kind === 'text' && (
+                            <input
+                              type="text"
+                              className="pm-propgrid__input"
+                              value={getStyleValue(row.key)}
+                              placeholder={row.placeholder}
+                              onFocus={() => setSelectedRowKey(row.key)}
+                              onChange={(e) =>
+                                setStyleDrafts((prev) => ({ ...prev, [row.key]: e.target.value }))
+                              }
+                              onBlur={(e) => commitStyleField(row.key, row.label, e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  commitStyleField(row.key, row.label, e.currentTarget.value)
+                                  e.currentTarget.blur()
+                                }
+                              }}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+              </div>
+            )
+          })
+        )}
+      </div>
+
+      {/* Khung mô tả thuộc tính 2 dòng chuẩn Classic Desktop IDE */}
+      <div className="pm-propgrid__desc">
+        <div className="pm-propgrid__desc-top">
+          <b>{activeRowDef.cssName}</b>
+          {isLocatingSource ? (
+            <span className="pm-propgrid__source muted">Đang dò tệp nguồn…</span>
+          ) : sourceFileLabel ? (
+            <button
+              type="button"
+              className="pm-propgrid__source"
+              onClick={onOpenCodeTab}
+              title="Mở tab Mã nguồn thật"
+            >
+              {sourceFileLabel}
+            </button>
+          ) : null}
+        </div>
+        <p>{activeRowDef.description}</p>
+      </div>
+    </div>
+  )
+}
+
+export default ClassicPropertyGrid

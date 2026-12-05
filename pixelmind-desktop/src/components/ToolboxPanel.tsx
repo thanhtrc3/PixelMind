@@ -36,7 +36,9 @@ import {
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import type { CustomToolboxPart, InsertPlacement, ProjectComponent, ProjectScanResult, ToolboxGroupId } from '@shared/toolbox'
+import { resolvePartVariant } from '@shared/toolbox'
 import { api } from '../lib/bridge'
+import { buildPartPreviewDocument, shouldUseLivePartPreview } from '../lib/partPreview'
 import { PARTS, matchesQuery } from '../data/toolbox'
 import type { Part } from '../data/toolbox'
 import {
@@ -455,8 +457,98 @@ const ElementCatalogPanel = ({ onShowToast, onNeedPreview }: Pick<ToolboxPanelPr
 
 /* ─────────────────────── Tab: Linh kiện mẫu ─────────────────────── */
 
-const PartPreviewImage = ({ src, alt }: { src?: string; alt: string }) => {
+interface PartPreviewProps {
+  src?: string
+  alt: string
+  html?: string
+  css?: string
+  isCustom?: boolean
+  hasVariantOverride?: boolean
+}
+
+const PartPreview = ({ src, alt, html, css, isCustom, hasVariantOverride }: PartPreviewProps) => {
   const [hasError, setHasError] = useState(false)
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  const [isVisible, setIsVisible] = useState(false)
+  const [boxSize, setBoxSize] = useState({ width: 220, height: 120 })
+
+  const useLive = shouldUseLivePartPreview({ html, preview: src, isCustom, hasVariantOverride })
+
+  // Chỉ mount iframe cho các thẻ gần khung nhìn để giới hạn RAM và giữ cuộn mượt
+  useEffect(() => {
+    if (!useLive) return
+    const el = hostRef.current
+    if (!el) return
+    if (typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true)
+      return
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0]
+        if (entry) setIsVisible(entry.isIntersecting)
+      },
+      { rootMargin: '160px 0px' },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [useLive])
+
+  // Tự tính tỷ lệ thu phóng khi người dùng kéo rộng/thu hẹp sidebar
+  useEffect(() => {
+    if (!useLive) return
+    const el = hostRef.current
+    if (!el) return
+    const sync = () => {
+      const w = el.clientWidth
+      const h = el.clientHeight
+      if (w > 0 && h > 0) {
+        setBoxSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
+      }
+    }
+    sync()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [useLive])
+
+  const doc = useMemo(
+    () => (useLive && isVisible ? buildPartPreviewDocument(html || '', css || '') : null),
+    [useLive, isVisible, html, css],
+  )
+
+  if (useLive) {
+    const virtualW = doc?.virtualWidth ?? 640
+    const scale = Math.max(0.15, Math.min(1, boxSize.width / virtualW))
+    const virtualH = Math.ceil(boxSize.height / scale)
+    return (
+      <div
+        ref={hostRef}
+        className={`pm-part-live-preview${doc?.theme === 'light' ? ' is-light' : ''}`}
+        aria-label={alt}
+      >
+        {doc ? (
+          <iframe
+            className="pm-part-live-preview__frame"
+            title={alt}
+            sandbox=""
+            loading="lazy"
+            tabIndex={-1}
+            aria-hidden="true"
+            srcDoc={doc.srcDoc}
+            style={{
+              width: virtualW,
+              height: virtualH,
+              transform: `scale(${scale})`,
+            }}
+          />
+        ) : (
+          <div className="pm-part-live-preview__placeholder" />
+        )}
+      </div>
+    )
+  }
 
   if (hasError || !src) {
     return (
@@ -628,28 +720,26 @@ const PartLibraryPanel = ({
           />
         </div>
       </div>
-      {/* Hàng 2: Nút tạo Part */}
-      <div style={{ display: 'flex', gap: 5, padding: '5px 8px 6px' }}>
+      {/* Hàng 2: Nút tạo Part (tự xếp xuống hàng khi sidebar hẹp, không chồng chữ) */}
+      <div className="pm-toolbox-part-actions">
         <button
           type="button"
-          className="btn primary"
+          className="btn primary pm-toolbox-part-btn"
           onClick={() => setCreateModalOpen(true)}
           title="Tạo Part mới từ mã HTML/CSS hoặc tải ảnh"
-          style={{ flex: 1, height: 26, padding: '0 8px', fontSize: 11, whiteSpace: 'nowrap', gap: 4, minWidth: 0 }}
         >
-          <Plus size={12} />
+          <Plus size={12} style={{ flexShrink: 0 }} />
           <span>Tạo Part</span>
         </button>
         <button
           type="button"
-          className="btn secondary"
+          className="btn secondary pm-toolbox-part-btn"
           onClick={() => {
             window.dispatchEvent(new CustomEvent('pixelmind:start-part-lasso'))
           }}
           title="Khoanh vùng nhiều phần tử trên Canvas để lưu thành Part mới"
-          style={{ flex: 1, height: 26, padding: '0 8px', fontSize: 11, whiteSpace: 'nowrap', gap: 4, minWidth: 0, borderColor: 'rgba(99, 102, 241, 0.4)', color: '#c7d2fe' }}
         >
-          <BoxSelect size={12} />
+          <BoxSelect size={12} style={{ flexShrink: 0 }} />
           <span>Khoanh vùng</span>
         </button>
       </div>
@@ -673,7 +763,14 @@ const PartLibraryPanel = ({
       </div>
 
       <div className="pm-toolbox-parts">
-        {filtered.map((part: any) => (
+        {filtered.map((part: any) => {
+          const custom = part.isCustom ? customParts.find((p) => p.id === part.id) : undefined
+          const activeVariantId = custom ? (variantByPart[part.id] ?? custom.variants?.[0]?.id ?? null) : null
+          const resolvedPart = custom ? resolvePartVariant(custom, activeVariantId) : null
+          const hasVariantOverride = Boolean(
+            custom && variantByPart[part.id] && variantByPart[part.id] !== custom.variants?.[0]?.id,
+          )
+          return (
           <div
             key={part.id}
             className={`pm-toolbox-part ${part.draggable ? '' : 'is-blocked'}`}
@@ -682,7 +779,14 @@ const PartLibraryPanel = ({
             onDragEnd={endDrag}
           >
             <div className="pm-toolbox-part__preview">
-              <PartPreviewImage src={part.preview} alt={part.name} />
+              <PartPreview
+                src={part.preview}
+                alt={part.name}
+                html={resolvedPart?.html ?? part.html}
+                css={resolvedPart?.css ?? part.css}
+                isCustom={part.isCustom}
+                hasVariantOverride={hasVariantOverride}
+              />
             </div>
             <div className="pm-toolbox-part__body">
               <div className="pm-toolbox-part__hd">
@@ -749,7 +853,8 @@ const PartLibraryPanel = ({
               </div>
             </div>
           </div>
-        ))}
+          )
+        })}
       </div>
 
       <SavePartModal
@@ -1022,18 +1127,17 @@ const ToolboxPanel = ({ projectPath, onShowToast, onNeedPreview }: ToolboxPanelP
   return (
     <div className="pm-toolbox">
       <div className="pm-ws-hd" style={{ position: 'relative' }}>
-        <span className="pm-ws-hd__title">
+        <span className="pm-ws-hd__title" title="Hộp công cụ (Ctrl+Alt+X)">
           <Boxes size={13} /> Hộp công cụ
         </span>
-        <div className="pm-ws-hd__actions" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <span className="pm-toolbox-kbd">Ctrl+Alt+X</span>
+        <div className="pm-ws-hd__actions">
           <button
             className="pm-ibtn"
             onClick={(e) => {
               e.stopPropagation()
               setIsMenuOpen((v) => !v)
             }}
-            title="Tùy chọn Hộp công cụ"
+            title="Tùy chọn Hộp công cụ (Ctrl+Alt+X)"
           >
             <MoreHorizontal size={13} />
           </button>
@@ -1076,14 +1180,29 @@ const ToolboxPanel = ({ projectPath, onShowToast, onNeedPreview }: ToolboxPanelP
       </div>
 
       <div className="pm-toolbox-tabs">
-        <button className={tab === 'elements' ? 'active' : ''} onClick={() => setTab('elements')}>
-          Phần tử <em>{TOOLBOX_ELEMENT_COUNT}</em>
+        <button
+          className={tab === 'elements' ? 'active' : ''}
+          onClick={() => setTab('elements')}
+          title={`Phần tử (${TOOLBOX_ELEMENT_COUNT})`}
+        >
+          <span>Phần tử</span>
+          <em>{TOOLBOX_ELEMENT_COUNT}</em>
         </button>
-        <button className={tab === 'parts' ? 'active' : ''} onClick={() => setTab('parts')}>
-          Linh kiện <em>{PARTS.length + customPartCount}</em>
+        <button
+          className={tab === 'parts' ? 'active' : ''}
+          onClick={() => setTab('parts')}
+          title={`Linh kiện (${PARTS.length + customPartCount})`}
+        >
+          <span>Linh kiện</span>
+          <em>{PARTS.length + customPartCount}</em>
         </button>
-        <button className={tab === 'project' ? 'active' : ''} onClick={() => setTab('project')}>
-          Của dự án <em>{projectCount ?? '…'}</em>
+        <button
+          className={tab === 'project' ? 'active' : ''}
+          onClick={() => setTab('project')}
+          title={`Của dự án (${projectCount ?? '…'})`}
+        >
+          <span>Dự án</span>
+          <em>{projectCount ?? '…'}</em>
         </button>
       </div>
 
