@@ -959,6 +959,10 @@ export const WorkspaceSidebar = ({
   useEffect(() => {
     const handleMessage = (e: MessageEvent) => {
       if (!e.data || typeof e.data !== 'object') return
+      // Bỏ qua thông điệp từ các iframe phụ (MultiPageCanvas / MultiViewport) để không ghi đè cây Layers.
+      const primaryIframe = (document.querySelector('iframe.canvas__iframe') ||
+        document.querySelector('.canvas__frame iframe')) as HTMLIFrameElement | null
+      if (primaryIframe?.contentWindow && e.source !== primaryIframe.contentWindow) return
       if (e.data.type === 'PM_DOM_TREE') {
         const payload = e.data.payload
         if (Array.isArray(payload)) {
@@ -1483,10 +1487,14 @@ export const WorkspaceSidebar = ({
     const isCollapsed = !pagesSearch.trim() && Boolean(collapsedGroups[node.key])
     const page = node.page
     const dynamic = page ? isDynamicRoute(page) : false
+    const curLower = (currentRoute || '').toLowerCase()
+    const pageLower = (page?.route || '').toLowerCase()
     const isActive =
-      page &&
-      (currentRoute === page.route ||
-        (currentRoute && page.route !== '/' && currentRoute.startsWith(page.route)))
+      Boolean(page) &&
+      (curLower === pageLower ||
+        (curLower === '/' && pageLower === '/home') ||
+        (curLower === '/home' && pageLower === '/') ||
+        (Boolean(curLower) && pageLower !== '/' && curLower.startsWith(`${pageLower}/`)))
 
     const title = page?.title || (node.path === '/' ? 'Trang chủ' : node.segment)
     const isVirtualContainer = !page
@@ -1515,7 +1523,7 @@ export const WorkspaceSidebar = ({
           }
         >
           {/* Mũi tên gập/mở nếu có trang con */}
-          {hasChildren ? (
+          {hasChildren && (
             <span
               className={`pm-page-node__toggle ${isCollapsed ? 'collapsed' : ''}`}
               onClick={(e) => {
@@ -1524,10 +1532,8 @@ export const WorkspaceSidebar = ({
               }}
               title={isCollapsed ? 'Mở rộng trang con' : 'Thu gọn trang con'}
             >
-              <ChevronDown size={13} />
+              <ChevronDown size={12} />
             </span>
-          ) : (
-            <span style={{ width: 14, flexShrink: 0 }} />
           )}
 
           {/* Icon */}
@@ -1548,7 +1554,7 @@ export const WorkspaceSidebar = ({
           {/* Tiêu đề & route */}
           <div className="pm-page-node__content">
             <div className="pm-page-node__title">
-              {title}
+              <span className="pm-page-node__title-txt">{title}</span>
               {hasChildren && <span className="pm-page-node__count">{node.children.length}</span>}
             </div>
             <div className="pm-page-node__route">{node.path}</div>
@@ -2025,7 +2031,7 @@ export const WorkspaceSidebar = ({
           <>
             <div className="pm-ws-hd">
               <span className="pm-ws-hd__title" title="Phân cấp phần tử">
-                <Layers size={13} />
+                <Layers size={13} /> Phân cấp
               </span>
               <div className="pm-ws-hd__actions">
                 {selectedLayerId && (
@@ -2361,8 +2367,8 @@ export const WorkspaceSidebar = ({
                   onClick={() => void handleAddImages()}
                   title="Chọn ảnh từ máy tính để copy vào thư mục assets/ của dự án"
                 >
-                  <Plus size={13} />
-                  <span>Thêm ảnh từ máy tính</span>
+                  <Plus size={12} style={{ flexShrink: 0 }} />
+                  <span>Thêm ảnh</span>
                 </button>
                 <button
                   className="pm-asset-add pm-asset-optimize-tool"
@@ -2377,8 +2383,8 @@ export const WorkspaceSidebar = ({
                       : 'Chọn một ảnh mẫu trong lưới để tối ưu'
                   }
                 >
-                  <Wand2 size={13} />
-                  <span>Tối ưu ảnh mẫu</span>
+                  <Wand2 size={12} style={{ flexShrink: 0 }} />
+                  <span>Tối ưu</span>
                 </button>
               </div>
               {assets.length === 0 ? (
@@ -2543,7 +2549,7 @@ export const WorkspaceSidebar = ({
               )}
 
               {/* Phân nhóm: Màu, Chữ, Khoảng cách, Bo góc, Màn hình, Biến */}
-              <div className="pm-design-subnav" style={{ flexWrap: 'wrap', gap: 2 }}>
+              <div className="pm-design-subnav">
                 <button
                   type="button"
                   className={`pm-design-subnav__btn ${tokenSubtab === 'colors' ? 'active' : ''}`}

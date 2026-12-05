@@ -151,6 +151,8 @@ export interface PageFilePreview {
   exists: boolean
   /** Lý do không hỗ trợ hoặc không thể tạo tệp. */
   reason?: string
+  /** Các tệp đi kèm sẽ được tạo hoặc cập nhật (vd: Controller, routes/web.php). */
+  relatedFiles?: string[]
 }
 
 export type VersionStatus = 'ok' | 'review' | 'error'

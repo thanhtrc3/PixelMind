@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { buildTemplate, scaffoldPageFile, trashPageFile } from '../electron/main/pages.ts'
+import { buildTemplate, resolvePageTarget, scaffoldPageFile, trashPageFile } from '../electron/main/pages.ts'
 
 test('buildTemplate produces header, main container, and footer for all template kinds', () => {
-  const kinds = ['next-app', 'next-pages', 'vue', 'sveltekit', 'astro', 'html', 'razor']
+  const kinds = ['next-app', 'next-pages', 'vue', 'sveltekit', 'astro', 'html', 'razor', 'razor-pages', 'laravel']
 
   for (const kind of kinds) {
     const code = buildTemplate(kind, 'Sản phẩm mới', '/products/new')
@@ -141,11 +141,12 @@ test('scaffoldPageFile syncs Razor view with _Layout.cshtml and wires MVC contro
 
     const controllerContent = await fs.readFile(controllerPath, 'utf8')
     assert.ok(controllerContent.includes('[HttpGet("/Product/tesst")]'))
-    assert.ok(controllerContent.includes('public IActionResult PageTesst() => View("Tesst");'))
+    assert.ok(controllerContent.includes('public IActionResult Tesst() => View("Tesst");'))
 
     await trashPageFile(tempDir, 'Views/Product/Tesst.cshtml')
     const afterTrash = await fs.readFile(controllerPath, 'utf8')
-    assert.ok(!afterTrash.includes('PageTesst'), 'Xoá trang phải gỡ action tự tạo khỏi Controller')
+    assert.ok(!afterTrash.includes('Tesst'), 'Xoá trang phải gỡ action tự tạo khỏi Controller')
+    assert.ok(afterTrash.includes('public IActionResult Index()'), 'Giữ nguyên Controller khi vẫn còn action khác')
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true })
   }
@@ -213,5 +214,118 @@ test('scaffoldPageFile syncs HTML page head, header, and footer from index.html'
     assert.ok(!html.includes('🌐</span> PixelMind'))
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('resolvePageTarget & scaffoldPageFile tạo Views/Test/Index.cshtml + Controllers/TestController.cs chuẩn ASP.NET MVC', async () => {
+  const tempDir = await fs.mkdtemp(join(tmpdir(), 'pm-razor-mvc-folder-'))
+  try {
+    await fs.mkdir(join(tempDir, 'Views', 'Home'), { recursive: true })
+    await fs.mkdir(join(tempDir, 'Views', 'Shared'), { recursive: true })
+    await fs.mkdir(join(tempDir, 'Controllers'), { recursive: true })
+
+    await fs.writeFile(
+      join(tempDir, 'Views', 'Shared', '_Layout.cshtml'),
+      '<!doctype html><html><head></head><body><main>@RenderBody()</main></body></html>',
+      'utf8',
+    )
+    const homeCtrl = join(tempDir, 'Controllers', 'HomeController.cs')
+    await fs.writeFile(
+      homeCtrl,
+      'using Microsoft.AspNetCore.Mvc;\nnamespace ToanVanShop.Controllers;\npublic class HomeController : Controller\n{\n    public IActionResult Index() => View();\n}\n',
+      'utf8',
+    )
+
+    const target = await resolvePageTarget(tempDir, '/test')
+    assert.equal(target.relativePath, 'Views/Test/Index.cshtml')
+    assert.deepEqual(target.relatedFiles, ['Controllers/TestController.cs'])
+
+    const nestedTarget = await resolvePageTarget(tempDir, '/test/detail')
+    assert.equal(nestedTarget.relativePath, 'Views/Test/Detail.cshtml')
+    assert.deepEqual(nestedTarget.relatedFiles, ['Controllers/TestController.cs'])
+
+    await scaffoldPageFile(target, 'Test')
+    const viewStat = await fs.stat(join(tempDir, 'Views', 'Test', 'Index.cshtml'))
+    assert.ok(viewStat.isFile())
+
+    const testCtrl = join(tempDir, 'Controllers', 'TestController.cs')
+    const ctrlContent = await fs.readFile(testCtrl, 'utf8')
+    assert.ok(ctrlContent.includes('namespace ToanVanShop.Controllers;'))
+    assert.ok(ctrlContent.includes('public class TestController : Controller'))
+    assert.ok(ctrlContent.includes('[HttpGet("/test")]'))
+    assert.ok(ctrlContent.includes('[HttpGet("/test/index")]'))
+    assert.ok(ctrlContent.includes('public IActionResult Index() => View();'))
+
+    // HomeController tuyệt đối không bị sửa khi tạo /test
+    const homeContent = await fs.readFile(homeCtrl, 'utf8')
+    assert.ok(!homeContent.includes('Test'))
+
+    // Xoá trang /test phải dọn cả Views/Test/ lẫn Controllers/TestController.cs trống
+    await trashPageFile(tempDir, 'Views/Test/Index.cshtml')
+    await assert.rejects(() => fs.stat(testCtrl), 'Phải xoá Controller rỗng sau khi xoá trang duy nhất của nó')
+    await assert.rejects(() => fs.stat(join(tempDir, 'Views', 'Test')), 'Phải xoá thư mục Views/Test rỗng')
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('scaffoldPageFile hỗ trợ thư mục + index + controller/router cho Razor Pages, Laravel, Nuxt/Vue, Astro và Next Pages', async () => {
+  // 1. ASP.NET Razor Pages (Pages/)
+  const rpDir = await fs.mkdtemp(join(tmpdir(), 'pm-razor-pages-'))
+  try {
+    await fs.mkdir(join(rpDir, 'Pages'), { recursive: true })
+    const rpTarget = await resolvePageTarget(rpDir, '/test')
+    assert.equal(rpTarget.kind, 'razor-pages')
+    assert.equal(rpTarget.relativePath, 'Pages/Test/Index.cshtml')
+    await scaffoldPageFile(rpTarget, 'Test')
+    const rpHtml = await fs.readFile(join(rpDir, 'Pages', 'Test', 'Index.cshtml'), 'utf8')
+    assert.ok(rpHtml.startsWith('@page\n'))
+  } finally {
+    await fs.rm(rpDir, { recursive: true, force: true })
+  }
+
+  // 2. Laravel (Blade + Controller + routes/web.php)
+  const lvDir = await fs.mkdtemp(join(tmpdir(), 'pm-laravel-'))
+  try {
+    await fs.mkdir(join(lvDir, 'resources', 'views'), { recursive: true })
+    await fs.mkdir(join(lvDir, 'routes'), { recursive: true })
+    await fs.writeFile(join(lvDir, 'artisan'), '#!/usr/bin/env php\n', 'utf8')
+    await fs.writeFile(join(lvDir, 'routes', 'web.php'), "<?php\nuse Illuminate\\Support\\Facades\\Route;\n", 'utf8')
+
+    const lvTarget = await resolvePageTarget(lvDir, '/test')
+    assert.equal(lvTarget.kind, 'laravel')
+    assert.equal(lvTarget.relativePath, 'resources/views/test/index.blade.php')
+    assert.deepEqual(lvTarget.relatedFiles, ['app/Http/Controllers/TestController.php', 'routes/web.php'])
+
+    await scaffoldPageFile(lvTarget, 'Test')
+    const ctrlPhp = await fs.readFile(join(lvDir, 'app', 'Http', 'Controllers', 'TestController.php'), 'utf8')
+    assert.ok(ctrlPhp.includes('class TestController extends Controller'))
+    assert.ok(ctrlPhp.includes("return view('test.index');"))
+    const routesPhp = await fs.readFile(join(lvDir, 'routes', 'web.php'), 'utf8')
+    assert.ok(routesPhp.includes("Route::get('/test', [\\App\\Http\\Controllers\\TestController::class, 'index']);"))
+
+    await trashPageFile(lvDir, 'resources/views/test/index.blade.php')
+    await assert.rejects(() => fs.stat(join(lvDir, 'app', 'Http', 'Controllers', 'TestController.php')))
+    assert.ok(!(await fs.readFile(join(lvDir, 'routes', 'web.php'), 'utf8')).includes("'/test'"))
+  } finally {
+    await fs.rm(lvDir, { recursive: true, force: true })
+  }
+
+  // 3. Nuxt / Vue, Astro, Next.js Pages Router: đều tạo folder/index.<ext>
+  const frameworks = [
+    { deps: { nuxt: '3.0.0' }, dir: 'pages', expected: 'pages/test/index.vue' },
+    { deps: { astro: '4.0.0' }, dir: 'src/pages', expected: 'src/pages/test/index.astro' },
+    { deps: { next: '15.0.0' }, dir: 'pages', expected: 'pages/test/index.jsx' },
+  ]
+  for (const fw of frameworks) {
+    const dir = await fs.mkdtemp(join(tmpdir(), 'pm-fw-folder-'))
+    try {
+      await fs.mkdir(join(dir, ...fw.dir.split('/')), { recursive: true })
+      await fs.writeFile(join(dir, 'package.json'), JSON.stringify({ dependencies: fw.deps }), 'utf8')
+      const target = await resolvePageTarget(dir, '/test')
+      assert.equal(target.relativePath, fw.expected)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
   }
 })

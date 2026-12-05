@@ -10,6 +10,8 @@ export type PageTemplateKind =
   | 'astro'
   | 'html'
   | 'razor'
+  | 'razor-pages'
+  | 'laravel'
   | 'php'
 
 export interface PageFileTarget extends PageFilePreview {
@@ -178,15 +180,27 @@ export async function resolvePageTarget(
     hasNonJsMarker(root),
   ])
 
-  // Kiểm tra dự án ASP.NET Core MVC hoặc Razor Pages
+  // Kiểm tra dự án ASP.NET Core MVC (Views/) hoặc Razor Pages (Pages/)
+  // Lưu ý Windows không phân biệt hoa/thường: thư mục `pages/` của Nuxt/Next/Astro KHÔNG phải Razor Pages.
   const cshtmlFiles = await collectFiles(root, ['.cshtml'], 4)
-  if (
+  let hasDotNetMarker = false
+  let rootEntryNames: string[] = []
+  try {
+    rootEntryNames = await fs.readdir(root)
+    hasDotNetMarker = rootEntryNames.some(
+      (name) => /\.(csproj|sln|slnx|fsproj|vbproj|cshtml|razor)$/i.test(name) || /^(Program|Startup)\.cs$/i.test(name),
+    )
+  } catch {}
+  const hasExactViewsDir = rootEntryNames.includes('Views') && (await dirExists(join(root, 'Views')))
+  const hasExactPagesDir = rootEntryNames.includes('Pages') && (await dirExists(join(root, 'Pages')))
+  const isAspNetProject =
     cshtmlFiles.length > 0 ||
-    (await dirExists(join(root, 'Views'))) ||
-    (await dirExists(join(root, 'Pages')))
-  ) {
+    hasDotNetMarker ||
+    (deps.size === 0 && (hasExactViewsDir || hasExactPagesDir))
+
+  if (isAspNetProject) {
     let baseViews = ''
-    if (await dirExists(join(root, 'Views'))) {
+    if (hasExactViewsDir || ((cshtmlFiles.length > 0 || hasDotNetMarker) && (await dirExists(join(root, 'Views'))))) {
       baseViews = 'Views'
     } else {
       const match = cshtmlFiles.find((f) => /(?:^|[\\/])Views[\\/]/i.test(f))
@@ -201,23 +215,29 @@ export async function resolvePageTarget(
     if (baseViews) {
       const segments = routeSegments(route)
       if (segments) {
+        const appPrefix = baseViews.includes('/') ? baseViews.slice(0, baseViews.lastIndexOf('/')) : ''
+        const controllerBase = appPrefix ? `${appPrefix}/Controllers` : 'Controllers'
         let relPath = ''
+        let controllerName = 'Home'
         if (segments.length === 0) {
           relPath = `${baseViews}/Home/Index.cshtml`
+          controllerName = 'Home'
         } else if (segments.length === 1) {
-          const cap = segments[0].charAt(0).toUpperCase() + segments[0].slice(1)
-          relPath = `${baseViews}/Home/${cap}.cshtml`
+          controllerName = toPascalIdentifier(segments[0])
+          relPath = `${baseViews}/${controllerName}/Index.cshtml`
         } else {
-          const c1 = segments[0].charAt(0).toUpperCase() + segments[0].slice(1)
-          const c2 = segments[1].charAt(0).toUpperCase() + segments[1].slice(1)
-          relPath = `${baseViews}/${c1}/${c2}.cshtml`
+          controllerName = toPascalIdentifier(segments[0])
+          const actionView = toPascalIdentifier(segments[1])
+          relPath = `${baseViews}/${controllerName}/${actionView}.cshtml`
         }
         const absolutePath = join(root, ...relPath.split('/'))
         const exists = await fileExists(absolutePath)
+        const controllerRel = `${controllerBase}/${controllerName}Controller.cs`
         return {
           supported: true,
-          label: 'ASP.NET Core (Razor)',
+          label: 'ASP.NET Core MVC (Razor)',
           relativePath: relPath,
+          relatedFiles: [controllerRel],
           exists,
           reason: exists ? `Tệp ${relPath} đã tồn tại.` : undefined,
           kind: 'razor',
@@ -226,9 +246,90 @@ export async function resolvePageTarget(
         }
       }
     }
+
+    // Dự án ASP.NET Core Razor Pages (chỉ có thư mục Pages/, không có Views/)
+    let basePages = ''
+    if (hasExactPagesDir || ((cshtmlFiles.length > 0 || hasDotNetMarker) && (await dirExists(join(root, 'Pages'))))) {
+      basePages = 'Pages'
+    } else {
+      const match = cshtmlFiles.find((f) => /(?:^|[\\/])Pages[\\/]/i.test(f))
+      if (match) {
+        const norm = match.replace(/\\/g, '/')
+        const idx = norm.search(/(?:^|\/)Pages\//i)
+        const prefix = norm.slice(0, idx).replace(/^\/+|\/+$/g, '')
+        basePages = prefix ? `${prefix}/Pages` : 'Pages'
+      }
+    }
+
+    if (basePages) {
+      const segments = routeSegments(route)
+      if (segments) {
+        let relPath = ''
+        if (segments.length === 0) {
+          relPath = `${basePages}/Index.cshtml`
+        } else if (segments.length === 1) {
+          relPath = `${basePages}/${toPascalIdentifier(segments[0])}/Index.cshtml`
+        } else {
+          relPath = `${basePages}/${segments.map(toPascalIdentifier).join('/')}.cshtml`
+        }
+        const absolutePath = join(root, ...relPath.split('/'))
+        const exists = await fileExists(absolutePath)
+        return {
+          supported: true,
+          label: 'ASP.NET Core (Razor Pages)',
+          relativePath: relPath,
+          exists,
+          reason: exists ? `Tệp ${relPath} đã tồn tại.` : undefined,
+          kind: 'razor-pages',
+          absolutePath,
+          route,
+        }
+      }
+    }
   }
 
-  // Kiểm tra dự án PHP
+  // Kiểm tra dự án Laravel (artisan hoặc composer.json + resources/views)
+  const isLaravel =
+    (await fileExists(join(root, 'artisan'))) ||
+    ((await fileExists(join(root, 'composer.json'))) && (await dirExists(join(root, 'resources', 'views'))))
+  if (isLaravel) {
+    const segments = routeSegments(route)
+    if (!segments) {
+      return unsupported(
+        'Laravel',
+        'Route chứa tham số động hoặc ký tự chưa hỗ trợ. Hãy tạo trang ở chế độ chỉ metadata.',
+        route,
+      )
+    }
+    const ctrlName = segments.length === 0 ? 'Home' : toPascalIdentifier(segments[0])
+    const relPath =
+      segments.length === 0
+        ? ((await fileExists(join(root, 'resources', 'views', 'welcome.blade.php')))
+            ? 'resources/views/welcome.blade.php'
+            : 'resources/views/home/index.blade.php')
+        : segments.length === 1
+          ? `resources/views/${segments[0]}/index.blade.php`
+          : `resources/views/${segments.join('/')}.blade.php`
+    const absolutePath = join(root, ...relPath.split('/'))
+    const exists = await fileExists(absolutePath)
+    const relatedFiles = [`app/Http/Controllers/${ctrlName}Controller.php`]
+    if (await fileExists(join(root, 'routes', 'web.php'))) {
+      relatedFiles.push('routes/web.php')
+    }
+    return {
+      supported: true,
+      label: 'Laravel (Blade + Controller)',
+      relativePath: relPath,
+      relatedFiles,
+      exists,
+      reason: exists ? `Tệp ${relPath} đã tồn tại.` : undefined,
+      kind: 'laravel',
+      absolutePath,
+      route,
+    }
+  }
+
+  // Kiểm tra dự án PHP thuần
   const hasPhp =
     (await fileExists(join(root, 'index.php'))) ||
     (await collectFiles(root, ['.php'], 2)).length > 0
@@ -348,13 +449,28 @@ export async function resolvePageTarget(
     relativePath = segments.length === 0 ? `page.${ext}` : `${segments.join('/')}/page.${ext}`
   } else if (kind === 'next-pages') {
     const ext = await pickNextExtension(root, baseRel)
-    relativePath = segments.length === 0 ? `index.${ext}` : `${segments.join('/')}.${ext}`
+    relativePath =
+      segments.length === 0
+        ? `index.${ext}`
+        : segments.length === 1
+          ? `${segments[0]}/index.${ext}`
+          : `${segments.join('/')}.${ext}`
   } else if (kind === 'vue') {
-    relativePath = segments.length === 0 ? 'index.vue' : `${segments.join('/')}.vue`
+    relativePath =
+      segments.length === 0
+        ? 'index.vue'
+        : segments.length === 1
+          ? `${segments[0]}/index.vue`
+          : `${segments.join('/')}.vue`
   } else if (kind === 'sveltekit') {
     relativePath = segments.length === 0 ? '+page.svelte' : `${segments.join('/')}/+page.svelte`
   } else if (kind === 'astro') {
-    relativePath = segments.length === 0 ? 'index.astro' : `${segments.join('/')}.astro`
+    relativePath =
+      segments.length === 0
+        ? 'index.astro'
+        : segments.length === 1
+          ? `${segments[0]}/index.astro`
+          : `${segments.join('/')}.astro`
   } else {
     // HTML tĩnh: dùng <route>/index.html để máy chủ tĩnh phục vụ đúng route sạch.
     relativePath = segments.length === 0 ? 'index.html' : `${segments.join('/')}/index.html`
@@ -642,8 +758,9 @@ const title = ${jsTitle}
 `
   }
 
-  if (kind === 'razor') {
-    return `@{
+  if (kind === 'razor' || kind === 'razor-pages') {
+    const pageDirective = kind === 'razor-pages' ? '@page\n' : ''
+    return `${pageDirective}@{
     ViewData["Title"] = ${jsTitle};
 }
 
@@ -699,6 +816,49 @@ const title = ${jsTitle}
         </div>
     </footer>
 </div>
+`
+  }
+
+  if (kind === 'laravel') {
+    return `<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>${htmlTitle}</title>
+  </head>
+  <body style="margin: 0; padding: 0;">
+    <div style="min-height: 100vh; display: flex; flex-direction: column; font-family: system-ui, -apple-system, sans-serif; color: #1e293b; background-color: #f8fafc">
+      <header style="background: #ffffff; border-bottom: 1px solid #e2e8f0; padding: 16px 24px">
+        <div style="max-width: 1200px; margin: 0 auto; display: flex; align-items: center; justify-content: space-between">
+          <a href="/" style="font-weight: 700; font-size: 18px; color: #0f172a; text-decoration: none; display: flex; align-items: center; gap: 8px">
+            <span>🌐</span> PixelMind
+          </a>
+          <nav style="display: flex; gap: 20px; align-items: center">
+            <a href="/" style="color: #64748b; text-decoration: none; font-size: 14px; font-weight: 500">Trang chủ</a>
+            <a href="#" style="color: #2563eb; text-decoration: none; font-size: 14px; font-weight: 600">${htmlTitle}</a>
+          </nav>
+        </div>
+      </header>
+      <main style="flex: 1; max-width: 1200px; width: 100%; margin: 0 auto; padding: 40px 24px">
+        <div style="background: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; padding: 32px; box-shadow: 0 1px 3px rgba(0,0,0,0.05)">
+          <h1 style="font-size: 28px; font-weight: 700; color: #0f172a; margin-top: 0; margin-bottom: 8px">${htmlTitle}</h1>
+          <p style="color: #64748b; font-size: 15px; margin-bottom: 24px">Trang <code>${htmlRoute}</code> được tạo bởi PixelMind.</p>
+          <section id="features" style="margin-bottom: 24px">
+            <h2 style="font-size: 22px; color: #0f172a">Điểm nổi bật</h2>
+            <p style="color: #64748b; line-height: 1.6">Thông tin rõ ràng — bắt đầu kéo thả linh kiện từ Hộp công cụ vào đây.</p>
+          </section>
+          <section id="contact" style="border-radius: 12px; padding: 20px; background: #f1f5f9">
+            <h2 style="color: #0f172a; margin-top: 0">Bạn muốn tìm hiểu thêm?</h2>
+          </section>
+        </div>
+      </main>
+      <footer style="background: #ffffff; border-top: 1px solid #e2e8f0; padding: 24px; text-align: center; color: #64748b; font-size: 14px">
+        <p style="margin: 0">&copy; 2026 PixelMind. Tất cả quyền được bảo lưu. · <a href="#" style="color: #64748b; text-decoration: none">Chính sách bảo mật</a></p>
+      </footer>
+    </div>
+  </body>
+</html>
 `
   }
 
@@ -825,8 +985,37 @@ $pageRoute = ${JSON.stringify(route)};
 `
 }
 
-/** Tên action C# hợp lệ từ tên tệp view: "22" → "Page22", "my-page" → "PageMyPage". */
+const RESERVED_IDENTIFIERS = new Set([
+  'abstract', 'as', 'base', 'bool', 'break', 'byte', 'case', 'catch', 'char', 'checked', 'class', 'const',
+  'continue', 'decimal', 'default', 'delegate', 'do', 'double', 'else', 'enum', 'event', 'explicit', 'extern',
+  'false', 'finally', 'fixed', 'float', 'for', 'foreach', 'function', 'goto', 'if', 'implicit', 'in', 'int',
+  'interface', 'internal', 'is', 'lock', 'long', 'namespace', 'new', 'null', 'object', 'operator', 'out',
+  'override', 'params', 'private', 'protected', 'public', 'readonly', 'ref', 'return', 'sbyte', 'sealed',
+  'short', 'sizeof', 'stackalloc', 'static', 'string', 'struct', 'switch', 'this', 'throw', 'true', 'try',
+  'typeof', 'uint', 'ulong', 'unchecked', 'unsafe', 'ushort', 'using', 'virtual', 'void', 'volatile', 'while',
+])
+
+/** Tên thư mục/class/action PascalCase hợp lệ cho C# & PHP: "test" → "Test", "my-page" → "MyPage", "22" → "Page22". */
+function toPascalIdentifier(raw: string): string {
+  const pascal = raw
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join('')
+  if (!pascal) return 'Index'
+  if (/^\d/.test(pascal) || RESERVED_IDENTIFIERS.has(pascal.toLowerCase())) {
+    return `Page${pascal}`
+  }
+  return pascal
+}
+
+/** Tên action C# chuẩn MVC: "Index" → "Index", "Detail" → "Detail", "22" → "Page22". */
 function toActionName(viewName: string): string {
+  return toPascalIdentifier(viewName)
+}
+
+/** Tên action legacy (tương thích ngược khi xoá trang tạo ở bản cũ). */
+function toLegacyActionName(viewName: string): string {
   const pascal = viewName
     .split(/[^A-Za-z0-9]+/)
     .filter(Boolean)
@@ -888,24 +1077,63 @@ function findCSharpBlockClose(content: string, openIdx: number): number {
   return -1
 }
 
-/** Nối route MVC vào controller: chèn `[HttpGet("<route>")] public IActionResult PageX() => View("X");`. */
-async function wireRazorAction(target: PageFileTarget): Promise<void> {
-  const parts = target.relativePath.replace(/\\/g, '/').split('/').filter(Boolean)
+/** Phân tích thông tin Controller + View từ đường dẫn tương đối (`Views/Tesst.cshtml` hoặc `Views/Home/Tesst.cshtml`). */
+function parseRazorViewPath(relativePath: string): {
+  viewIdx: number
+  parts: string[]
+  controllerName: string
+  viewName: string
+  viewRef: string
+} | null {
+  const parts = relativePath.replace(/\\/g, '/').split('/').filter(Boolean)
   const viewIdx = parts.findIndex((part) => part.toLowerCase() === 'views')
-  if (viewIdx < 0 || parts.length !== viewIdx + 3) return
+  if (viewIdx < 0) return null
 
-  const controllerName = parts[viewIdx + 1]
-  const viewName = parts[viewIdx + 2].replace(/\.cshtml$/i, '')
+  if (parts.length === viewIdx + 2) {
+    const viewName = parts[viewIdx + 1].replace(/\.cshtml$/i, '')
+    const viewRef = `~/${parts.slice(viewIdx).join('/')}`
+    return { viewIdx, parts, controllerName: 'Home', viewName, viewRef }
+  }
+  if (parts.length === viewIdx + 3) {
+    const controllerName = parts[viewIdx + 1]
+    const viewName = parts[viewIdx + 2].replace(/\.cshtml$/i, '')
+    return { viewIdx, parts, controllerName, viewName, viewRef: viewName }
+  }
+  return null
+}
+
+/** Nối route MVC vào controller: tạo `Controllers/<Name>Controller.cs` nếu chưa có và thêm action chuẩn. */
+async function wireRazorAction(target: PageFileTarget): Promise<void> {
+  const parsed = parseRazorViewPath(target.relativePath)
+  if (!parsed) return
+
+  const { viewIdx, parts, controllerName, viewName, viewRef } = parsed
   const root = projectRootOf(target)
-  const controllersDir = join(root, ...parts.slice(0, viewIdx), 'Controllers')
-  if (!(await dirExists(controllersDir))) return
+  const appRoot = join(root, ...parts.slice(0, viewIdx))
+  const controllersDir = join(appRoot, 'Controllers')
+  if (!(await dirExists(controllersDir))) {
+    // Chỉ tự tạo thư mục Controllers khi appRoot là dự án ASP.NET thật (.csproj / Program.cs / Startup.cs)
+    let hasAspNetAppMarker = false
+    try {
+      const entries = await fs.readdir(appRoot)
+      hasAspNetAppMarker = entries.some((name) => /\.(csproj|fsproj|vbproj)$/i.test(name) || /^(Program|Startup)\.cs$/i.test(name))
+    } catch {}
+    if (!hasAspNetAppMarker) return
+    await fs.mkdir(controllersDir, { recursive: true })
+  }
 
   const controllerAbs = join(controllersDir, `${controllerName}Controller.cs`)
   const actionName = toActionName(viewName)
+  const isIndexAction = viewName.toLowerCase() === 'index' && viewRef === viewName
+  const viewCall = isIndexAction ? 'View()' : `View("${viewRef}")`
+  const httpAttrs =
+    isIndexAction && target.route !== '/'
+      ? [`[HttpGet("${target.route}")]`, `[HttpGet("${target.route}/index")]`]
+      : [`[HttpGet("${target.route}")]`]
 
   if (!(await fileExists(controllerAbs))) {
-    // Dò namespace từ các controller hiện có trong thư mục Controllers
-    let ns = 'App.Controllers'
+    // Dò namespace từ các controller hiện có trong thư mục Controllers hoặc tên tệp .csproj
+    let ns = ''
     try {
       const existing = (await fs.readdir(controllersDir)).filter((f) => f.endsWith('Controller.cs'))
       for (const file of existing) {
@@ -917,14 +1145,26 @@ async function wireRazorAction(target: PageFileTarget): Promise<void> {
         }
       }
     } catch {}
+    if (!ns) {
+      try {
+        const csproj = (await fs.readdir(appRoot)).find((f) => /\.csproj$/i.test(f))
+        if (csproj) {
+          const base = toPascalIdentifier(csproj.replace(/\.csproj$/i, ''))
+          ns = `${base}.Controllers`
+        }
+      } catch {}
+    }
+    if (!ns) ns = 'App.Controllers'
+
+    const attrLines = httpAttrs.map((a) => `    ${a}`).join('\n')
     const createdController = `using Microsoft.AspNetCore.Mvc;
 
 namespace ${ns};
 
 public class ${controllerName}Controller : Controller
 {
-    [HttpGet("${target.route}")]
-    public IActionResult ${actionName}() => View("${viewName}");
+${attrLines}
+    public IActionResult ${actionName}() => ${viewCall};
 }
 `
     await fs.writeFile(controllerAbs, createdController, 'utf8')
@@ -951,18 +1191,17 @@ public class ${controllerName}Controller : Controller
   const classIndent = content.slice(lineStart, closeIdx).match(/^[ \t]*/)?.[0] ?? ''
   const memberIndent = `${classIndent}    `
   const eol = content.includes('\r\n') ? '\r\n' : '\n'
-  const snippet = `${eol}${memberIndent}[HttpGet("${target.route}")]${eol}${memberIndent}public IActionResult ${actionName}() => View("${viewName}");${eol}`
+  const attrSnippet = httpAttrs.map((a) => `${memberIndent}${a}`).join(eol)
+  const snippet = `${eol}${attrSnippet}${eol}${memberIndent}public IActionResult ${actionName}() => ${viewCall};${eol}`
   await fs.writeFile(controllerAbs, content.slice(0, lineStart) + snippet + content.slice(lineStart), 'utf8')
 }
 
-/** Gỡ action tự tạo trong Controller khi xoá trang Razor. */
+/** Gỡ action tự tạo trong Controller khi xoá trang Razor; nếu Controller rỗng thì gỡ luôn tệp Controller. */
 async function unwireRazorAction(projectPath: string, relativePath: string): Promise<void> {
-  const parts = relativePath.replace(/\\/g, '/').split('/').filter(Boolean)
-  const viewIdx = parts.findIndex((part) => part.toLowerCase() === 'views')
-  if (viewIdx < 0 || parts.length !== viewIdx + 3) return
+  const parsed = parseRazorViewPath(relativePath)
+  if (!parsed) return
 
-  const controllerName = parts[viewIdx + 1]
-  const viewName = parts[viewIdx + 2].replace(/\.cshtml$/i, '')
+  const { viewIdx, parts, controllerName, viewName, viewRef } = parsed
   const controllerAbs = join(
     rootOf(projectPath),
     ...parts.slice(0, viewIdx),
@@ -973,16 +1212,132 @@ async function unwireRazorAction(projectPath: string, relativePath: string): Pro
 
   try {
     const content = await fs.readFile(controllerAbs, 'utf8')
-    const actionName = toActionName(viewName)
-    const escapedView = viewName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const actionNames = Array.from(new Set([toActionName(viewName), toLegacyActionName(viewName)]))
+    const namesPat = actionNames.join('|')
+    const escapedRef = viewRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const viewArgPat = viewName.toLowerCase() === 'index' && viewRef === viewName ? `(?:\\s*|\\s*"${escapedRef}"\\s*)` : `\\s*"${escapedRef}"\\s*`
     const pattern = new RegExp(
-      `\\r?\\n?[ \\t]*\\[HttpGet\\("[^"]*"\\)\\]\\r?\\n[ \\t]*public\\s+IActionResult\\s+${actionName}\\(\\)\\s*=>\\s*View\\("${escapedView}"\\);\\r?\\n?`,
+      `\\r?\\n?(?:[ \\t]*\\[HttpGet\\("[^"]*"\\)\\]\\r?\\n)+[ \\t]*public\\s+IActionResult\\s+(?:${namesPat})\\(\\)\\s*=>\\s*View\\(${viewArgPat}\\);\\r?\\n?`,
       'g',
     )
     if (!pattern.test(content)) return
     const cleaned = content.replace(pattern, '\n')
+
+    // Nếu class Controller không còn member nào bên trong `{ ... }`, xoá tệp Controller trống để khỏi sót rác
+    const classMatch = new RegExp(`class\\s+${controllerName}Controller\\b`).exec(cleaned)
+    const openIdx = classMatch ? cleaned.indexOf('{', classMatch.index) : -1
+    const closeIdx = openIdx >= 0 ? findCSharpBlockClose(cleaned, openIdx) : -1
+    if (openIdx >= 0 && closeIdx > openIdx && cleaned.slice(openIdx + 1, closeIdx).trim() === '') {
+      await fs.unlink(controllerAbs).catch(() => {})
+      return
+    }
     await fs.writeFile(controllerAbs, cleaned, 'utf8')
   } catch {}
+}
+
+/** Nối Controller + routes/web.php cho trang Laravel Blade mới tạo. */
+async function wireLaravelAction(target: PageFileTarget): Promise<void> {
+  const root = projectRootOf(target)
+  const rel = target.relativePath.replace(/\\/g, '/')
+  const m = rel.match(/^resources\/views\/(.+)\.blade\.php$/i)
+  if (!m) return
+  const viewKey = m[1].replace(/\//g, '.')
+  const segs = m[1].split('/').filter(Boolean)
+  const controllerName = `${toPascalIdentifier(segs[0] || 'Home')}Controller`
+  const methodRaw = segs.length > 1 ? segs[segs.length - 1] : 'index'
+  const methodName = methodRaw.replace(/[^a-zA-Z0-9]+(.)/g, (_x, ch: string) => ch.toUpperCase()).replace(/^[^a-zA-Z_]/, 'page') || 'index'
+
+  const controllersDir = join(root, 'app', 'Http', 'Controllers')
+  await fs.mkdir(controllersDir, { recursive: true })
+  const controllerAbs = join(controllersDir, `${controllerName}.php`)
+
+  if (!(await fileExists(controllerAbs))) {
+    const php = `<?php
+
+namespace App\\Http\\Controllers;
+
+class ${controllerName} extends Controller
+{
+    public function ${methodName}()
+    {
+        return view('${viewKey}');
+    }
+}
+`
+    await fs.writeFile(controllerAbs, php, 'utf8')
+  } else {
+    const content = await fs.readFile(controllerAbs, 'utf8')
+    if (!new RegExp(`function\\s+${methodName}\\s*\\(`, 'i').test(content)) {
+      const classMatch = new RegExp(`class\\s+${controllerName}\\b`).exec(content)
+      const openIdx = classMatch ? content.indexOf('{', classMatch.index) : -1
+      const closeIdx = openIdx >= 0 ? findCSharpBlockClose(content, openIdx) : -1
+      if (closeIdx >= 0) {
+        const lineStart = content.lastIndexOf('\n', closeIdx) + 1
+        const snippet = `\n    public function ${methodName}()\n    {\n        return view('${viewKey}');\n    }\n`
+        await fs.writeFile(controllerAbs, content.slice(0, lineStart) + snippet + content.slice(lineStart), 'utf8')
+      }
+    }
+  }
+
+  const webRoutesAbs = join(root, 'routes', 'web.php')
+  if (await fileExists(webRoutesAbs)) {
+    const routesContent = await fs.readFile(webRoutesAbs, 'utf8')
+    const escapedRoute = target.route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (!new RegExp(`Route::get\\(\\s*['"]${escapedRoute}['"]`, 'i').test(routesContent)) {
+      const sepNl = routesContent.endsWith('\n') ? '' : '\n'
+      const line = `Route::get('${target.route}', [\\App\\Http\\Controllers\\${controllerName}::class, '${methodName}']);\n`
+      await fs.writeFile(webRoutesAbs, routesContent + sepNl + line, 'utf8')
+    }
+  }
+}
+
+/** Gỡ route & action Laravel tự tạo khi xoá trang Blade. */
+async function unwireLaravelAction(projectPath: string, relativePath: string): Promise<void> {
+  const root = rootOf(projectPath)
+  const rel = relativePath.replace(/\\/g, '/')
+  const m = rel.match(/^resources\/views\/(.+)\.blade\.php$/i)
+  if (!m) return
+  const viewKey = m[1].replace(/\//g, '.')
+  const segs = m[1].split('/').filter(Boolean)
+  const controllerName = `${toPascalIdentifier(segs[0] || 'Home')}Controller`
+  const methodRaw = segs.length > 1 ? segs[segs.length - 1] : 'index'
+  const methodName = methodRaw.replace(/[^a-zA-Z0-9]+(.)/g, (_x, ch: string) => ch.toUpperCase()).replace(/^[^a-zA-Z_]/, 'page') || 'index'
+
+  const webRoutesAbs = join(root, 'routes', 'web.php')
+  if (await fileExists(webRoutesAbs)) {
+    try {
+      const content = await fs.readFile(webRoutesAbs, 'utf8')
+      const routeRe = new RegExp(
+        `\\r?\\n?Route::get\\('[^']*',\\s*\\[\\\\App\\\\Http\\\\Controllers\\\\${controllerName}::class,\\s*'${methodName}'\\]\\);\\r?\\n?`,
+        'g',
+      )
+      if (routeRe.test(content)) {
+        await fs.writeFile(webRoutesAbs, content.replace(routeRe, '\n'), 'utf8')
+      }
+    } catch {}
+  }
+
+  const controllerAbs = join(root, 'app', 'Http', 'Controllers', `${controllerName}.php`)
+  if (await fileExists(controllerAbs)) {
+    try {
+      const content = await fs.readFile(controllerAbs, 'utf8')
+      const escapedView = viewKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const methodRe = new RegExp(
+        `\\r?\\n?[ \\t]*public\\s+function\\s+${methodName}\\(\\)\\r?\\n[ \\t]*\\{\\r?\\n[ \\t]*return\\s+view\\('${escapedView}'\\);\\r?\\n[ \\t]*\\}\\r?\\n?`,
+        'g',
+      )
+      if (!methodRe.test(content)) return
+      const cleaned = content.replace(methodRe, '\n')
+      const classMatch = new RegExp(`class\\s+${controllerName}\\b`).exec(cleaned)
+      const openIdx = classMatch ? cleaned.indexOf('{', classMatch.index) : -1
+      const closeIdx = openIdx >= 0 ? findCSharpBlockClose(cleaned, openIdx) : -1
+      if (openIdx >= 0 && closeIdx > openIdx && cleaned.slice(openIdx + 1, closeIdx).trim() === '') {
+        await fs.unlink(controllerAbs).catch(() => {})
+        return
+      }
+      await fs.writeFile(controllerAbs, cleaned, 'utf8')
+    } catch {}
+  }
 }
 
 /** Điều chỉnh các đường dẫn tương đối trong `<head>` (link/script) khi trang mới nằm sâu hơn gốc. */
@@ -1003,10 +1358,13 @@ async function buildSyncedTemplate(target: PageFileTarget, title: string): Promi
   const jsTitle = JSON.stringify(safeTitle)
   const root = projectRootOf(target)
 
-  // 1. ASP.NET Core MVC (Razor): dùng _Layout.cshtml chung của dự án thay vì chèn header/footer PixelMind giả
-  if (target.kind === 'razor') {
+  // 1. ASP.NET Core MVC / Razor Pages: dùng _Layout.cshtml chung của dự án thay vì chèn header/footer PixelMind giả
+  if (target.kind === 'razor' || target.kind === 'razor-pages') {
+    const isRazorPages = target.kind === 'razor-pages'
+    const pagePrefix = isRazorPages ? '@page\n' : ''
     const parts = target.relativePath.replace(/\\/g, '/').split('/').filter(Boolean)
-    const viewIdx = parts.findIndex((part) => part.toLowerCase() === 'views')
+    const rootFolder = isRazorPages ? 'pages' : 'views'
+    const viewIdx = parts.findIndex((part) => part.toLowerCase() === rootFolder)
     if (viewIdx < 0) return null
     const viewsRoot = join(root, ...parts.slice(0, viewIdx + 1))
     const layoutPath = join(viewsRoot, 'Shared', '_Layout.cshtml')
@@ -1026,7 +1384,7 @@ async function buildSyncedTemplate(target: PageFileTarget, title: string): Promi
       const headInner = headMatch
         ? headMatch[1]
         : `<meta charset="utf-8" />\n    <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n    <title>@ViewData["Title"]</title>`
-      return `@{
+      return `${pagePrefix}@{
     Layout = null;
     ViewData["Title"] = ${jsTitle};
 }
@@ -1049,7 +1407,7 @@ async function buildSyncedTemplate(target: PageFileTarget, title: string): Promi
     let siblingText = ''
     const candidateViews = [
       join(dirname(target.absolutePath), 'Index.cshtml'),
-      join(viewsRoot, 'Home', 'Index.cshtml'),
+      isRazorPages ? join(viewsRoot, 'Index.cshtml') : join(viewsRoot, 'Home', 'Index.cshtml'),
     ]
     for (const candidate of candidateViews) {
       if (candidate !== target.absolutePath && (await fileExists(candidate))) {
@@ -1060,7 +1418,7 @@ async function buildSyncedTemplate(target: PageFileTarget, title: string): Promi
     const usesSimpleGrid = /\bclass="[^"]*\bgrid\b/i.test(siblingText) && /\bclass="[^"]*\bcard\b/i.test(siblingText)
 
     if (isBootstrap) {
-      return `@{
+      return `${pagePrefix}@{
     ViewData["Title"] = ${jsTitle};
 }
 
@@ -1096,7 +1454,7 @@ async function buildSyncedTemplate(target: PageFileTarget, title: string): Promi
     }
 
     if (usesSimpleGrid) {
-      return `@{
+      return `${pagePrefix}@{
     ViewData["Title"] = ${jsTitle};
 }
 
@@ -1124,7 +1482,7 @@ async function buildSyncedTemplate(target: PageFileTarget, title: string): Promi
 `
     }
 
-    return `@{
+    return `${pagePrefix}@{
     ViewData["Title"] = ${jsTitle};
 }
 
@@ -1245,6 +1603,13 @@ export async function scaffoldPageFile(
       await fs.unlink(target.absolutePath).catch(() => {})
       throw error
     }
+  } else if (target.kind === 'laravel') {
+    try {
+      await wireLaravelAction(target)
+    } catch (error) {
+      await fs.unlink(target.absolutePath).catch(() => {})
+      throw error
+    }
   }
 
   return { relativePath: target.relativePath }
@@ -1283,6 +1648,13 @@ export async function copyPageFile(
       await fs.unlink(target.absolutePath).catch(() => {})
       throw error
     }
+  } else if (target.kind === 'laravel') {
+    try {
+      await wireLaravelAction(target)
+    } catch (error) {
+      await fs.unlink(target.absolutePath).catch(() => {})
+      throw error
+    }
   }
   return { relativePath: target.relativePath }
 }
@@ -1297,6 +1669,7 @@ const PROTECTED_PARENT_DIRS = new Set([
   'src/routes',
   'resources',
   'resources/views',
+  'views',
   'templates',
   'public',
   'wwwroot',
@@ -1336,6 +1709,8 @@ export async function trashPageFile(projectPath: string, relativePath: string): 
   }
   if (/\.cshtml$/i.test(relativePath)) {
     await unwireRazorAction(projectPath, relativePath)
+  } else if (/\.blade\.php$/i.test(relativePath)) {
+    await unwireLaravelAction(projectPath, relativePath)
   }
   await cleanupEmptyParents(projectPath, relativePath)
   return true

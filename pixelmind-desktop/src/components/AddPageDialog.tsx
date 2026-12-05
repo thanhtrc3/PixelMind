@@ -346,7 +346,7 @@ const AddPageDialog = ({
             ) : isEditing ? (
               'Chỉ cập nhật metadata, không đổi tệp route.'
             ) : willCreateFile ? (
-              `Sẽ tạo tệp ${filePreview?.relativePath ?? ''}.`
+              `Sẽ tạo ${[filePreview?.relativePath, ...(filePreview?.relatedFiles ?? [])].filter(Boolean).join(' + ')}.`
             ) : (
               'Chỉ lưu metadata, không tạo tệp mới trên đĩa.'
             )}
@@ -541,6 +541,12 @@ const AddPageDialog = ({
                       <b>{filePreview.label}</b>
                       {' · '}
                       <span className="mono">{filePreview.relativePath}</span>
+                      {!filePreview.exists && filePreview.relatedFiles && filePreview.relatedFiles.length > 0 ? (
+                        <>
+                          {' + '}
+                          <span className="mono">{filePreview.relatedFiles.join(', ')}</span>
+                        </>
+                      ) : null}
                       {filePreview.exists ? ' — tệp đã tồn tại, chỉ lưu metadata.' : null}
                     </>
                   ) : (

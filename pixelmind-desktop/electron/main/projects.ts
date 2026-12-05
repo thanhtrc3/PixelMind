@@ -12,7 +12,7 @@ import {
   firstMatchInLine,
   globMayMatchUnder,
   matchesAnyGlob,
-} from '../../shared/search'
+} from '../../shared/search.ts'
 import type {
   FileContent,
   FileNode,
@@ -757,7 +757,7 @@ export async function detectPages(dir: string): Promise<ProjectPage[]> {
           continue
         }
       } else if (controller.toLowerCase() === 'home' && action.toLowerCase() === 'index') {
-        route = '/'
+        route = '/Home'
       } else if (controller.toLowerCase() === 'home') {
         route = `/Home/${action}`
       } else if (action.toLowerCase() === 'index') {
@@ -767,8 +767,18 @@ export async function detectPages(dir: string): Promise<ProjectPage[]> {
       }
 
       if (!title) {
-        title = controller.toLowerCase() === 'home' ? titleFromName(action) : `${titleFromName(controller)} - ${titleFromName(action)}`
+        title = action.toLowerCase() === 'index' ? titleFromName(controller) : `${titleFromName(controller)} - ${titleFromName(action)}`
       }
+      push(route, title, rel)
+      continue
+    }
+
+    // 3b. Khớp Views/<Name>.cshtml (View đặt trực tiếp ở gốc thư mục Views)
+    const rootViewMatch = rel.match(/(?:^|\/)Views\/([^/]+)\.cshtml$/i)
+    if (rootViewMatch) {
+      const name = rootViewMatch[1]
+      const route = name.toLowerCase() === 'index' ? '/' : `/${name}`
+      if (!title) title = titleFromName(name)
       push(route, title, rel)
       continue
     }
@@ -850,8 +860,9 @@ export async function detectPages(dir: string): Promise<ProjectPage[]> {
   for (const rel of bladeFiles) {
     const name = rel.replace(/\.blade\.php$/i, '')
     if (name.startsWith('_') || name.startsWith('layouts/') || name.startsWith('components/')) continue
-    const route = name.toLowerCase() === 'welcome' || name.toLowerCase() === 'index' ? '/' : `/${name}`
-    push(route, titleFromName(name.split('/').pop() || name), `resources/views/${rel}`)
+    const clean = name.replace(/\/index$/i, '')
+    const route = clean.toLowerCase() === 'welcome' || clean.toLowerCase() === 'index' ? '/' : `/${clean}`
+    push(route, titleFromName(clean.split('/').pop() || clean), `resources/views/${rel}`)
   }
 
   // Django / Flask templates (templates/**/*.html)
@@ -864,40 +875,46 @@ export async function detectPages(dir: string): Promise<ProjectPage[]> {
   }
 
   // Root & public static HTML files (*.html, *.htm)
-  const staticGroups: Array<{ base: string; files: string[] }> = [
-    { base: '', files: await listFiles(dir, ['.html', '.htm'], 0) },
-    {
-      base: '',
-      files: (await listFiles(dir, ['.html', '.htm'], 1)).filter(
-        (file) => /(^|\/)index\.(html|htm)$/i.test(file) && !/^(public|wwwroot)\//i.test(file),
-      ),
-    },
-    { base: 'public', files: await listFiles(join(dir, 'public'), ['.html', '.htm'], 2) },
-  ]
-  for (const group of staticGroups) {
-    for (const file of group.files) {
-      const clean = file.replace(/\.(html|htm)$/i, '')
-      const filename = clean.split('/').pop() ?? clean
-      const dirPart = clean.split('/').slice(0, -1).join('/')
-      const route =
-        filename.toLowerCase() === 'index'
-          ? dirPart
-            ? `/${dirPart}`
-            : '/'
-          : `/${clean}`
-      let title = ''
-      try {
-        const c = await fs.readFile(join(dir, group.base, file), 'utf8')
-        const match = c.match(/<title>([^<]+)<\/title>/i)
-        if (match) title = match[1].trim()
-      } catch {
-        /* bỏ qua */
+  // Chỉ quét HTML tĩnh ở thư mục gốc khi dự án KHÔNG có trang framework (ASP.NET Razor, Next/Nuxt/Svelte/Astro, Laravel, Django...).
+  // Tránh trường hợp tệp `index.html` sót lại ở gốc dự án ASP.NET Core chiếm route `/` và hút mất thao tác chèn linh kiện khỏi `Views/Home/Index.cshtml`.
+  const hasFrameworkPages = pages.length > 0
+  if (!hasFrameworkPages) {
+    const staticGroups: Array<{ base: string; files: string[] }> = [
+      { base: '', files: await listFiles(dir, ['.html', '.htm'], 0) },
+      {
+        base: '',
+        files: (await listFiles(dir, ['.html', '.htm'], 1)).filter(
+          (file) => /(^|\/)index\.(html|htm)$/i.test(file) && !/^(public|wwwroot)\//i.test(file),
+        ),
+      },
+      { base: 'public', files: await listFiles(join(dir, 'public'), ['.html', '.htm'], 2) },
+    ]
+    for (const group of staticGroups) {
+      for (const file of group.files) {
+        const clean = file.replace(/\.(html|htm)$/i, '')
+        const filename = clean.split('/').pop() ?? clean
+        const dirPart = clean.split('/').slice(0, -1).join('/')
+        const route =
+          filename.toLowerCase() === 'index'
+            ? dirPart
+              ? `/${dirPart}`
+              : '/'
+            : `/${clean}`
+        let title = ''
+        try {
+          const c = await fs.readFile(join(dir, group.base, file), 'utf8')
+          const match = c.match(/<title>([^<]+)<\/title>/i)
+          if (match) title = match[1].trim()
+        } catch {
+          /* bỏ qua */
+        }
+        push(route, title || titleFromName(filename), joinRel(group.base, file))
       }
-      push(route, title || titleFromName(filename), joinRel(group.base, file))
     }
   }
 
   /* wwwroot/*.html */
+  const hasAspNetHome = pages.some((page) => page.route.toLowerCase() === '/home' || page.route === '/')
   const wwwrootHtml = await listFiles(join(dir, 'wwwroot'), ['.html', '.htm'], 3)
   for (const rel of wwwrootHtml) {
     const name = rel.replace(/\.(html|htm)$/i, '')
@@ -909,6 +926,7 @@ export async function detectPages(dir: string): Promise<ProjectPage[]> {
           ? `/${dirPart}`
           : '/'
         : `/${name}`
+    if (route === '/' && hasAspNetHome) continue
     push(route, titleFromName(fileName), `wwwroot/${rel}`)
   }
 
