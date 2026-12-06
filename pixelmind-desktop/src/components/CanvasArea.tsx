@@ -9121,8 +9121,8 @@ const CanvasArea = ({
         const isMulti = multiSelection.length > 1
         const canEditLeafText =
           !isMulti && (canvasContextMenu.info.isLeaf === true || canvasContextMenu.info.childrenCount === 0)
-        const menuW = 220
-        const menuH = 290
+        const menuW = 228
+        const menuH = 325
         const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, canvasContextMenu.x))
         const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, canvasContextMenu.y))
         const flipSubmenuLeft = left + menuW + 195 > window.innerWidth
@@ -9438,24 +9438,36 @@ const CanvasArea = ({
                       <span>Sao chép CSS Selector</span>
                     </button>
                   )}
-                  <div className="pm-ctx__divider" />
-                  <button
-                    type="button"
-                    className="pm-ctx__item"
-                    onClick={() => {
-                      setIsInspectMode(true)
-                      setIsSidecarOpen(true)
-                      setCanvasContextMenu(null)
-                    }}
-                  >
-                    <Sparkles size={12} />
-                    <span>Hỏi AI sửa phần tử…</span>
-                  </button>
                 </div>
               </div>
             )}
 
             <div className="pm-ctx__divider" />
+
+            <button
+              type="button"
+              className="pm-ctx__item is-ai"
+              onClick={() => {
+                const items = isMulti ? multiSelection : [canvasContextMenu.info]
+                const primary = canvasContextMenu.info
+                const matchedLoc = selectedEl?.uid === primary.uid ? sourceLoc : null
+                setCanvasContextMenu(null)
+                onOpenAIPanel?.()
+                window.dispatchEvent(
+                  new CustomEvent('pixelmind:ai-attach-elements', {
+                    detail: {
+                      items,
+                      filePath: matchedLoc?.filePath,
+                      lineNumber: matchedLoc?.lineNumber,
+                      route: currentRouteRef.current || currentRoute || '/',
+                    },
+                  }),
+                )
+              }}
+            >
+              <Sparkles size={12} />
+              <span>{isMulti ? `Hỏi AI về ${multiSelection.length} phần tử…` : 'Hỏi AI về phần tử này…'}</span>
+            </button>
 
             <button
               type="button"

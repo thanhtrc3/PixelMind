@@ -712,6 +712,16 @@
   font-weight: 700;
 }
 
+.pm-ctx__item.is-ai {
+  color: #a78bfa;
+  font-weight: 600;
+}
+
+.pm-ctx__item.is-ai:hover:not(:disabled) {
+  background: #7c3aed;
+  color: #ffffff;
+}
+
 .pm-ctx__item.is-danger {
   color: #f87171;
 }

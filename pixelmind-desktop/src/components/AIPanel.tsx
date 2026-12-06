@@ -63,6 +63,13 @@ import type {
   AiStep,
   AiTab,
 } from '../lib/aiMock'
+import {
+  buildCanvasElementAttachment,
+  formatElementAttachmentsForPrompt,
+  upsertElementAttachment,
+  type CanvasElementAttachMeta,
+  type CanvasElementSnapshot,
+} from '../lib/aiElementAttach'
 
 type ToastKind = 'ok' | 'err' | 'info'
 
@@ -917,6 +924,7 @@ const AIPanel = ({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
+  const composerInputRef = useRef<HTMLTextAreaElement>(null)
   const addBtnRef = useRef<HTMLButtonElement>(null)
   const addMenuRef = useRef<HTMLDivElement>(null)
 
@@ -1059,76 +1067,62 @@ const AIPanel = ({
   }
 
   useEffect(() => {
+    let focusTimer: number | null = null
+
     const handleElementPicked = (e: Event) => {
       if (waitingPickModeRef.current !== 'single') return
-      const payload = (e as CustomEvent).detail as {
-        tagName?: string
-        tag?: string
-        id?: string
-        className?: string
-        selector?: string
-        textSnippet?: string
-        outerHTML?: string
-      }
+      const payload = (e as CustomEvent).detail as CanvasElementSnapshot | undefined
       if (!payload) return
-      const tag = payload.tagName || payload.tag || 'element'
-      const id = payload.id || ''
-      const className = payload.className || ''
-      const name = `<${tag}${id ? `#${id}` : className ? `.${className.split(' ')[0]}` : ''}>`
-      setAttachments((prev) => [
-        ...prev,
-        {
-          id: `el-${Date.now()}`,
-          type: 'element',
-          name,
-          tag,
-          selector: payload.selector || (id ? `#${id}` : tag),
-          content: payload.textSnippet || payload.outerHTML || '',
-        },
-      ])
+      const att = buildCanvasElementAttachment([payload])
+      if (!att) return
+      setAttachments((prev) => upsertElementAttachment(prev, att))
       setWaitingPickMode(null)
-      notifyChat('ok', `Đã đính kèm phần tử ${name} vào câu hỏi!`)
+      notifyChat('ok', `Đã đính kèm phần tử ${att.name} vào câu hỏi!`)
     }
 
     const handleAreaPicked = (e: Event) => {
       if (waitingPickModeRef.current !== 'area') return
-      const items = (e as CustomEvent).detail as Array<{
-        tagName?: string
-        id?: string
-        className?: string
-        textSnippet?: string
-        selector?: string
-        outerHTML?: string
-      }>
+      const items = (e as CustomEvent).detail as CanvasElementSnapshot[] | undefined
       if (!Array.isArray(items) || items.length === 0) return
-      const count = items.length
-      const name = `Vùng khoanh (${count} phần tử)`
-      setAttachments((prev) => [
-        ...prev.filter((a) => a.type !== 'area'),
-        {
-          id: `area-${Date.now()}`,
-          type: 'area',
-          name,
-          count,
-          elements: items.map((it) => ({
-            tag: it.tagName || 'div',
-            id: it.id,
-            className: it.className,
-            text: it.textSnippet,
-            selector: it.selector,
-            outerHTML: it.outerHTML,
-          })),
-        },
-      ])
+      const att = buildCanvasElementAttachment(items)
+      if (!att) return
+      setAttachments((prev) => upsertElementAttachment(prev, att))
       setWaitingPickMode(null)
-      notifyChat('ok', `Đã đính kèm ${name} vào câu hỏi!`)
+      notifyChat('ok', `Đã đính kèm ${att.name} vào câu hỏi!`)
+    }
+
+    // Chuột phải phần tử trên Canvas → "Hỏi AI về phần tử này…": đính kèm ngay vào ô chat và focus để gõ hỏi nhanh.
+    const handleContextAttachElements = (e: Event) => {
+      const detail = (e as CustomEvent).detail as
+        | ({ items?: CanvasElementSnapshot[] } & CanvasElementAttachMeta)
+        | undefined
+      const items = detail?.items
+      if (!Array.isArray(items) || items.length === 0) return
+      const att = buildCanvasElementAttachment(items, {
+        filePath: detail?.filePath,
+        lineNumber: detail?.lineNumber,
+        route: detail?.route,
+      })
+      if (!att) return
+      setTab('chat')
+      setWaitingPickMode(null)
+      setAttachments((prev) => upsertElementAttachment(prev, att))
+      notifyChat('ok', `Đã đưa ${att.name} sang AI — nhập câu hỏi ngay!`)
+      if (focusTimer !== null) window.clearTimeout(focusTimer)
+      focusTimer = window.setTimeout(() => {
+        focusTimer = null
+        composerInputRef.current?.focus()
+      }, 60)
     }
 
     window.addEventListener('pixelmind:element-picked', handleElementPicked)
     window.addEventListener('pixelmind:area-picked', handleAreaPicked)
+    window.addEventListener('pixelmind:ai-attach-elements', handleContextAttachElements)
     return () => {
+      if (focusTimer !== null) window.clearTimeout(focusTimer)
       window.removeEventListener('pixelmind:element-picked', handleElementPicked)
       window.removeEventListener('pixelmind:area-picked', handleAreaPicked)
+      window.removeEventListener('pixelmind:ai-attach-elements', handleContextAttachElements)
     }
   }, [notifyChat])
 
@@ -1495,29 +1489,7 @@ const AIPanel = ({
       if (imgAtts.length > 0) {
         parts.push(`[Ảnh đính kèm (${imgAtts.length})]: ${imgAtts.map((img) => img.name).join(', ')}`)
       }
-      if (elAtts.length > 0) {
-        parts.push(
-          `[Phần tử giao diện chỉ định chính xác bằng Cây bút]:\n` +
-            elAtts.map((el) => `• ${el.name} (selector: ${el.selector || el.tag})`).join('\n'),
-        )
-      }
-      if (areaAtts.length > 0) {
-        parts.push(
-          `[Vùng khoanh chọn giao diện bằng Cây bút (${areaAtts.length} vùng)]:\n` +
-            areaAtts
-              .map(
-                (ar) =>
-                  `• ${ar.name} bao gồm ${ar.elements?.length || 0} phần tử:\n` +
-                  (ar.elements || [])
-                    .map(
-                      (e, idx) =>
-                        `  ${idx + 1}. <${e.tag}${e.id ? `#${e.id}` : ''}${e.className ? ` class="${e.className}"` : ''}>: ${e.text ? `"${e.text}"` : '(không có chữ)'}${e.selector ? ` (selector: ${e.selector})` : ''}${e.outerHTML ? `\n     HTML: \`${e.outerHTML.slice(0, 250).replace(/\r?\n\s*/g, ' ')}\`` : ''}`,
-                    )
-                    .join('\n'),
-              )
-              .join('\n'),
-        )
-      }
+      parts.push(...formatElementAttachmentsForPrompt(elAtts, areaAtts))
       augmentedText = text
         ? `${text}\n\n--- THÔNG TIN ĐÍNH KÈM TỪ NGƯỜI DÙNG ---\n${parts.join('\n\n')}`
         : parts.join('\n\n')
@@ -3102,6 +3074,7 @@ YÊU CẦU: Hãy phân tích kỹ và dùng tool apply_patch để đề xuất 
                 {attachments.length > 0 && <div className="pm-ai-composer__box-divider" />}
 
                 <textarea
+                  ref={composerInputRef}
                   className="pm-ai-composer__input"
                   placeholder={
                     cliReady
