@@ -10,7 +10,7 @@
     "build": "electron-vite build",
     "preview": "electron-vite preview",
     "preview:web": "node scripts/preview-web.mjs",
-    "test": "node --experimental-strip-types --test tests/layoutPrefs.test.mjs tests/workspaceTabs.test.mjs tests/canvasSettings.test.mjs tests/notifications.test.mjs tests/templates.test.mjs tests/staticProject.test.mjs tests/gitCloneAndPublish.test.mjs tests/errorParser.test.mjs tests/archiveZip.test.mjs tests/imageOptimize.test.mjs tests/customParts.test.mjs tests/toolboxInsertTarget.test.mjs tests/runnerDotnet.test.mjs tests/partVariants.test.mjs tests/partPreview.test.mjs tests/a11y.test.mjs tests/mockApi.test.mjs tests/tailwindSync.test.mjs tests/deploy.test.mjs tests/supabaseAuth.test.mjs tests/cloudSync.test.mjs tests/cloudRoles.test.mjs tests/pageScaffold.test.mjs tests/cssVariables.test.mjs tests/annotations.test.mjs tests/capture.test.mjs tests/pdf.test.mjs tests/prototype.test.mjs",
+    "test": "node --experimental-strip-types --test tests/01-projects-pages.test.mjs tests/02-toolbox-parts.test.mjs tests/03-runner-lifecycle.test.mjs tests/04-canvas-design.test.mjs tests/05-capture-pdf-a11y-images.test.mjs tests/06-ai-guardrails-attach.test.mjs tests/07-archive-mockapi-deploy.test.mjs tests/08-auth-cloud-sync.test.mjs tests/09-workspace-ui-state.test.mjs",
     "test:ui": "node tests/ui-visual-check.mjs",
     "check:api": "node scripts/check-api-contract.mjs",
     "dist": "electron-vite build && electron-builder --win",

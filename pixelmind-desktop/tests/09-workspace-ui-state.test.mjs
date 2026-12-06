@@ -1,0 +1,179 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { promises as fs } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import {
+  LAYOUT_KEYS,
+  PANEL_SIZE_DEFAULTS,
+  PANEL_SIZE_LIMITS,
+  PROP_WINDOW_LIMITS,
+  clampFloatingRect,
+  positionFloatingAvoidingTarget,
+  sanitizePanelPixels,
+} from '../src/lib/layoutPrefs.ts'
+import {
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  normalizeWindowState,
+  parseRect,
+  readWindowStateFile,
+  writeWindowStateFile,
+} from '../electron/main/windowState.ts'
+import {
+  parseWorkspaceTabs,
+  restoreWorkspaceTabs,
+  serializeWorkspaceTabs,
+} from '../src/lib/workspaceTabs.ts'
+import {
+  MAX_NOTIFICATIONS,
+  countUnread,
+  createNotification,
+  filterNotifications,
+  markAsRead,
+  parseNotifications,
+  prependNotification,
+  serializeNotifications,
+} from '../src/lib/notifications.ts'
+import { parseRepoNameFromUrl } from '../src/lib/gitUrl.ts'
+import { layoutGitGraph } from '../src/lib/gitGraph.ts'
+import { elementClipboard } from '../src/lib/elementClipboard.ts'
+
+async function withTempDir(prefix, fn) {
+  const dir = await fs.mkdtemp(join(tmpdir(), prefix))
+  try {
+    return await fn(dir)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}
+
+describe('09. Trạng thái giao diện Workspace: Layout, Cửa sổ, Tab, Thông báo, Git & Clipboard', () => {
+  it('layoutPrefs ép kích thước panel & cửa sổ nổi nằm gọn trong khung nhìn và tránh che phần tử đang chọn', () => {
+    assert.ok(LAYOUT_KEYS.sidebar.includes('v2'))
+    assert.equal(
+      sanitizePanelPixels(50, PANEL_SIZE_LIMITS.sidebar, PANEL_SIZE_DEFAULTS.sidebar),
+      PANEL_SIZE_LIMITS.sidebar.min,
+    )
+    assert.equal(
+      sanitizePanelPixels(9999, PANEL_SIZE_LIMITS.sidebar, PANEL_SIZE_DEFAULTS.sidebar),
+      PANEL_SIZE_LIMITS.sidebar.max,
+    )
+    assert.equal(
+      sanitizePanelPixels(Number.NaN, PANEL_SIZE_LIMITS.sidebar, PANEL_SIZE_DEFAULTS.sidebar),
+      PANEL_SIZE_DEFAULTS.sidebar,
+    )
+    assert.ok(PANEL_SIZE_DEFAULTS.sidebar >= PANEL_SIZE_LIMITS.sidebar.min)
+
+    const clamped = clampFloatingRect({ x: 3000, y: -100, width: 900, height: 100 }, 1280, 720)
+    assert.ok(clamped.x >= 8 && clamped.x + clamped.width <= 1280)
+    assert.ok(clamped.y >= 8 && clamped.y + clamped.height <= 720)
+    assert.ok(clamped.height >= PROP_WINDOW_LIMITS.minHeight)
+
+    const placed = positionFloatingAvoidingTarget(
+      { x: 150, y: 120, width: 340, height: 420 },
+      { left: 100, top: 100, right: 300, bottom: 250 },
+      1280,
+      720,
+    )
+    assert.ok(placed.x >= 300 || placed.x + placed.width <= 100, 'cửa sổ nổi phải tránh đè lên phần tử đang chọn')
+  })
+
+  it('windowState khôi phục vị trí khi màn hình ngoài bị ngắt, ép kích thước tối thiểu và đọc/ghi atomic', async () => {
+    assert.equal(parseRect({ x: 10, y: 20, width: 1000, height: 700 })?.width, 1000)
+    assert.equal(parseRect({ x: 'bad' }), null)
+
+    const workAreas = [{ x: 0, y: 0, width: 1920, height: 1040 }]
+    // Cửa sổ lưu ngoài màn hình đã ngắt (x = 3000) → trả null để Electron mở mới giữa màn hình chính
+    const offscreen = normalizeWindowState(
+      { bounds: { x: 3000, y: 2000, width: 1200, height: 800 }, isMaximized: false },
+      workAreas,
+    )
+    assert.equal(offscreen, null)
+
+    // Cửa sổ nằm một phần trên màn hình chính nhưng nhỏ hơn minWidth/minHeight → ép lên kích thước tối thiểu & giữ trong vùng nhìn
+    const norm = normalizeWindowState(
+      { bounds: { x: 1700, y: 800, width: 400, height: 300 }, isMaximized: false },
+      workAreas,
+    )
+    assert.ok(norm)
+    assert.ok(norm.bounds.width >= MIN_WINDOW_WIDTH)
+    assert.ok(norm.bounds.height >= MIN_WINDOW_HEIGHT)
+    assert.ok(norm.bounds.x >= 0 && norm.bounds.x + norm.bounds.width <= 1920)
+    assert.ok(norm.bounds.y >= 0 && norm.bounds.y + norm.bounds.height <= 1040)
+
+    await withTempDir('pm-winstate-', async (dir) => {
+      const file = join(dir, 'window-state.json')
+      writeWindowStateFile(file, norm)
+      const readBack = readWindowStateFile(file)
+      assert.deepEqual(normalizeWindowState(readBack, workAreas), norm)
+
+      await fs.writeFile(file, '{broken', 'utf8')
+      assert.equal(readWindowStateFile(file), null)
+    })
+  })
+
+  it('workspaceTabs lưu/khôi phục đúng thứ tự tab, tự loại tệp đã bị xoá và chọn tab thay thế', async () => {
+    const raw = serializeWorkspaceTabs(['a.ts', 'b.ts', 'c.ts'], 'b.ts', 'file')
+    const parsed = parseWorkspaceTabs(raw)
+    assert.deepEqual(parsed, { paths: ['a.ts', 'b.ts', 'c.ts'], selectedPath: 'b.ts', activeTab: 'file' })
+    assert.deepEqual(parseWorkspaceTabs('bad-json'), { paths: [], selectedPath: null, activeTab: 'preview' })
+
+    const disk = new Map([
+      ['a.ts', 'const a = 1'],
+      ['c.ts', 'const c = 3'],
+    ])
+    const restored = await restoreWorkspaceTabs(parsed, {
+      exists: async (p) => disk.has(p),
+      read: async (p) => {
+        if (!disk.has(p)) throw new Error('ENOENT')
+        return { path: p, content: disk.get(p) }
+      },
+    })
+    assert.deepEqual(restored.paths, ['a.ts', 'c.ts'])
+    assert.equal(restored.selectedPath, 'c.ts')
+    assert.equal(restored.file?.path, 'c.ts')
+  })
+
+  it('notifications giới hạn tối đa MAX_NOTIFICATIONS, đếm chưa đọc, lọc theo loại và tuần tự hóa', () => {
+    let list = []
+    for (let i = 0; i < MAX_NOTIFICATIONS + 10; i++) {
+      list = prependNotification(list, createNotification(i % 2 === 0 ? 'info' : 'err', `Msg ${i}`))
+    }
+    assert.equal(list.length, MAX_NOTIFICATIONS)
+    assert.equal(countUnread(list), MAX_NOTIFICATIONS)
+
+    const marked = markAsRead(list, list[0].id)
+    assert.equal(countUnread(marked), MAX_NOTIFICATIONS - 1)
+    assert.equal(filterNotifications(marked, 'all').length, MAX_NOTIFICATIONS)
+    assert.ok(filterNotifications(marked, 'err').every((n) => n.kind === 'err'))
+    assert.ok(filterNotifications(marked, 'err').length > 0)
+
+    const roundtrip = parseNotifications(serializeNotifications(marked.slice(0, 3)))
+    assert.equal(roundtrip.length, 3)
+    assert.deepEqual(parseNotifications('corrupt'), [])
+  })
+
+  it('gitUrl, gitGraph và elementClipboard xử lý chính xác URL SSH/HTTPS, nhánh merge và bộ nhớ tạm phần tử', () => {
+    assert.equal(parseRepoNameFromUrl('https://github.com/thanhtrc3/PixelMind.git'), 'PixelMind')
+    assert.equal(parseRepoNameFromUrl('git@github.com:org/my-repo.git'), 'my-repo')
+
+    const graph = layoutGitGraph([
+      { hash: 'c3', shortHash: 'c3', parents: ['c2', 'c1b'], subject: 'Merge', author: 'A', date: '2026-12-06', refs: ['HEAD -> main'] },
+      { hash: 'c2', shortHash: 'c2', parents: ['c1'], subject: 'Main work', author: 'A', date: '2026-12-05', refs: [] },
+      { hash: 'c1b', shortHash: 'c1b', parents: ['c1'], subject: 'Branch work', author: 'B', date: '2026-12-05', refs: ['feat'] },
+      { hash: 'c1', shortHash: 'c1', parents: [], subject: 'Init', author: 'A', date: '2026-12-04', refs: [] },
+    ])
+    assert.equal(graph.rows.length, 4)
+    assert.ok(graph.maxLanes >= 2)
+    assert.ok(graph.edges.length >= 3)
+
+    elementClipboard.clear()
+    assert.equal(elementClipboard.has(), false)
+    elementClipboard.set({ html: '<button>OK</button>', tagName: 'button' })
+    assert.equal(elementClipboard.has(), true)
+    assert.equal(elementClipboard.get()?.tagName, 'button')
+    elementClipboard.clear()
+    assert.equal(elementClipboard.has(), false)
+  })
+})
