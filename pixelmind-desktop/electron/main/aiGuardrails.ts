@@ -3,37 +3,41 @@
    - Che giấu bí mật (redact API key, Bearer tokens, private keys, passwords).
    - Kiểm tra an toàn đường dẫn và phạm vi thao tác. */
 
-// Biểu thức chính quy phát hiện các loại bí mật phổ biến
-const SECRET_PATTERNS = [
+// Biểu thức chính quy phát hiện và thay thế đúng từng nhóm bí mật (tránh nhầm tham số offset của String.replace)
+const SECRET_REPLACERS: Array<{ pattern: RegExp; replace: (...args: string[]) => string }> = [
   // OpenAI & generic AI keys: sk-... hoặc sk-proj-...
-  /\b(sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b/g,
+  {
+    pattern: /\b(sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b/g,
+    replace: (match) => `${match.slice(0, 3)}••••[REDACTED]`,
+  },
   // Bearer tokens
-  /\b(Bearer\s+)[A-Za-z0-9._~+/-]{20,}\b/gi,
+  {
+    pattern: /\b(Bearer\s+)[A-Za-z0-9._~+/-]{20,}\b/gi,
+    replace: (_match, prefix) => `${prefix}••••[REDACTED]`,
+  },
   // Private keys
-  /-----BEGIN [A-Z\s]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z\s]+ PRIVATE KEY-----/g,
+  {
+    pattern: /-----BEGIN [A-Z\s]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z\s]+ PRIVATE KEY-----/g,
+    replace: () => '••••[REDACTED]',
+  },
   // Passwords / Connection strings / Secret tokens in key=value format
-  /\b((?:password|passwd|secret|api[_-]?key|access[_-]?token|connectionstring)\s*[:=]\s*["']?)([^"'\s\r\n]{6,})(["']?)/gi,
+  {
+    pattern: /\b((?:password|passwd|secret|api[_-]?key|access[_-]?token|connectionstring)\s*[:=]\s*["']?)([^"'\s\r\n]{6,})(["']?)/gi,
+    replace: (_match, prefix, _secret, suffix) => `${prefix}••••[REDACTED]${suffix ?? ''}`,
+  },
   // GitHub / GitLab / AWS tokens
-  /\b(gh[pousr]_[A-Za-z0-9_]{36,}|AKIA[0-9A-Z]{16})\b/g,
+  {
+    pattern: /\b(gh[pousr]_[A-Za-z0-9_]{36,}|AKIA[0-9A-Z]{16})\b/g,
+    replace: () => '••••[REDACTED]',
+  },
 ]
 
 /** Che giấu các thông tin bí mật trong chuỗi trước khi gửi tới LLM hoặc ghi log audit. */
 export function redactSecrets(text: string): string {
   if (!text) return ''
   let sanitized = text
-  for (const pattern of SECRET_PATTERNS) {
-    sanitized = sanitized.replace(pattern, (match, prefix, secret, suffix) => {
-      if (prefix && secret) {
-        return `${prefix}••••[REDACTED]${suffix ?? ''}`
-      }
-      if (match.startsWith('sk-')) {
-        return `${match.slice(0, 3)}••••[REDACTED]`
-      }
-      if (match.startsWith('Bearer ')) {
-        return 'Bearer ••••[REDACTED]'
-      }
-      return '••••[REDACTED]'
-    })
+  for (const { pattern, replace } of SECRET_REPLACERS) {
+    sanitized = sanitized.replace(pattern, replace)
   }
   return sanitized
 }
