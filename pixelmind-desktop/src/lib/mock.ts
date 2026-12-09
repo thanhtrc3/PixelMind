@@ -862,6 +862,9 @@ export function createBrowserMock(): PixelMindApi {
       async syncNav(_payload) {
         return { success: true, filePath: 'src/App.tsx', lineNumber: 1 }
       },
+      onFrameLoadError() {
+        return () => undefined
+      },
     },
     share: {
       async start(payload) {

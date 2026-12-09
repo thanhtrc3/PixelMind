@@ -10,6 +10,7 @@ import {
   ArrowUp,
 } from 'lucide-react'
 import type { ViewportKey } from '../CanvasArea'
+import { sendToIframe } from '../../lib/iframeBridge'
 
 export interface MultiViewportStageProps {
   safeCanvasUrl: string
@@ -68,106 +69,72 @@ export const MultiViewportStage: React.FC<MultiViewportStageProps> = ({
     desktop: null,
   })
 
-  // D2-10: Cờ khóa chống vòng lặp sự kiện cuộn (Event Loop Prevention Guard)
+  // D2-10: Cờ khóa chống vòng lặp sự kiện cuộn & theo dõi route của từng khung
   const isSyncingScrollRef = useRef(false)
+  const framePathsRef = useRef<Record<'mobile' | 'tablet' | 'desktop', string>>({
+    mobile: '',
+    tablet: '',
+    desktop: '',
+  })
 
-  // ─── ĐỒNG BỘ CUỘN THEO TỶ LỆ PHẦN TRĂM (PROPORTIONAL SCROLL SYNC) ───
-  const syncScrollFrom = useCallback(
-    (sourceKey: 'mobile' | 'tablet' | 'desktop') => {
-      if (!syncScrollEnabled || isSyncingScrollRef.current) return
-
-      const sourceIframe = iframeRefs.current[sourceKey]
-      const sourceWin = sourceIframe?.contentWindow
-      const sourceDoc = sourceIframe?.contentDocument
-      if (!sourceWin || !sourceDoc) return
-
-      const sourceDocEl = sourceDoc.documentElement || sourceDoc.body
-      if (!sourceDocEl) return
-
-      const maxScrollY = sourceDocEl.scrollHeight - sourceWin.innerHeight
-      const maxScrollX = sourceDocEl.scrollWidth - sourceWin.innerWidth
-
-      const ratioY = maxScrollY > 0 ? Math.max(0, Math.min(1, sourceWin.scrollY / maxScrollY)) : 0
-      const ratioX = maxScrollX > 0 ? Math.max(0, Math.min(1, sourceWin.scrollX / maxScrollX)) : 0
-
-      // Khóa cờ trước khi gửi lệnh cuộn sang các iframe khác để ngăn phản hồi ngược
-      isSyncingScrollRef.current = true
-
-      for (const [key, targetIframe] of Object.entries(iframeRefs.current)) {
-        if (key !== sourceKey && targetIframe?.contentWindow && targetIframe?.contentDocument) {
-          try {
-            const targetWin = targetIframe.contentWindow
-            const targetDoc = targetIframe.contentDocument
-            const targetDocEl = targetDoc.documentElement || targetDoc.body
-            if (!targetDocEl) continue
-
-            const targetMaxY = targetDocEl.scrollHeight - targetWin.innerHeight
-            const targetMaxX = targetDocEl.scrollWidth - targetWin.innerWidth
-
-            const targetY = targetMaxY > 0 ? Math.round(ratioY * targetMaxY) : 0
-            const targetX = targetMaxX > 0 ? Math.round(ratioX * targetMaxX) : 0
-
-            targetWin.scrollTo({ top: targetY, left: targetX, behavior: 'instant' })
-          } catch {
-            // Bỏ qua lỗi truy cập DOM nếu có
-          }
-        }
-      }
-
-      // Mở lại cờ sau chu kỳ render tiếp theo
-      requestAnimationFrame(() => {
-        isSyncingScrollRef.current = false
-      })
-    },
-    [syncScrollEnabled]
-  )
-
-  // ─── GẮN SỰ KIỆN CUỘN CHO TỪNG IFRAME ───
-  const attachScrollListeners = useCallback(
+  // Bật/tắt chế độ phát sự kiện cuộn từ Inspector script trong từng iframe (an toàn cross-origin)
+  const configureScrollSync = useCallback(
     (key: 'mobile' | 'tablet' | 'desktop') => {
-      const iframe = iframeRefs.current[key]
-      if (!iframe) return
-
-      try {
-        const win = iframe.contentWindow
-        const doc = iframe.contentDocument
-        if (!win || !doc) return
-
-        const handleScroll = () => {
-          syncScrollFrom(key)
-        }
-
-        win.removeEventListener('scroll', handleScroll)
-        doc.removeEventListener('scroll', handleScroll)
-        win.addEventListener('scroll', handleScroll, { passive: true })
-        doc.addEventListener('scroll', handleScroll, { passive: true })
-      } catch { }
+      sendToIframe(iframeRefs.current[key], 'PM_ENABLE_SCROLL_SYNC', { enabled: syncScrollEnabled })
     },
-    [syncScrollFrom]
+    [syncScrollEnabled],
   )
 
-  // Gắn lại sự kiện cuộn khi iframe render
   useEffect(() => {
     FRAME_SPECS.forEach((spec) => {
-      attachScrollListeners(spec.key)
+      configureScrollSync(spec.key)
     })
-  }, [attachScrollListeners, running, safeCanvasUrl, globalIframeKey, frameReloadTokens])
+  }, [configureScrollSync, running, safeCanvasUrl, globalIframeKey, frameReloadTokens])
 
-  // ─── D2-10: ĐỒNG BỘ ROUTE GIỮA CÁC IFRAME ───
+  // ─── D2-10: ĐỒNG BỘ CUỘN & ROUTE GIỮA CÁC IFRAME QUA POSTMESSAGE ───
   useEffect(() => {
     const handleMessage = (e: MessageEvent) => {
+      const entries = Object.entries(iframeRefs.current) as Array<
+        ['mobile' | 'tablet' | 'desktop', HTMLIFrameElement | null]
+      >
+      const sourceEntry = entries.find(([, el]) => el?.contentWindow && el.contentWindow === e.source)
+      if (!sourceEntry) return
+      const [sourceKey] = sourceEntry
+
+      if (e.data?.type === 'PM_FRAME_READY') {
+        configureScrollSync(sourceKey)
+        return
+      }
+
+      if (e.data?.type === 'PM_VIEWPORT_SCROLL') {
+        if (!syncScrollEnabled || isSyncingScrollRef.current) return
+        const ratioY = Number(e.data.ratioY ?? 0)
+        const ratioX = Number(e.data.ratioX ?? 0)
+        isSyncingScrollRef.current = true
+        for (const [key, targetIframe] of entries) {
+          if (key !== sourceKey && targetIframe) {
+            sendToIframe(targetIframe, 'PM_SET_SCROLL_RATIO', { ratioY, ratioX })
+          }
+        }
+        requestAnimationFrame(() => {
+          isSyncingScrollRef.current = false
+        })
+        return
+      }
+
       if (e.data?.type === 'PM_LOCATION_CHANGE') {
         const { pathname, href } = e.data.payload || {}
         if (!pathname) return
+        framePathsRef.current[sourceKey] = pathname
 
-        // Đồng bộ chuyển trang sang các iframe còn lại nếu khác pathname
-        for (const targetIframe of Object.values(iframeRefs.current)) {
-          try {
-            const targetWin = targetIframe?.contentWindow
-            if (targetWin && targetWin.location.pathname !== pathname) {
-              targetWin.location.assign(href || pathname)
+        // Đồng bộ chuyển trang sang các iframe còn lại qua thuộc tính src (không đọc cross-origin location)
+        if (href && /^https?:\/\//i.test(href)) {
+          for (const [key, targetIframe] of entries) {
+            if (key !== sourceKey && targetIframe && framePathsRef.current[key] !== pathname) {
+              framePathsRef.current[key] = pathname
+              targetIframe.src = href
             }
-          } catch { }
+          }
         }
 
         if (href && onUrlChange) {
@@ -180,7 +147,7 @@ export const MultiViewportStage: React.FC<MultiViewportStageProps> = ({
     return () => {
       window.removeEventListener('message', handleMessage)
     }
-  }, [onUrlChange])
+  }, [configureScrollSync, onUrlChange, syncScrollEnabled])
 
   // ─── CÁC THAO TÁC TIỆN ÍCH TRÊN THANH CÔNG CỤ MULTI ───
   const handleReloadSingleFrame = (e: React.MouseEvent, frameKey: 'mobile' | 'tablet' | 'desktop') => {
@@ -202,9 +169,7 @@ export const MultiViewportStage: React.FC<MultiViewportStageProps> = ({
   const handleScrollAllToTop = () => {
     isSyncingScrollRef.current = true
     for (const iframe of Object.values(iframeRefs.current)) {
-      try {
-        iframe?.contentWindow?.scrollTo({ top: 0, left: 0, behavior: 'smooth' })
-      } catch { }
+      sendToIframe(iframe, 'PM_MPC_SCROLL_TOP')
     }
     setTimeout(() => {
       isSyncingScrollRef.current = false
@@ -355,7 +320,7 @@ export const MultiViewportStage: React.FC<MultiViewportStageProps> = ({
                         border: 0,
                         display: 'block',
                       }}
-                      onLoad={() => attachScrollListeners(spec.key)}
+                      onLoad={() => configureScrollSync(spec.key)}
                     />
                     {/* Nếu là khung Active thì render các lớp overlay chọn/soi/smart guides */}
                     {isActive && renderPrimaryOverlays && renderPrimaryOverlays()}

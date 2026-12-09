@@ -1,4 +1,5 @@
 import { api } from '../lib/bridge'
+import { requestFromIframe, sendToIframe } from '../lib/iframeBridge'
 import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import {
@@ -98,17 +99,13 @@ import {
   type SmartGuideLine,
 } from '../lib/smartSnapping'
 import {
-  extractPseudoStyles,
-  applyPseudoStateToElement,
-  restoreElementFromPseudoState,
   type PseudoStateKey,
-  type PseudoSnapshot,
 } from '../lib/pseudoStates'
 import AISidecar from './AISidecar'
 import SavePartModal from './ide/SavePartModal'
 import CssVariablesCard from './canvas/CssVariablesCard'
 import ClassicPropertyGrid from './canvas/ClassicPropertyGrid'
-import { extractElementCssVariables } from '../lib/cssVariables'
+import type { ElementCssVar } from '../lib/cssVariables'
 import type { DesignTokens, ProjectPage, ColorToken } from '@shared/types'
 import {
   isNavigationScript,
@@ -121,7 +118,7 @@ import {
 import { editorBuffer, type ActionType, type DomMutationRecord, type ElementSnapshot } from '../lib/editorBuffer'
 import { elementClipboard } from '../lib/elementClipboard'
 import { onToolboxInsert, takePendingToolboxInsert, toolboxDrag, pageFileForRoute, isSharedLayoutFile } from '../lib/toolboxBridge'
-import { buildSelectorMatcher, enclosingHtml, extractMatchedRules } from '../lib/partCapture'
+import { buildSelectorMatcher, extractMatchedRules } from '../lib/partCapture'
 import type { ToolboxDragItem } from '../lib/toolboxBridge'
 import { PencilFillIcon } from './PanelIcons'
 import MultiPageCanvas from './MultiPageCanvas'
@@ -651,7 +648,7 @@ const CanvasArea = ({
   const candidateRectsRef = useRef<RectBox[]>([])
   // D2-11 — State Switcher (Giả lập trạng thái :hover, :focus, :active, :disabled)
   const [activePseudoState, setActivePseudoState] = useState<PseudoStateKey>('default')
-  const pseudoSnapshotRef = useRef<(PseudoSnapshot & { originalStyles: RealElementInfo['computedStyles'] }) | null>(null)
+  const pseudoSnapshotRef = useRef<{ uid?: string; selector?: string; originalStyles: RealElementInfo['computedStyles'] } | null>(null)
   const lastSelectedUidRef = useRef<string | undefined>(undefined)
   // D2-12 — Eyedropper (Ống hút màu trên Canvas)
   const [eyedropperResult, setEyedropperResult] = useState<ColorPickResult | null>(null)
@@ -976,7 +973,13 @@ const CanvasArea = ({
       const iframeEl = iframeRef.current
       if (!iframeEl) return null
 
-      const liveUrl = iframeEl.contentWindow?.location?.href || currentLiveUrl || safeCanvasUrl
+      const metrics = await requestFromIframe<{ href?: string; scrollWidth?: number; scrollHeight?: number }>(
+        iframeEl,
+        'getDocMetrics',
+        undefined,
+        600,
+      )
+      const liveUrl = metrics?.href || currentLiveUrl || safeCanvasUrl
       const activeVp = VIEWPORTS.find((v) => v.key === viewport) ?? VIEWPORTS[0]
       const vpW = iframeEl.clientWidth || activeVp.w || 1440
       const vpH = iframeEl.clientHeight || activeVp.h || 900
@@ -1011,13 +1014,13 @@ const CanvasArea = ({
 
       try {
         const iframeBounds = iframeEl.getBoundingClientRect()
-        const doc = iframeEl.contentDocument || iframeEl.contentWindow?.document
 
         let fullPageSize: { width: number; height: number } | undefined
-        if (scope === 'fullPage' && doc) {
-          const scrollW = Math.max(doc.documentElement.scrollWidth, doc.body?.scrollWidth || 0, iframeEl.clientWidth)
-          const scrollH = Math.max(doc.documentElement.scrollHeight, doc.body?.scrollHeight || 0, iframeEl.clientHeight)
-          fullPageSize = { width: scrollW, height: scrollH }
+        if (scope === 'fullPage' && metrics?.scrollWidth && metrics?.scrollHeight) {
+          fullPageSize = {
+            width: Math.max(metrics.scrollWidth, iframeEl.clientWidth),
+            height: Math.max(metrics.scrollHeight, iframeEl.clientHeight),
+          }
         }
 
         const targetRect = calculateCaptureRect({
@@ -1075,12 +1078,16 @@ const CanvasArea = ({
         return { canceled: false, error: 'Chức năng xuất PDF không khả dụng' }
       }
 
-      const liveDoc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-      const html = liveDoc?.documentElement?.outerHTML
+      const snapshot = await requestFromIframe<{ outerHTML?: string; href?: string }>(
+        iframeRef.current,
+        'getOuterHtml',
+        undefined,
+        800,
+      )
 
       return await api.pdf.exportPdf({
-        url: currentLiveUrl || url || undefined,
-        html,
+        url: snapshot?.href || currentLiveUrl || url || undefined,
+        html: snapshot?.outerHTML || undefined,
         projectName,
         route: currentRoute || '/',
         options,
@@ -1097,7 +1104,6 @@ const CanvasArea = ({
   const prototypeInteractionsRef = useRef<PrototypeInteraction[]>([])
   prototypeInteractionsRef.current = prototypeInteractions
   const initialRouteRef = useRef<string>('/')
-  const prototypeHistoryRef = useRef<Array<{ element: HTMLElement; prevDisplay: string; prevClass: string }>>([])
 
   // Tải danh sách tương tác Prototype khi đổi dự án
   useEffect(() => {
@@ -1163,56 +1169,40 @@ const CanvasArea = ({
         }
         case 'modal': {
           if (!interaction.target) break
-          try {
-            const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-            if (!doc) {
+          void requestFromIframe<{ ok?: boolean; error?: string }>(
+            iframeRef.current,
+            'prototypeAction',
+            { action: 'modal', target: interaction.target },
+            800,
+          ).then((res) => {
+            if (!res) {
               showToast('Không thể truy cập tài liệu Canvas để hiển thị Modal', 'err')
               return
             }
-            const targetEl = doc.querySelector(interaction.target) as HTMLElement | null
-            if (!targetEl) {
-              showToast(`Target lỗi: Không tìm thấy selector "${interaction.target}" trên DOM`, 'err')
+            if (!res.ok) {
+              showToast(res.error || `Target lỗi: Không tìm thấy selector "${interaction.target}" trên DOM`, 'err')
               return
             }
-            prototypeHistoryRef.current.push({
-              element: targetEl,
-              prevDisplay: targetEl.style.display,
-              prevClass: targetEl.className,
-            })
-            if (targetEl.classList.contains('hidden')) {
-              targetEl.classList.remove('hidden')
-            }
-            targetEl.classList.add('is-open', 'active', 'show')
-            if (window.getComputedStyle(targetEl).display === 'none') {
-              targetEl.style.display = 'block'
-            }
             showToast(`Prototype: Đã mở Modal "${interaction.target}"`, 'ok')
-          } catch (err: any) {
-            showToast(`Target lỗi: ${err?.message || err}`, 'err')
-          }
+          })
           break
         }
         case 'toggle_state': {
           if (!interaction.target) break
-          try {
-            const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-            if (!doc) return
-            const targetEl = doc.querySelector(interaction.target) as HTMLElement | null
-            if (!targetEl) {
-              showToast(`Target lỗi: Không tìm thấy selector "${interaction.target}" trên DOM`, 'err')
+          const stateClass = interaction.stateClass || 'is-active'
+          void requestFromIframe<{ ok?: boolean; error?: string }>(
+            iframeRef.current,
+            'prototypeAction',
+            { action: 'toggle_state', target: interaction.target, stateClass },
+            800,
+          ).then((res) => {
+            if (!res) return
+            if (!res.ok) {
+              showToast(res.error || `Target lỗi: Không tìm thấy selector "${interaction.target}" trên DOM`, 'err')
               return
             }
-            const stateClass = interaction.stateClass || 'is-active'
-            prototypeHistoryRef.current.push({
-              element: targetEl,
-              prevDisplay: targetEl.style.display,
-              prevClass: targetEl.className,
-            })
-            targetEl.classList.toggle(stateClass)
             showToast(`Prototype: Đã toggle class "${stateClass}" trên "${interaction.target}"`, 'ok')
-          } catch (err: any) {
-            showToast(`Target lỗi: ${err?.message || err}`, 'err')
-          }
+          })
           break
         }
         case 'toast': {
@@ -1235,18 +1225,8 @@ const CanvasArea = ({
 
   // Reset trạng thái Prototype
   const handleResetPrototypeState = useCallback(() => {
-    // 1. Khôi phục các phần tử DOM đã bị thay đổi trong quá trình mô phỏng
-    for (const item of prototypeHistoryRef.current) {
-      try {
-        if (item.element) {
-          item.element.style.display = item.prevDisplay
-          item.element.className = item.prevClass
-        }
-      } catch {
-        // bỏ qua phần tử đã detach
-      }
-    }
-    prototypeHistoryRef.current = []
+    // 1. Khôi phục các phần tử DOM đã bị thay đổi trong iframe qua cầu nối RPC
+    void requestFromIframe(iframeRef.current, 'prototypeAction', { action: 'resetAll' }, 800)
 
     // 2. Quay về route ban đầu
     if (initialRouteRef.current && onOpenPage && currentRouteRef.current !== initialRouteRef.current) {
@@ -1352,15 +1332,30 @@ const CanvasArea = ({
       ? customItems
       : (multiSelection.length > 1 ? multiSelection : (selectedEl ? [selectedEl] : []))
 
+    const single = selectedEl || targetItems[0]
+    const partCaptureData = await requestFromIframe<{
+      enclosingHtml?: string
+      singleOuterHtml?: string
+      stylesheets?: string[]
+      inlineStyles?: string[]
+      inlineScripts?: string[]
+      sheetRules?: Array<{ selectorText: string; cssText: string }>
+    }>(
+      iframeRef.current,
+      'capturePartData',
+      {
+        uids: targetItems.length > 1 ? targetItems.map((it) => it.uid).filter(Boolean) : [],
+        singleUid: targetItems.length <= 1 ? single?.uid : undefined,
+        singleSelector: targetItems.length <= 1 ? single?.selector : undefined,
+      },
+      1200,
+    )
+
     let targetHtml = html || ''
-    const liveDoc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
     if (!targetHtml) {
-      if (targetItems.length > 1) {
+      if (targetItems.length > 1 && partCaptureData?.enclosingHtml) {
         // Giữ tổ tiên chung để CSS phụ thuộc ancestor (vd `.auth-card input`) không bị mất.
-        const nodes = targetItems
-          .map((item) => (item.uid ? liveDoc?.querySelector<HTMLElement>(`[data-pm-uid="${item.uid}"]`) : null))
-          .filter((node): node is HTMLElement => Boolean(node))
-        targetHtml = nodes.length === targetItems.length ? enclosingHtml(nodes) : ''
+        targetHtml = partCaptureData.enclosingHtml
       }
       if (!targetHtml) {
         if (targetItems.length > 1) {
@@ -1369,16 +1364,9 @@ const CanvasArea = ({
             .filter(Boolean)
             .join('\n')
         } else {
-          const single = selectedEl || targetItems[0]
-          const liveNode =
-            single?.uid && liveDoc
-              ? liveDoc.querySelector<HTMLElement>(`[data-pm-uid="${single.uid}"]`)
-              : single?.selector && liveDoc
-                ? liveDoc.querySelector<HTMLElement>(single.selector)
-                : null
           targetHtml =
             single?.outerHTML ||
-            liveNode?.outerHTML ||
+            partCaptureData?.singleOuterHtml ||
             (single
               ? `<${single.tagName.toLowerCase()}${single.id ? ` id="${single.id}"` : ''}${single.className ? ` class="${single.className}"` : ''}>${single.textSnippet || ''}</${single.tagName.toLowerCase()}>`
               : '')
@@ -1476,17 +1464,11 @@ const CanvasArea = ({
     // Tách liên kết chuyển trang / endpoint cũ khỏi Part (chỉ giữ HTML/CSS/JS thuần)
     finalHtml = stripPartExternalLinks(finalHtml)
 
-    // Trích xuất stylesheet và CSS thực tế từ Canvas Document
-    const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-    const extractedStylesheets: string[] = []
+    // Trích xuất stylesheet và CSS thực tế từ Canvas thông qua RPC cross-origin
+    const extractedStylesheets: string[] = [...(partCaptureData?.stylesheets || [])]
     let extractedRules = css || ''
 
-    if (doc) {
-      // 1. Lấy tất cả link stylesheet từ trang Canvas
-      doc.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]').forEach((link) => {
-        if (link.href) extractedStylesheets.push(link.href)
-      })
-
+    if (partCaptureData) {
       // 2. Thu thập các quy tắc CSS từ stylesheets nếu chưa có css truyền vào
       if (!extractedRules) {
         try {
@@ -1500,35 +1482,20 @@ const CanvasArea = ({
           })
 
           const matchedRules: string[] = []
-          // Khớp trọn token class/id: nếu dùng `includes('.btn')` thì Bootstrap (nạp trước
-          // site.css) chiếm hết chỗ và CSS thật của part bị cắt mất.
           const selectorHits = buildSelectorMatcher(classNames, idNames)
           const MAX_RULES = 600
 
-          // A. Đọc từ các thẻ <style> inline trong trang (luôn đọc được không bị CORS)
-          doc.querySelectorAll<HTMLStyleElement>('style').forEach((styleEl) => {
-            const cssText = styleEl.textContent || ''
-            if (!cssText) return
+          // A. Đọc từ các thẻ <style> inline trong trang
+          for (const cssText of partCaptureData.inlineStyles || []) {
+            if (!cssText) continue
             matchedRules.push(...extractMatchedRules(cssText, selectorHits))
-          })
+          }
 
-          // B. Đọc từ doc.styleSheets (CSSOM)
-          for (let i = 0; i < doc.styleSheets.length && matchedRules.length < MAX_RULES; i++) {
-            try {
-              const sheet = doc.styleSheets[i]
-              const rules = sheet.cssRules || sheet.rules
-              if (!rules) continue
-              for (let j = 0; j < rules.length; j++) {
-                const r = rules[j]
-                if (r instanceof CSSStyleRule) {
-                  const sel = r.selectorText || ''
-                  if (selectorHits(sel)) {
-                    matchedRules.push(r.cssText)
-                  }
-                }
-              }
-            } catch {
-              // Ignore cross-origin access restriction here, handled below via fetch
+          // B. Đọc từ CSSOM rules thu thập được trong iframe
+          for (const r of partCaptureData.sheetRules || []) {
+            if (matchedRules.length >= MAX_RULES) break
+            if (selectorHits(r.selectorText || '')) {
+              matchedRules.push(r.cssText)
             }
           }
 
@@ -1552,7 +1519,6 @@ const CanvasArea = ({
                   // Bỏ qua @import không đọc được
                 }
               }
-              // @import phải đứng trước để cascade giữ đúng thứ tự
               return `${nested.join('\n')}\n${text}`
             }
             for (const href of extractedStylesheets.slice(0, 5)) {
@@ -1568,34 +1534,37 @@ const CanvasArea = ({
             }
           }
 
-          // D. Nếu vẫn không có rule nào, trích xuất computed styles thiết yếu từ DOM thật
+          // D. Nếu vẫn không có rule nào, trích xuất computed styles thiết yếu từ metadata phần tử
           if (matchedRules.length === 0 && targetItems.length > 0) {
-            const defaultView = doc.defaultView || window
+            const propMap: Array<[string, keyof RealElementInfo['computedStyles']]> = [
+              ['background-color', 'backgroundColor'],
+              ['color', 'color'],
+              ['font-family', 'fontFamily'],
+              ['font-size', 'fontSize'],
+              ['font-weight', 'fontWeight'],
+              ['padding', 'padding'],
+              ['margin', 'margin'],
+              ['border', 'border'],
+              ['border-radius', 'borderRadius'],
+              ['display', 'display'],
+            ]
             targetItems.slice(0, 5).forEach((item, idx) => {
-              const domNode = item.uid
-                ? doc.querySelector(`[data-pm-uid="${item.uid}"]`)
-                : null
-              if (domNode instanceof HTMLElement) {
-                const cs = defaultView.getComputedStyle(domNode)
-                const props = [
-                  'background-color', 'color', 'font-family', 'font-size', 'font-weight',
-                  'padding', 'margin', 'border', 'border-radius', 'display', 'box-shadow'
-                ]
-                const decls = props
-                  .map((p) => {
-                    const val = cs.getPropertyValue(p)
-                    return val && val !== 'none' && val !== 'normal' && val !== 'auto' && val !== 'rgba(0, 0, 0, 0)'
-                      ? `${p}: ${val};`
-                      : ''
-                  })
-                  .filter(Boolean)
-                  .join(' ')
-                if (decls) {
-                  const selector = domNode.className
-                    ? `.${domNode.className.trim().split(/\s+/).join('.')}`
-                    : (domNode.id ? `#${domNode.id}` : `part-el-${idx}`)
-                  matchedRules.push(`${selector} { ${decls} }`)
-                }
+              const cs = item.computedStyles
+              if (!cs) return
+              const decls = propMap
+                .map(([cssProp, key]) => {
+                  const val = cs[key]
+                  return val && val !== 'none' && val !== 'normal' && val !== 'auto' && val !== 'rgba(0, 0, 0, 0)'
+                    ? `${cssProp}: ${val};`
+                    : ''
+                })
+                .filter(Boolean)
+                .join(' ')
+              if (decls) {
+                const selector = item.className
+                  ? `.${item.className.trim().split(/\s+/).join('.')}`
+                  : (item.id ? `#${item.id}` : `part-el-${idx}`)
+                matchedRules.push(`${selector} { ${decls} }`)
               }
             })
           }
@@ -1618,14 +1587,13 @@ const CanvasArea = ({
             if (el.id) idNames.add(el.id)
           })
           const foundScripts: string[] = []
-          doc.querySelectorAll('script').forEach((sc) => {
-            const scText = sc.textContent || ''
-            if (!scText || isNavigationScript(scText)) return
+          for (const scText of partCaptureData.inlineScripts || []) {
+            if (!scText || isNavigationScript(scText)) continue
             const hasIdRef = Array.from(idNames).some((id) => scText.includes(id))
             if (hasIdRef) {
               foundScripts.push(scText.trim())
             }
-          })
+          }
           if (foundScripts.length > 0) {
             extractedJs = foundScripts.join('\n\n')
           }
@@ -2361,52 +2329,32 @@ const CanvasArea = ({
         let newIndex = typeof payload.newIndex === 'number' ? payload.newIndex : -1
 
         void (async () => {
-          let el: HTMLElement | null = null
-          let parentEl: HTMLElement | null = null
-          let prevSibling: HTMLElement | null = null
-          let nextSibling: HTMLElement | null = null
+          type MiniNodeInfo = { tagName?: string; id?: string; className?: string; uid?: string; textSnippet?: string }
+          let domMeta: {
+            parentUid?: string
+            index?: number
+            elementInfo?: MiniNodeInfo | null
+            parentInfo?: MiniNodeInfo | null
+            prevSiblingInfo?: MiniNodeInfo | null
+            nextSiblingInfo?: MiniNodeInfo | null
+          } | null = null
 
-          try {
-            const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-            if (doc && targetUid) {
-              el = doc.querySelector(`[data-pm-uid="${targetUid}"]`) as HTMLElement | null
-              if (el && el.parentElement) {
-                if (!el.parentElement.getAttribute('data-pm-uid')) {
-                  el.parentElement.setAttribute('data-pm-uid', 'pm_' + Math.random().toString(36).slice(2, 9))
-                }
-                if (!newParentUid) {
-                  newParentUid = el.parentElement.getAttribute('data-pm-uid') || ''
-                }
-                if (newIndex < 0) {
-                  newIndex = Array.prototype.indexOf.call(el.parentElement.childNodes, el)
-                }
-                parentEl = el.parentElement as HTMLElement
-                prevSibling = el.previousElementSibling as HTMLElement | null
-                nextSibling = el.nextElementSibling as HTMLElement | null
-              }
+          if (targetUid) {
+            domMeta = await requestFromIframe(iframeRef.current, 'getDomParentMeta', { uid: targetUid }, 800)
+            if (domMeta) {
+              if (!newParentUid && domMeta.parentUid) newParentUid = domMeta.parentUid
+              if (newIndex < 0 && typeof domMeta.index === 'number') newIndex = domMeta.index
             }
-          } catch { }
+          }
 
           if (!targetUid || !projectPath) return
 
-          const elemInfo = payload.elementInfo as
-            | { tagName?: string; id?: string; className?: string; uid?: string; textSnippet?: string }
-            | null
-            | undefined
-          const newParentInfo = payload.newParentInfo as
-            | { tagName?: string; id?: string; className?: string; uid?: string; textSnippet?: string }
-            | null
-            | undefined
-          const prevSibInfo = payload.prevSiblingInfo as
-            | { tagName?: string; id?: string; className?: string; uid?: string; textSnippet?: string }
-            | null
-            | undefined
-          const nextSibInfo = payload.nextSiblingInfo as
-            | { tagName?: string; id?: string; className?: string; uid?: string; textSnippet?: string }
-            | null
-            | undefined
+          const elemInfo = (payload.elementInfo as MiniNodeInfo | null | undefined) || domMeta?.elementInfo
+          const newParentInfo = (payload.newParentInfo as MiniNodeInfo | null | undefined) || domMeta?.parentInfo
+          const prevSibInfo = (payload.prevSiblingInfo as MiniNodeInfo | null | undefined) || domMeta?.prevSiblingInfo
+          const nextSibInfo = (payload.nextSiblingInfo as MiniNodeInfo | null | undefined) || domMeta?.nextSiblingInfo
 
-          const tagName = (elemInfo?.tagName || el?.tagName || payload.tagName || selectedEl?.tagName || 'div').toLowerCase()
+          const tagName = (elemInfo?.tagName || payload.tagName || selectedEl?.tagName || 'div').toLowerCase()
 
           let resolvedFullPath = sourceLoc?.fullPath
           let resolvedLineNumber = sourceLoc?.lineNumber
@@ -2414,11 +2362,11 @@ const CanvasArea = ({
             try {
               const loc = await api.inspect.locateSource({
                 projectPath,
-                textSnippet: elemInfo?.textSnippet || el?.textContent?.trim().slice(0, 80) || selectedEl?.textSnippet || '',
+                textSnippet: elemInfo?.textSnippet || selectedEl?.textSnippet || '',
                 tagName,
-                className: elemInfo?.className || el?.className || selectedEl?.className || '',
+                className: elemInfo?.className || selectedEl?.className || '',
                 currentPath: currentRouteRef.current,
-                id: elemInfo?.id || el?.id || selectedEl?.id || '',
+                id: elemInfo?.id || selectedEl?.id || '',
                 selector: selectedEl?.selector || '',
                 domPath: selectedEl?.domPath || '',
               })
@@ -2431,49 +2379,49 @@ const CanvasArea = ({
 
           const targetMutation: ElementMutationTarget = {
             tagName,
-            id: elemInfo?.id || el?.id || selectedEl?.id,
-            className: elemInfo?.className || el?.className || selectedEl?.className,
+            id: elemInfo?.id || selectedEl?.id,
+            className: elemInfo?.className || selectedEl?.className,
             domPath: selectedEl?.domPath,
             uid: targetUid,
             selector: selectedEl?.selector,
-            textSnippet: elemInfo?.textSnippet || el?.textContent?.trim().slice(0, 80) || selectedEl?.textSnippet,
+            textSnippet: elemInfo?.textSnippet || selectedEl?.textSnippet,
             currentPath: currentRouteRef.current,
             fullPath: resolvedFullPath,
             lineNumber: resolvedLineNumber,
           }
 
           let targetParent: ElementMutationTarget | undefined
-          const pTag = (newParentInfo?.tagName || parentEl?.tagName || '').toLowerCase()
+          const pTag = (newParentInfo?.tagName || '').toLowerCase()
           if (pTag && pTag !== 'body' && pTag !== 'html') {
             targetParent = {
               tagName: pTag,
-              id: newParentInfo?.id || parentEl?.id,
-              className: newParentInfo?.className || parentEl?.className,
+              id: newParentInfo?.id,
+              className: newParentInfo?.className,
               uid: newParentInfo?.uid || newParentUid,
-              textSnippet: newParentInfo?.textSnippet || parentEl?.textContent?.trim().slice(0, 80),
+              textSnippet: newParentInfo?.textSnippet,
               currentPath: currentRouteRef.current,
             }
           }
 
           let targetSibling: ElementMutationTarget | undefined
           let placement: InsertPlacement = 'inside'
-          if (nextSibInfo?.tagName || nextSibling) {
+          if (nextSibInfo?.tagName) {
             targetSibling = {
-              tagName: (nextSibInfo?.tagName || nextSibling!.tagName).toLowerCase(),
-              id: nextSibInfo?.id || nextSibling?.id,
-              className: nextSibInfo?.className || nextSibling?.className,
-              uid: nextSibInfo?.uid || nextSibling?.getAttribute('data-pm-uid') || undefined,
-              textSnippet: nextSibInfo?.textSnippet || nextSibling?.textContent?.trim().slice(0, 80),
+              tagName: nextSibInfo.tagName.toLowerCase(),
+              id: nextSibInfo.id,
+              className: nextSibInfo.className,
+              uid: nextSibInfo.uid || undefined,
+              textSnippet: nextSibInfo.textSnippet,
               currentPath: currentRouteRef.current,
             }
             placement = 'before'
-          } else if (prevSibInfo?.tagName || prevSibling) {
+          } else if (prevSibInfo?.tagName) {
             targetSibling = {
-              tagName: (prevSibInfo?.tagName || prevSibling!.tagName).toLowerCase(),
-              id: prevSibInfo?.id || prevSibling?.id,
-              className: prevSibInfo?.className || prevSibling?.className,
-              uid: prevSibInfo?.uid || prevSibling?.getAttribute('data-pm-uid') || undefined,
-              textSnippet: prevSibInfo?.textSnippet || prevSibling?.textContent?.trim().slice(0, 80),
+              tagName: prevSibInfo.tagName.toLowerCase(),
+              id: prevSibInfo.id,
+              className: prevSibInfo.className,
+              uid: prevSibInfo.uid || undefined,
+              textSnippet: prevSibInfo.textSnippet,
               currentPath: currentRouteRef.current,
             }
             placement = 'after'
@@ -2945,41 +2893,7 @@ const CanvasArea = ({
           const targetParentUid = isUndo ? dom.oldParentUid : dom.parentUid
           const targetIndex = isUndo ? dom.oldIndex : dom.index
 
-          // 1. Khôi phục trực tiếp trên DOM của iframe (hoạt động tức thì mà không phụ thuộc phiên bản script backend)
-          try {
-            const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-            if (doc && targetUid) {
-              const moveEl = doc.querySelector(`[data-pm-uid="${targetUid}"]`) as HTMLElement | null
-              let targetParent: Element | null = null
-              if (targetParentUid) {
-                targetParent = doc.querySelector(`[data-pm-uid="${targetParentUid}"]`)
-                if (!targetParent && (targetParentUid === 'pm_body' || (doc.body && targetParentUid === doc.body.getAttribute('data-pm-uid')))) {
-                  targetParent = doc.body
-                }
-              } else {
-                targetParent = doc.body
-              }
-
-              if (moveEl && targetParent && moveEl !== targetParent && !moveEl.contains(targetParent)) {
-                const siblings = Array.prototype.filter.call(targetParent.childNodes, (n: ChildNode) => n !== moveEl)
-                const targetRef = (typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < siblings.length)
-                  ? siblings[targetIndex]
-                  : null
-                targetParent.insertBefore(moveEl, targetRef)
-                moveEl.style.removeProperty('top')
-                moveEl.style.removeProperty('left')
-                moveEl.style.removeProperty('right')
-                moveEl.style.removeProperty('bottom')
-                if (moveEl.style.position === 'relative') {
-                  moveEl.style.removeProperty('position')
-                }
-              }
-            }
-          } catch (err) {
-            console.error('[Undo/Redo MOVE] Error reverting DOM node:', err)
-          }
-
-          // 2. Gửi lệnh hoàn tác/làm lại qua giao tiếp postMessage
+          // Gửi lệnh hoàn tác/làm lại vị trí DOM qua postMessage (an toàn cross-origin)
           if (targetParentUid !== undefined && typeof targetIndex === 'number') {
             void sendToolboxMessage('PM_TOOLBOX_DOM_MOVE', {
               uid: targetUid,
@@ -2988,7 +2902,7 @@ const CanvasArea = ({
             })
           }
 
-          // 3. Làm mới cây phân cấp phần tử và cập nhật viền chọn
+          // Làm mới cây phân cấp phần tử và cập nhật viền chọn
           if (iframeRef.current?.contentWindow) {
             iframeRef.current.contentWindow.postMessage({ type: 'PM_GET_DOM_TREE' }, '*')
             if (targetUid) {
@@ -3133,23 +3047,12 @@ const CanvasArea = ({
       if (styles && multiTargets.length > 1) {
         const description = options?.description || `Chỉnh sửa ${multiTargets.length} phần tử`
         const win = iframeRef.current?.contentWindow
-        const doc = iframeRef.current?.contentDocument
-        const toCssProperty = (key: string) => key.replace(/([A-Z])/g, '-$1').toLowerCase()
+
+        sendToIframe(iframeRef.current, 'PM_APPLY_MULTI_STYLE', {
+          items: multiTargets.map((it) => ({ uid: it.uid, domPath: it.domPath, styles })),
+        })
 
         const nextItems = multiTargets.map((item) => {
-          const el = item.uid
-            ? (doc?.querySelector(`[data-pm-uid="${item.uid}"]`) as HTMLElement | null)
-            : null
-
-          // Cập nhật trực tiếp DOM để mọi phần tử đổi ngay, kể cả khi iframe chậm phản hồi.
-          if (el) {
-            for (const [key, value] of Object.entries(styles)) {
-              const property = toCssProperty(key)
-              if (!value) el.style.removeProperty(property)
-              else el.style.setProperty(property, value)
-            }
-          }
-
           win?.postMessage(
             {
               type: 'PM_APPLY_STYLE',
@@ -3194,25 +3097,6 @@ const CanvasArea = ({
           prev ? { ...prev, computedStyles: { ...prev.computedStyles, ...styles } } : prev
         )
         return
-      }
-
-      // Cập nhật trực tiếp DOM của phần tử đang chọn để thay đổi hiển thị ngay lập tức
-      if (styles) {
-        const toCssProperty = (key: string) =>
-          key.startsWith('--') ? key : key.replace(/([A-Z])/g, '-$1').toLowerCase()
-        const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-        const el = selectedEl.uid
-          ? (doc?.querySelector(`[data-pm-uid="${selectedEl.uid}"]`) as HTMLElement | null)
-          : selectedEl.domPath
-          ? (doc?.querySelector(selectedEl.domPath) as HTMLElement | null)
-          : null
-        if (el) {
-          for (const [key, value] of Object.entries(styles)) {
-            const property = toCssProperty(key)
-            if (!value) el.style.removeProperty(property)
-            else el.style.setProperty(property, value)
-          }
-        }
       }
 
       if (iframeRef.current?.contentWindow) {
@@ -3314,18 +3198,24 @@ const CanvasArea = ({
     return () => window.removeEventListener('pm:apply-token-style', handleApplyTokenStyle)
   }, [selectedEl, handleApplyLiveChange])
 
-  // D2-14 — Trích xuất danh sách biến CSS (--*) áp dụng lên phần tử đang chọn
-  const elementCssVariables = useMemo(() => {
-    if (!selectedEl) return []
-    try {
-      const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-      if (!doc) return []
-      const target = selectedEl.uid
-        ? doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`)
-        : (selectedEl.selector ? doc.querySelector(selectedEl.selector) : null)
-      return extractElementCssVariables(target as HTMLElement, doc)
-    } catch {
-      return []
+  // D2-14 — Trích xuất danh sách biến CSS (--*) áp dụng lên phần tử đang chọn qua RPC cross-origin
+  const [elementCssVariables, setElementCssVariables] = useState<ElementCssVar[]>([])
+  useEffect(() => {
+    if (!selectedEl) {
+      setElementCssVariables([])
+      return
+    }
+    let active = true
+    void requestFromIframe<ElementCssVar[]>(
+      iframeRef.current,
+      'getCssVariables',
+      { uid: selectedEl.uid, selector: selectedEl.selector },
+      800,
+    ).then((vars) => {
+      if (active) setElementCssVariables(Array.isArray(vars) ? vars : [])
+    })
+    return () => {
+      active = false
     }
   }, [selectedEl, selectedEl?.computedStyles, iframeKey])
 
@@ -3333,20 +3223,13 @@ const CanvasArea = ({
   const handleApplyVariableChange = useCallback(
     (varName: string, value: string, isDelete?: boolean) => {
       if (!selectedEl) return
-      try {
-        const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-        const target = selectedEl.uid
-          ? doc?.querySelector(`[data-pm-uid="${selectedEl.uid}"]`)
-          : (selectedEl.selector ? doc?.querySelector(selectedEl.selector) : null)
-
-        if (target instanceof HTMLElement) {
-          if (isDelete) {
-            target.style.removeProperty(varName)
-          } else {
-            target.style.setProperty(varName, value)
-          }
-        }
-      } catch {}
+      sendToIframe(iframeRef.current, 'PM_SET_CSS_VAR', {
+        uid: selectedEl.uid,
+        selector: selectedEl.selector,
+        varName,
+        value,
+        isDelete,
+      })
 
       handleApplyLiveChange(
         { [varName]: isDelete ? '' : value },
@@ -3392,10 +3275,22 @@ const CanvasArea = ({
     e.stopPropagation()
     if (!selectedEl) return
 
-    const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
     const parentRect = selectedEl.parent?.rect || null
     const containerSize = { width: currentVp.w, height: currentVp.h }
-    candidateRectsRef.current = collectCandidateRects(doc, selectedEl.uid, parentRect, containerSize)
+    const baseCandidates = collectCandidateRects(null, selectedEl.uid, parentRect, containerSize)
+    candidateRectsRef.current = baseCandidates
+    if (selectedEl.uid) {
+      void requestFromIframe<{ siblings?: RectBox[] }>(
+        iframeRef.current,
+        'getSnapRects',
+        { uid: selectedEl.uid },
+        600,
+      ).then((snap) => {
+        if (snap?.siblings?.length) {
+          candidateRectsRef.current = [...baseCandidates, ...snap.siblings]
+        }
+      })
+    }
 
     resizeStartRef.current = {
       startX: e.clientX,
@@ -3643,30 +3538,14 @@ const CanvasArea = ({
     const curLeft = parseInt(targetEl.computedStyles.left || '0', 10) || 0
     const curTop = parseInt(targetEl.computedStyles.top || '0', 10) || 0
 
-    const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
     const parentRect = targetEl.parent?.rect || null
     const containerSize = { width: currentVp.w, height: currentVp.h }
-    candidateRectsRef.current = collectCandidateRects(doc, targetEl.uid, parentRect, containerSize)
+    const baseCandidates = collectCandidateRects(null, targetEl.uid, parentRect, containerSize)
+    candidateRectsRef.current = baseCandidates
 
-    let domOldParentUid = targetEl.parent?.uid || ''
-    let domOldIndex = -1
-    let liveParentRect = targetEl.parent?.rect ? { ...targetEl.parent.rect } : null
-    try {
-      if (doc && targetEl.uid) {
-        const el = doc.querySelector(`[data-pm-uid="${targetEl.uid}"]`)
-        if (el && el.parentElement) {
-          if (!el.parentElement.getAttribute('data-pm-uid')) {
-            el.parentElement.setAttribute('data-pm-uid', 'pm_' + Math.random().toString(36).slice(2, 9))
-          }
-          domOldParentUid = el.parentElement.getAttribute('data-pm-uid') || domOldParentUid
-          domOldIndex = Array.prototype.indexOf.call(el.parentElement.childNodes, el)
-          const pr = el.parentElement.getBoundingClientRect()
-          if (pr.width > 0 && pr.height > 0) {
-            liveParentRect = { top: pr.top, left: pr.left, width: pr.width, height: pr.height }
-          }
-        }
-      }
-    } catch { }
+    const domOldParentUid = targetEl.parent?.uid || ''
+    const domOldIndex = -1
+    const liveParentRect = targetEl.parent?.rect ? { ...targetEl.parent.rect } : null
 
     moveStartRef.current = {
       startX,
@@ -3680,6 +3559,27 @@ const CanvasArea = ({
       beforeText: targetEl.textSnippet,
       oldParentUid: domOldParentUid,
       oldIndex: domOldIndex,
+    }
+
+    if (targetEl.uid) {
+      void requestFromIframe<{
+        siblings?: RectBox[]
+        domOldParentUid?: string
+        domOldIndex?: number
+        liveParentRect?: { top: number; left: number; width: number; height: number } | null
+      }>(iframeRef.current, 'getSnapRects', { uid: targetEl.uid }, 600).then((snap) => {
+        if (!snap) return
+        if (snap.siblings?.length) {
+          candidateRectsRef.current = [...baseCandidates, ...snap.siblings]
+        }
+        if (snap.domOldParentUid) moveStartRef.current.oldParentUid = snap.domOldParentUid
+        if (typeof snap.domOldIndex === 'number' && snap.domOldIndex >= 0) {
+          moveStartRef.current.oldIndex = snap.domOldIndex
+        }
+        if (snap.liveParentRect && snap.liveParentRect.width > 0 && snap.liveParentRect.height > 0) {
+          moveStartRef.current.parentRect = snap.liveParentRect
+        }
+      })
     }
   }
   startDirectMoveRef.current = beginDirectMove
@@ -3704,19 +3604,17 @@ const CanvasArea = ({
         multiMove.lastDx = dx
         multiMove.lastDy = dy
 
-        const doc = iframe?.contentDocument || iframe?.contentWindow?.document
         const primaryUid = selectedElRef.current?.uid
+        const batchStyles: Array<{ uid?: string; styles: Record<string, string> }> = []
         for (const item of multiMove.items) {
           const nextPos = item.isAbsolute ? item.beforeStyles.position : 'relative'
           const nextLeft = `${item.initialLeft + dx}px`
           const nextTop = `${item.initialTop + dy}px`
-          const domEl = (
-            item.info.uid ? doc?.querySelector(`[data-pm-uid="${item.info.uid}"]`) : null
-          ) as HTMLElement | null
-          if (domEl) {
-            domEl.style.position = nextPos
-            domEl.style.left = nextLeft
-            domEl.style.top = nextTop
+          if (item.info.uid) {
+            batchStyles.push({
+              uid: item.info.uid,
+              styles: { position: nextPos, left: nextLeft, top: nextTop },
+            })
           }
           if (primaryUid && item.info.uid === primaryUid) {
             setSelectedEl((prev) =>
@@ -3738,6 +3636,9 @@ const CanvasArea = ({
                 : null,
             )
           }
+        }
+        if (batchStyles.length > 0) {
+          sendToIframe(iframe, 'PM_APPLY_MULTI_STYLE', { items: batchStyles })
         }
         return
       }
@@ -4731,14 +4632,11 @@ const CanvasArea = ({
    * Lưu ý: nếu phần tử là flex container, nội dung chữ trở thành flex item nên
    * `text-align` KHÔNG có tác dụng — phải dùng `justify-content`.
    */
-  const applyFullWidthHorizontalAlign = (
-    el: HTMLElement,
+  const buildFullWidthHorizontalAlignStyles = (
+    display: string,
     align: 'left' | 'center' | 'right',
-    win: Window
   ): Record<string, string> => {
     const styles: Record<string, string> = { textAlign: align }
-    const display = win.getComputedStyle(el).display
-
     if (display === 'flex' || display === 'inline-flex') {
       styles.justifyContent =
         align === 'left' ? 'flex-start' : align === 'center' ? 'center' : 'flex-end'
@@ -4746,38 +4644,44 @@ const CanvasArea = ({
       styles.justifyItems =
         align === 'left' ? 'start' : align === 'center' ? 'center' : 'end'
     }
-
-    for (const [key, value] of Object.entries(styles)) {
-      el.style.setProperty(key.replace(/([A-Z])/g, '-$1').toLowerCase(), value)
-    }
-
     return styles
   }
 
   type AlignType = 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom'
   type DistributeType = 'horizontal' | 'vertical'
+  type IframeAlignMetric = {
+    uid: string
+    rect: { left: number; top: number; right: number; bottom: number; width: number; height: number }
+    curLeft: number
+    curTop: number
+    position: string
+    display: string
+    isAbsolute: boolean
+    parentRect: { left: number; top: number; right: number; bottom: number; width: number; height: number } | null
+    parentClientWidth: number
+    parentClientHeight: number
+    parentContentWidth: number
+  }
 
   const handleAlignSelection = useCallback(
-    (type: AlignType) => {
+    async (type: AlignType) => {
       const list = multiSelectionRef.current.length > 1 ? multiSelectionRef.current : []
 
       // ─── TRƯỜNG HỢP 1: Căn 1 phần tử theo Khung cha (Parent Container) ───
       if (list.length < 2) {
-        if (!selectedEl) return
-        const win = iframeRef.current?.contentWindow
-        const doc = win?.document || iframeRef.current?.contentDocument
-        if (!win || !doc) return
-        const el = (selectedEl.uid ? doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`) : null) as HTMLElement | null
-        if (!el) return
+        if (!selectedEl?.uid) return
+        const metrics = await requestFromIframe<IframeAlignMetric[]>(
+          iframeRef.current,
+          'getAlignRects',
+          { uids: [selectedEl.uid] },
+          800,
+        )
+        const m = metrics?.[0]
+        if (!m || !m.parentRect) return
 
-        const computed = win.getComputedStyle(el)
-        const isAbsolute = computed.position === 'absolute' || computed.position === 'fixed'
-        const parentEl = (isAbsolute ? (el.offsetParent as HTMLElement) : null) || el.parentElement || doc.body
-
-        const parentRect = parentEl.getBoundingClientRect()
-        const elRect = el.getBoundingClientRect()
-        const pWidth = parentEl.clientWidth || parentRect.width
-        const pHeight = parentEl.clientHeight || parentRect.height
+        const { parentRect, rect: elRect, isAbsolute, curLeft, curTop, position, display } = m
+        const pWidth = m.parentClientWidth || parentRect.width
+        const pHeight = m.parentClientHeight || parentRect.height
         const elWidth = elRect.width
         const elHeight = elRect.height
 
@@ -4790,79 +4694,64 @@ const CanvasArea = ({
             nextStyles = { left: '0px' }
           } else if (type === 'center') {
             label = 'chính giữa ngang khung cha'
-            const newLeft = Math.max(0, Math.round((pWidth - elWidth) / 2))
-            nextStyles = { left: `${newLeft}px` }
+            nextStyles = { left: `${Math.max(0, Math.round((pWidth - elWidth) / 2))}px` }
           } else if (type === 'right') {
             label = 'lề phải khung cha'
-            const newLeft = Math.max(0, Math.round(pWidth - elWidth))
-            nextStyles = { left: `${newLeft}px` }
+            nextStyles = { left: `${Math.max(0, Math.round(pWidth - elWidth))}px` }
           } else if (type === 'top') {
             label = 'lề trên khung cha'
             nextStyles = { top: '0px' }
           } else if (type === 'middle') {
             label = 'chính giữa dọc khung cha'
-            const newTop = Math.max(0, Math.round((pHeight - elHeight) / 2))
-            nextStyles = { top: `${newTop}px` }
+            nextStyles = { top: `${Math.max(0, Math.round((pHeight - elHeight) / 2))}px` }
           } else if (type === 'bottom') {
             label = 'lề dưới khung cha'
-            const newTop = Math.max(0, Math.round(pHeight - elHeight))
-            nextStyles = { top: `${newTop}px` }
+            nextStyles = { top: `${Math.max(0, Math.round(pHeight - elHeight))}px` }
           }
         } else {
-          // Phần tử trong luồng tự nhiên (static / relative)
           const currentLeftInParent = elRect.left - parentRect.left
           const currentTopInParent = elRect.top - parentRect.top
-
-          const curLeft = parseFloat(computed.left) || 0
-          const curTop = parseFloat(computed.top) || 0
           const isHorizontal = type === 'left' || type === 'center' || type === 'right'
-          // Phần tử đã chiếm hết bề ngang thì dịch left vô nghĩa — căn chữ bên trong thay thế.
           const isFullWidth = pWidth > 0 && elWidth >= pWidth - 2
 
-          if (!(isHorizontal && isFullWidth) && (computed.position === 'static' || !computed.position)) {
+          if (!(isHorizontal && isFullWidth) && (position === 'static' || !position)) {
             nextStyles.position = 'relative'
           }
 
           if (type === 'left') {
             label = 'lề trái khung cha'
             if (isFullWidth) {
-              Object.assign(nextStyles, applyFullWidthHorizontalAlign(el, 'left', win))
+              Object.assign(nextStyles, buildFullWidthHorizontalAlignStyles(display, 'left'))
             } else {
-              const deltaX = 0 - currentLeftInParent
-              nextStyles.left = `${Math.round(curLeft + deltaX)}px`
+              nextStyles.left = `${Math.round(curLeft - currentLeftInParent)}px`
             }
           } else if (type === 'center') {
             label = 'chính giữa ngang khung cha'
             if (isFullWidth) {
-              Object.assign(nextStyles, applyFullWidthHorizontalAlign(el, 'center', win))
+              Object.assign(nextStyles, buildFullWidthHorizontalAlignStyles(display, 'center'))
             } else {
               const targetLeft = Math.round((pWidth - elWidth) / 2)
-              const deltaX = targetLeft - currentLeftInParent
-              nextStyles.left = `${Math.round(curLeft + deltaX)}px`
+              nextStyles.left = `${Math.round(curLeft + targetLeft - currentLeftInParent)}px`
             }
           } else if (type === 'right') {
             label = 'lề phải khung cha'
             if (isFullWidth) {
-              Object.assign(nextStyles, applyFullWidthHorizontalAlign(el, 'right', win))
+              Object.assign(nextStyles, buildFullWidthHorizontalAlignStyles(display, 'right'))
             } else {
               const targetLeft = Math.round(pWidth - elWidth)
-              const deltaX = targetLeft - currentLeftInParent
-              nextStyles.left = `${Math.round(curLeft + deltaX)}px`
+              nextStyles.left = `${Math.round(curLeft + targetLeft - currentLeftInParent)}px`
             }
           } else if (type === 'top') {
             label = 'lề trên khung cha'
-            const deltaY = 0 - currentTopInParent
-            nextStyles.top = `${Math.round(curTop + deltaY)}px`
+            nextStyles.top = `${Math.round(curTop - currentTopInParent)}px`
           } else if (type === 'middle') {
             label = 'chính giữa dọc khung cha'
             const targetTop = Math.round((pHeight - elHeight) / 2)
-            const deltaY = targetTop - currentTopInParent
-            nextStyles.top = `${Math.round(curTop + deltaY)}px`
+            nextStyles.top = `${Math.round(curTop + targetTop - currentTopInParent)}px`
           } else if (type === 'bottom') {
             label = 'lề dưới khung cha'
             const targetTop = Math.round(pHeight - elHeight)
-            const deltaY = targetTop - currentTopInParent
-            nextStyles.top = `${Math.round(curTop + deltaY)}px`
+            nextStyles.top = `${Math.round(curTop + targetTop - currentTopInParent)}px`
           }
         }
 
@@ -4872,111 +4761,100 @@ const CanvasArea = ({
       }
 
       // ─── TRƯỜNG HỢP 2: Căn nhiều phần tử theo nhau (Multi-select) ───
-      const win = iframeRef.current?.contentWindow
-      const doc = win?.document || iframeRef.current?.contentDocument
-      if (!win || !doc) return
+      const uids = list.map((item) => item.uid).filter((u): u is string => Boolean(u))
+      const rawMetrics = await requestFromIframe<IframeAlignMetric[]>(
+        iframeRef.current,
+        'getAlignRects',
+        { uids },
+        800,
+      )
+      if (!rawMetrics || rawMetrics.length < 2) return
+      const metricByUid = new Map(rawMetrics.map((m) => [m.uid, m]))
 
       const itemsWithDom = list
         .map((item) => {
-          const el = (item.uid ? doc.querySelector(`[data-pm-uid="${item.uid}"]`) : null) as HTMLElement | null
-          if (!el) return null
-          const rect = el.getBoundingClientRect()
-          const computed = win.getComputedStyle(el)
-          const curLeft = parseFloat(computed.left) || 0
-          const curTop = parseFloat(computed.top) || 0
+          const m = item.uid ? metricByUid.get(item.uid) : undefined
+          if (!m) return null
           return {
             info: item,
-            el,
-            rect: {
-              left: rect.left,
-              top: rect.top,
-              width: rect.width,
-              height: rect.height,
-              right: rect.right,
-              bottom: rect.bottom,
-            },
-            curLeft,
-            curTop,
-            computedPosition: computed.position,
+            rect: m.rect,
+            curLeft: m.curLeft,
+            curTop: m.curTop,
+            computedPosition: m.position,
+            display: m.display,
+            parentContentWidth: m.parentContentWidth,
           }
         })
-        .filter(Boolean) as Array<{
-          info: RealElementInfo
-          el: HTMLElement
-          rect: { left: number; top: number; width: number; height: number; right: number; bottom: number }
-          curLeft: number
-          curTop: number
-          computedPosition: string
-        }>
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
 
       if (itemsWithDom.length < 2) return
 
-      // Chiều ngang khả dụng bên trong thẻ cha (trừ padding) để nhận biết phần tử đang chiếm hết bề ngang.
-      const getParentContentWidth = (el: HTMLElement) => {
-        const parent = el.parentElement
-        if (!parent) return 0
-        const cs = win.getComputedStyle(parent)
-        const padding = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0)
-        return Math.max(0, parent.clientWidth - padding)
-      }
-
       const updatedSelection: RealElementInfo[] = []
+      const batchStyles: Array<{ uid?: string; styles: Record<string, string> }> = []
       let label = ''
+
+      const pushAlignItem = (
+        item: (typeof itemsWithDom)[number],
+        styles: Record<string, string>,
+        dx: number,
+        dy: number,
+        desc: string,
+        beforeStyles: Record<string, string>,
+        afterStyles: Record<string, string>,
+      ) => {
+        const applied: Record<string, string> = { ...styles }
+        if ((dx !== 0 || dy !== 0) && item.computedPosition === 'static') {
+          applied.position = 'relative'
+        }
+        batchStyles.push({ uid: item.info.uid, styles: applied })
+        iframeRef.current?.contentWindow?.postMessage(
+          { type: 'PM_APPLY_STYLE', payload: { target: item.info, styles: applied } },
+          '*',
+        )
+        editorBuffer.pushAction({
+          type: 'MOVE',
+          description: desc,
+          target: {
+            tagName: item.info.tagName,
+            id: item.info.id,
+            className: item.info.className,
+            domPath: item.info.domPath,
+            uid: item.info.uid,
+            selector: item.info.selector,
+            textSnippet: item.info.textSnippet,
+          },
+          before: { styles: beforeStyles },
+          after: { styles: afterStyles },
+          deltaStyles: applied,
+          projectPath,
+          docEpoch: docEpochRef.current,
+        })
+        updatedSelection.push({
+          ...item.info,
+          rect: { ...item.info.rect, left: item.info.rect.left + dx, top: item.info.rect.top + dy },
+          computedStyles: { ...item.info.computedStyles, ...applied },
+        })
+      }
 
       if (type === 'left') {
         label = 'lề trái'
         const minLeft = Math.min(...itemsWithDom.map((i) => i.rect.left))
         itemsWithDom.forEach((item) => {
-          const parentWidth = getParentContentWidth(item.el)
-          const isFullWidth = parentWidth > 0 && item.rect.width >= parentWidth - 2
+          const isFullWidth = item.parentContentWidth > 0 && item.rect.width >= item.parentContentWidth - 2
           const dx = isFullWidth ? 0 : minLeft - item.rect.left
           const newLeft = Math.round(item.curLeft + dx)
-          // Khối đã chiếm hết bề ngang thì dịch left không có tác dụng nhìn thấy;
-          // căn chữ bên trong để người dùng vẫn thấy thay đổi.
-          const styles: Record<string, string> = isFullWidth
-            ? applyFullWidthHorizontalAlign(item.el, 'left', win)
+          const styles = isFullWidth
+            ? buildFullWidthHorizontalAlignStyles(item.display, 'left')
             : { left: `${newLeft}px` }
-
-          if (!isFullWidth) {
-            item.el.style.left = `${newLeft}px`
-            if (item.computedPosition === 'static') item.el.style.position = 'relative'
-          }
-
-          iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: 'PM_APPLY_STYLE',
-              payload: {
-                target: item.info,
-                styles,
-              },
-            },
-            '*'
+          pushAlignItem(
+            item,
+            styles,
+            dx,
+            0,
+            `Căn lề trái <${item.info.tagName.toLowerCase()}>`,
+            { left: `${item.curLeft}px` },
+            { left: `${newLeft}px` },
           )
-
-          editorBuffer.pushAction({
-            type: 'MOVE',
-            description: `Căn lề trái <${item.info.tagName.toLowerCase()}>`,
-            target: {
-              tagName: item.info.tagName,
-              id: item.info.id,
-              className: item.info.className,
-              domPath: item.info.domPath,
-              uid: item.info.uid,
-              selector: item.info.selector,
-              textSnippet: item.info.textSnippet,
-            },
-            before: { styles: { left: `${item.curLeft}px` } },
-            after: { styles: { left: `${newLeft}px` } },
-            deltaStyles: styles,
-            projectPath,
-            docEpoch: docEpochRef.current,
-          })
-
-          updatedSelection.push({
-            ...item.info,
-            rect: { ...item.info.rect, left: item.info.rect.left + dx },
-            computedStyles: { ...item.info.computedStyles, ...styles },
-          })
         })
       } else if (type === 'center') {
         label = 'giữa ngang'
@@ -4984,108 +4862,41 @@ const CanvasArea = ({
         const maxRight = Math.max(...itemsWithDom.map((i) => i.rect.right))
         const targetCenter = (minLeft + maxRight) / 2
         itemsWithDom.forEach((item) => {
-          const parentWidth = getParentContentWidth(item.el)
-          const isFullWidth = parentWidth > 0 && item.rect.width >= parentWidth - 2
-          const itemCenter = item.rect.left + item.rect.width / 2
-          const dx = isFullWidth ? 0 : targetCenter - itemCenter
+          const isFullWidth = item.parentContentWidth > 0 && item.rect.width >= item.parentContentWidth - 2
+          const dx = isFullWidth ? 0 : targetCenter - (item.rect.left + item.rect.width / 2)
           const newLeft = Math.round(item.curLeft + dx)
-          const styles: Record<string, string> = isFullWidth
-            ? applyFullWidthHorizontalAlign(item.el, 'center', win)
+          const styles = isFullWidth
+            ? buildFullWidthHorizontalAlignStyles(item.display, 'center')
             : { left: `${newLeft}px` }
-
-          if (!isFullWidth) {
-            item.el.style.left = `${newLeft}px`
-            if (item.computedPosition === 'static') item.el.style.position = 'relative'
-          }
-
-          iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: 'PM_APPLY_STYLE',
-              payload: {
-                target: item.info,
-                styles,
-              },
-            },
-            '*'
+          pushAlignItem(
+            item,
+            styles,
+            dx,
+            0,
+            `Căn giữa ngang <${item.info.tagName.toLowerCase()}>`,
+            { left: `${item.curLeft}px` },
+            { left: `${newLeft}px` },
           )
-
-          editorBuffer.pushAction({
-            type: 'MOVE',
-            description: `Căn giữa ngang <${item.info.tagName.toLowerCase()}>`,
-            target: {
-              tagName: item.info.tagName,
-              id: item.info.id,
-              className: item.info.className,
-              domPath: item.info.domPath,
-              uid: item.info.uid,
-              selector: item.info.selector,
-              textSnippet: item.info.textSnippet,
-            },
-            before: { styles: { left: `${item.curLeft}px` } },
-            after: { styles: { left: `${newLeft}px` } },
-            deltaStyles: styles,
-            projectPath,
-            docEpoch: docEpochRef.current,
-          })
-
-          updatedSelection.push({
-            ...item.info,
-            rect: { ...item.info.rect, left: item.info.rect.left + dx },
-            computedStyles: { ...item.info.computedStyles, ...styles },
-          })
         })
       } else if (type === 'right') {
         label = 'lề phải'
         const maxRight = Math.max(...itemsWithDom.map((i) => i.rect.right))
         itemsWithDom.forEach((item) => {
-          const parentWidth = getParentContentWidth(item.el)
-          const isFullWidth = parentWidth > 0 && item.rect.width >= parentWidth - 2
+          const isFullWidth = item.parentContentWidth > 0 && item.rect.width >= item.parentContentWidth - 2
           const dx = isFullWidth ? 0 : maxRight - item.rect.right
           const newLeft = Math.round(item.curLeft + dx)
-          const styles: Record<string, string> = isFullWidth
-            ? applyFullWidthHorizontalAlign(item.el, 'right', win)
+          const styles = isFullWidth
+            ? buildFullWidthHorizontalAlignStyles(item.display, 'right')
             : { left: `${newLeft}px` }
-
-          if (!isFullWidth) {
-            item.el.style.left = `${newLeft}px`
-            if (item.computedPosition === 'static') item.el.style.position = 'relative'
-          }
-
-          iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: 'PM_APPLY_STYLE',
-              payload: {
-                target: item.info,
-                styles,
-              },
-            },
-            '*'
+          pushAlignItem(
+            item,
+            styles,
+            dx,
+            0,
+            `Căn lề phải <${item.info.tagName.toLowerCase()}>`,
+            { left: `${item.curLeft}px` },
+            { left: `${newLeft}px` },
           )
-
-          editorBuffer.pushAction({
-            type: 'MOVE',
-            description: `Căn lề phải <${item.info.tagName.toLowerCase()}>`,
-            target: {
-              tagName: item.info.tagName,
-              id: item.info.id,
-              className: item.info.className,
-              domPath: item.info.domPath,
-              uid: item.info.uid,
-              selector: item.info.selector,
-              textSnippet: item.info.textSnippet,
-            },
-            before: { styles: { left: `${item.curLeft}px` } },
-            after: { styles: { left: `${newLeft}px` } },
-            deltaStyles: styles,
-            projectPath,
-            docEpoch: docEpochRef.current,
-          })
-
-          updatedSelection.push({
-            ...item.info,
-            rect: { ...item.info.rect, left: item.info.rect.left + dx },
-            computedStyles: { ...item.info.computedStyles, ...styles },
-          })
         })
       } else if (type === 'top') {
         label = 'lề trên'
@@ -5093,46 +4904,15 @@ const CanvasArea = ({
         itemsWithDom.forEach((item) => {
           const dy = minTop - item.rect.top
           const newTop = Math.round(item.curTop + dy)
-          const styles = { top: `${newTop}px` }
-
-          item.el.style.top = `${newTop}px`
-          if (item.computedPosition === 'static') item.el.style.position = 'relative'
-
-          iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: 'PM_APPLY_STYLE',
-              payload: {
-                target: item.info,
-                styles,
-              },
-            },
-            '*'
+          pushAlignItem(
+            item,
+            { top: `${newTop}px` },
+            0,
+            dy,
+            `Căn lề trên <${item.info.tagName.toLowerCase()}>`,
+            { top: `${item.curTop}px` },
+            { top: `${newTop}px` },
           )
-
-          editorBuffer.pushAction({
-            type: 'MOVE',
-            description: `Căn lề trên <${item.info.tagName.toLowerCase()}>`,
-            target: {
-              tagName: item.info.tagName,
-              id: item.info.id,
-              className: item.info.className,
-              domPath: item.info.domPath,
-              uid: item.info.uid,
-              selector: item.info.selector,
-              textSnippet: item.info.textSnippet,
-            },
-            before: { styles: { top: `${item.curTop}px` } },
-            after: { styles: { top: `${newTop}px` } },
-            deltaStyles: styles,
-            projectPath,
-            docEpoch: docEpochRef.current,
-          })
-
-          updatedSelection.push({
-            ...item.info,
-            rect: { ...item.info.rect, top: item.info.rect.top + dy },
-            computedStyles: { ...item.info.computedStyles, ...styles },
-          })
         })
       } else if (type === 'middle') {
         label = 'giữa dọc'
@@ -5140,49 +4920,17 @@ const CanvasArea = ({
         const maxBottom = Math.max(...itemsWithDom.map((i) => i.rect.bottom))
         const targetMiddle = (minTop + maxBottom) / 2
         itemsWithDom.forEach((item) => {
-          const itemMiddle = item.rect.top + item.rect.height / 2
-          const dy = targetMiddle - itemMiddle
+          const dy = targetMiddle - (item.rect.top + item.rect.height / 2)
           const newTop = Math.round(item.curTop + dy)
-          const styles = { top: `${newTop}px` }
-
-          item.el.style.top = `${newTop}px`
-          if (item.computedPosition === 'static') item.el.style.position = 'relative'
-
-          iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: 'PM_APPLY_STYLE',
-              payload: {
-                target: item.info,
-                styles,
-              },
-            },
-            '*'
+          pushAlignItem(
+            item,
+            { top: `${newTop}px` },
+            0,
+            dy,
+            `Căn giữa dọc <${item.info.tagName.toLowerCase()}>`,
+            { top: `${item.curTop}px` },
+            { top: `${newTop}px` },
           )
-
-          editorBuffer.pushAction({
-            type: 'MOVE',
-            description: `Căn giữa dọc <${item.info.tagName.toLowerCase()}>`,
-            target: {
-              tagName: item.info.tagName,
-              id: item.info.id,
-              className: item.info.className,
-              domPath: item.info.domPath,
-              uid: item.info.uid,
-              selector: item.info.selector,
-              textSnippet: item.info.textSnippet,
-            },
-            before: { styles: { top: `${item.curTop}px` } },
-            after: { styles: { top: `${newTop}px` } },
-            deltaStyles: styles,
-            projectPath,
-            docEpoch: docEpochRef.current,
-          })
-
-          updatedSelection.push({
-            ...item.info,
-            rect: { ...item.info.rect, top: item.info.rect.top + dy },
-            computedStyles: { ...item.info.computedStyles, ...styles },
-          })
         })
       } else if (type === 'bottom') {
         label = 'lề dưới'
@@ -5190,98 +4938,61 @@ const CanvasArea = ({
         itemsWithDom.forEach((item) => {
           const dy = maxBottom - item.rect.bottom
           const newTop = Math.round(item.curTop + dy)
-          const styles = { top: `${newTop}px` }
-
-          item.el.style.top = `${newTop}px`
-          if (item.computedPosition === 'static') item.el.style.position = 'relative'
-
-          iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: 'PM_APPLY_STYLE',
-              payload: {
-                target: item.info,
-                styles,
-              },
-            },
-            '*'
+          pushAlignItem(
+            item,
+            { top: `${newTop}px` },
+            0,
+            dy,
+            `Căn lề dưới <${item.info.tagName.toLowerCase()}>`,
+            { top: `${item.curTop}px` },
+            { top: `${newTop}px` },
           )
-
-          editorBuffer.pushAction({
-            type: 'MOVE',
-            description: `Căn lề dưới <${item.info.tagName.toLowerCase()}>`,
-            target: {
-              tagName: item.info.tagName,
-              id: item.info.id,
-              className: item.info.className,
-              domPath: item.info.domPath,
-              uid: item.info.uid,
-              selector: item.info.selector,
-              textSnippet: item.info.textSnippet,
-            },
-            before: { styles: { top: `${item.curTop}px` } },
-            after: { styles: { top: `${newTop}px` } },
-            deltaStyles: styles,
-            projectPath,
-            docEpoch: docEpochRef.current,
-          })
-
-          updatedSelection.push({
-            ...item.info,
-            rect: { ...item.info.rect, top: item.info.rect.top + dy },
-            computedStyles: { ...item.info.computedStyles, ...styles },
-          })
         })
       }
 
+      if (batchStyles.length > 0) {
+        sendToIframe(iframeRef.current, 'PM_APPLY_MULTI_STYLE', { items: batchStyles })
+      }
       setMultiSelection(updatedSelection)
       showToast(`Đã căn ${label} cho ${itemsWithDom.length} phần tử!`, 'ok')
     },
-    [projectPath, showToast]
+    [selectedEl, handleApplyLiveChange, projectPath, showToast]
   )
 
   const handleDistributeSelection = useCallback(
-    (type: DistributeType) => {
+    async (type: DistributeType) => {
       const list = multiSelectionRef.current.length > 1 ? multiSelectionRef.current : []
       if (list.length < 3) {
         showToast('Cần chọn từ 3 phần tử trở lên để phân bổ khoảng cách đều.', 'info')
         return
       }
 
-      const doc = iframeRef.current?.contentDocument || iframeRef.current?.contentWindow?.document
-      if (!doc) return
+      const uids = list.map((item) => item.uid).filter((u): u is string => Boolean(u))
+      const rawMetrics = await requestFromIframe<IframeAlignMetric[]>(
+        iframeRef.current,
+        'getAlignRects',
+        { uids },
+        800,
+      )
+      if (!rawMetrics || rawMetrics.length < 3) {
+        showToast('Cần ít nhất 3 phần tử để phân bổ khoảng cách đều.', 'info')
+        return
+      }
+      const metricByUid = new Map(rawMetrics.map((m) => [m.uid, m]))
 
       const itemsWithDom = list
         .map((item) => {
-          const el = (item.uid ? doc.querySelector(`[data-pm-uid="${item.uid}"]`) : null) as HTMLElement | null
-          if (!el) return null
-          const rect = el.getBoundingClientRect()
-          const computed = window.getComputedStyle(el)
-          const curLeft = parseFloat(computed.left) || 0
-          const curTop = parseFloat(computed.top) || 0
+          const m = item.uid ? metricByUid.get(item.uid) : undefined
+          if (!m) return null
           return {
             info: item,
-            el,
-            rect: {
-              left: rect.left,
-              top: rect.top,
-              width: rect.width,
-              height: rect.height,
-              right: rect.right,
-              bottom: rect.bottom,
-            },
-            curLeft,
-            curTop,
-            computedPosition: computed.position,
+            rect: m.rect,
+            curLeft: m.curLeft,
+            curTop: m.curTop,
+            computedPosition: m.position,
           }
         })
-        .filter(Boolean) as Array<{
-          info: RealElementInfo
-          el: HTMLElement
-          rect: { left: number; top: number; width: number; height: number; right: number; bottom: number }
-          curLeft: number
-          curTop: number
-          computedPosition: string
-        }>
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
 
       if (itemsWithDom.length < 3) {
         showToast('Cần ít nhất 3 phần tử để phân bổ khoảng cách đều.', 'info')
@@ -5289,6 +5000,7 @@ const CanvasArea = ({
       }
 
       const updatedMap = new Map<string, { rect: { left: number; top: number; width: number; height: number }; styles: Record<string, string> }>()
+      const batchStyles: Array<{ uid?: string; styles: Record<string, string> }> = []
 
       if (type === 'horizontal') {
         const sorted = [...itemsWithDom].sort((a, b) => a.rect.left - b.rect.left)
@@ -5305,19 +5017,14 @@ const CanvasArea = ({
           const targetLeft = prevEdge + gap
           const dx = targetLeft - item.rect.left
           const newLeft = Math.round(item.curLeft + dx)
-          const styles = { left: `${newLeft}px` }
+          const styles: Record<string, string> =
+            item.computedPosition === 'static'
+              ? { position: 'relative', left: `${newLeft}px` }
+              : { left: `${newLeft}px` }
 
-          item.el.style.left = `${newLeft}px`
-          if (item.computedPosition === 'static') item.el.style.position = 'relative'
-
+          batchStyles.push({ uid: item.info.uid, styles })
           iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: 'PM_APPLY_STYLE',
-              payload: {
-                target: item.info,
-                styles,
-              },
-            },
+            { type: 'PM_APPLY_STYLE', payload: { target: item.info, styles } },
             '*'
           )
 
@@ -5348,6 +5055,9 @@ const CanvasArea = ({
           prevEdge = targetLeft + item.rect.width
         })
 
+        if (batchStyles.length > 0) {
+          sendToIframe(iframeRef.current, 'PM_APPLY_MULTI_STYLE', { items: batchStyles })
+        }
         showToast(`Đã phân bổ khoảng cách ngang đều nhau (${Math.round(gap)}px) cho ${sorted.length} phần tử!`, 'ok')
       } else {
         const sorted = [...itemsWithDom].sort((a, b) => a.rect.top - b.rect.top)
@@ -5364,19 +5074,14 @@ const CanvasArea = ({
           const targetTop = prevEdge + gap
           const dy = targetTop - item.rect.top
           const newTop = Math.round(item.curTop + dy)
-          const styles = { top: `${newTop}px` }
+          const styles: Record<string, string> =
+            item.computedPosition === 'static'
+              ? { position: 'relative', top: `${newTop}px` }
+              : { top: `${newTop}px` }
 
-          item.el.style.top = `${newTop}px`
-          if (item.computedPosition === 'static') item.el.style.position = 'relative'
-
+          batchStyles.push({ uid: item.info.uid, styles })
           iframeRef.current?.contentWindow?.postMessage(
-            {
-              type: 'PM_APPLY_STYLE',
-              payload: {
-                target: item.info,
-                styles,
-              },
-            },
+            { type: 'PM_APPLY_STYLE', payload: { target: item.info, styles } },
             '*'
           )
 
@@ -5406,6 +5111,10 @@ const CanvasArea = ({
 
           prevEdge = targetTop + item.rect.height
         })
+
+        if (batchStyles.length > 0) {
+          sendToIframe(iframeRef.current, 'PM_APPLY_MULTI_STYLE', { items: batchStyles })
+        }
 
         showToast(`Đã phân bổ khoảng cách dọc đều nhau (${Math.round(gap)}px) cho ${sorted.length} phần tử!`, 'ok')
       }
@@ -6348,95 +6057,52 @@ const CanvasArea = ({
     showToast(`Đã sao chép CSS Selector: ${selector}`)
   }
 
-  // D2-11 — State Switcher: Giả lập trạng thái tương tác (:hover, :focus, :active, :disabled)
-  const handleTogglePseudoState = useCallback((targetState: PseudoStateKey) => {
-    if (!selectedEl) return
-    let doc: Document | null = null
-    try {
-      doc = iframeRef.current?.contentWindow?.document || iframeRef.current?.contentDocument || null
-    } catch {
-      doc = null
-    }
-    if (!doc) return
+  // D2-11 — State Switcher: Giả lập trạng thái tương tác (:hover, :focus, :active, :disabled) qua RPC cross-origin
+  const handleTogglePseudoState = useCallback(
+    async (targetState: PseudoStateKey) => {
+      if (!selectedEl) return
+      const existingSnapshot = pseudoSnapshotRef.current
 
-    let el: HTMLElement | null = null
-    if (selectedEl.uid) {
-      el = doc.querySelector(`[data-pm-uid="${selectedEl.uid}"]`) as HTMLElement | null
-    }
-    if (!el && selectedEl.selector) {
-      try {
-        el = doc.querySelector(selectedEl.selector) as HTMLElement | null
-      } catch {
-        el = null
+      // Nếu bấm lại chính state đang bật hoặc bấm 'default' -> trở về Normal
+      if (targetState === 'default' || targetState === activePseudoState) {
+        sendToIframe(iframeRef.current, 'PM_RESTORE_PSEUDO_STATE')
+        if (existingSnapshot) {
+          const restoredStyles = { ...existingSnapshot.originalStyles }
+          pseudoSnapshotRef.current = null
+          setSelectedEl((prev) => (prev ? { ...prev, computedStyles: restoredStyles } : prev))
+        }
+        setActivePseudoState('default')
+        return
       }
-    }
 
-    const existingSnapshot = pseudoSnapshotRef.current
-
-    // 1. Nếu đang có snapshot trước đó, khôi phục lại phần tử trước
-    if (existingSnapshot && el) {
-      restoreElementFromPseudoState(el, existingSnapshot)
-    }
-
-    // 2. Nếu bấm lại chính state đang bật hoặc bấm 'default' -> trở về Normal
-    if (targetState === 'default' || targetState === activePseudoState) {
-      if (existingSnapshot) {
-        // Chụp bản sao trước khi xoá ref vì updater của setSelectedEl chạy bất đồng bộ ở nhịp render sau
-        const restoredStyles = { ...existingSnapshot.originalStyles }
-        pseudoSnapshotRef.current = null
-        setSelectedEl((prev) =>
-          prev ? { ...prev, computedStyles: restoredStyles } : prev
-        )
+      const snapshot = existingSnapshot || {
+        uid: selectedEl.uid,
+        selector: selectedEl.selector,
+        originalStyles: { ...selectedEl.computedStyles },
       }
-      setActivePseudoState('default')
-      return
-    }
 
-    if (!el) return
+      const res = await requestFromIframe<{ state: PseudoStateKey; pseudoStyles: Record<string, string> }>(
+        iframeRef.current,
+        'togglePseudoState',
+        { uid: selectedEl.uid, selector: selectedEl.selector, state: targetState },
+        800,
+      )
+      if (!res) return
 
-    // 3. Lưu snapshot trước khi áp dụng pseudo state mới
-    const snapshot = existingSnapshot || {
-      uid: selectedEl.uid,
-      selector: selectedEl.selector,
-      inlineCssText: el.style.cssText,
-      originalStyles: { ...selectedEl.computedStyles },
-      hadDisabledAttr: el.hasAttribute('disabled'),
-    }
-    pseudoSnapshotRef.current = snapshot
-
-    // 4. Trích xuất CSS rules tương ứng với pseudo state
-    const pseudoStyles = extractPseudoStyles(doc, el, targetState)
-
-    // 5. Áp dụng lên DOM phần tử
-    applyPseudoStateToElement(el, targetState, pseudoStyles)
-
-    // 6. Cập nhật state & computedStyles để Inspector hiển thị đúng
-    const mergedStyles = { ...snapshot.originalStyles, ...pseudoStyles }
-    setActivePseudoState(targetState)
-    setSelectedEl((prev) =>
-      prev ? { ...prev, computedStyles: mergedStyles } : prev
-    )
-  }, [selectedEl, activePseudoState])
+      pseudoSnapshotRef.current = snapshot
+      const mergedStyles = { ...snapshot.originalStyles, ...(res.pseudoStyles || {}) }
+      setActivePseudoState(targetState)
+      setSelectedEl((prev) => (prev ? { ...prev, computedStyles: mergedStyles } : prev))
+    },
+    [selectedEl, activePseudoState],
+  )
 
   // Tự động hoàn nguyên trạng thái khi bỏ chọn hoặc đổi sang phần tử khác
   useEffect(() => {
     const currentUid = selectedEl?.uid || selectedEl?.domPath
     if (lastSelectedUidRef.current !== currentUid) {
       if (pseudoSnapshotRef.current) {
-        try {
-          const doc = iframeRef.current?.contentDocument
-          if (doc) {
-            const el = (pseudoSnapshotRef.current.uid
-              ? doc.querySelector(`[data-pm-uid="${pseudoSnapshotRef.current.uid}"]`)
-              : null) as HTMLElement | null
-              || (pseudoSnapshotRef.current.selector
-                ? doc.querySelector(pseudoSnapshotRef.current.selector)
-                : null) as HTMLElement | null
-            if (el) {
-              restoreElementFromPseudoState(el, pseudoSnapshotRef.current)
-            }
-          }
-        } catch { }
+        sendToIframe(iframeRef.current, 'PM_RESTORE_PSEUDO_STATE')
         pseudoSnapshotRef.current = null
         setActivePseudoState('default')
       }
@@ -6447,17 +6113,7 @@ const CanvasArea = ({
   // Hoàn nguyên trạng thái khi chuyển route hoặc reload iframe
   useEffect(() => {
     if (pseudoSnapshotRef.current) {
-      try {
-        const doc = iframeRef.current?.contentDocument
-        if (doc) {
-          const el = (pseudoSnapshotRef.current.uid
-            ? doc.querySelector(`[data-pm-uid="${pseudoSnapshotRef.current.uid}"]`)
-            : null) as HTMLElement | null
-          if (el) {
-            restoreElementFromPseudoState(el, pseudoSnapshotRef.current)
-          }
-        }
-      } catch { }
+      sendToIframe(iframeRef.current, 'PM_RESTORE_PSEUDO_STATE')
       pseudoSnapshotRef.current = null
     }
     setActivePseudoState('default')

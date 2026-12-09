@@ -16,6 +16,7 @@ import {
 import Modal from './Modal'
 import { AI_THEMES, type AiThemeOption } from '../lib/aiMock'
 import { api } from '../lib/bridge'
+import { sendToIframe } from '../lib/iframeBridge'
 import type { DesignTokens } from '@shared/types'
 
 type ToastKind = 'ok' | 'err' | 'info'
@@ -272,19 +273,7 @@ const AIThemeDialog = ({
     if (leakedAppStyle) leakedAppStyle.remove()
 
     const styleId = 'pm-canvas-project-theme'
-    // Chỉ đồng bộ vào iframe canvas của dự án người dùng
-    const iframes = document.querySelectorAll<HTMLIFrameElement>('.canvas__frame, iframe')
-    iframes.forEach((iframe) => {
-      try {
-        const doc = iframe.contentDocument
-        if (doc) {
-          let s = doc.getElementById(styleId) as HTMLStyleElement | null
-          if (!s) {
-            s = doc.createElement('style')
-            s.id = styleId
-            doc.head.appendChild(s)
-          }
-          s.textContent = `:root {
+    const previewCss = `:root {
             --accent: ${selectedTheme.accent} !important;
             --accent-hover: ${selectedTheme.accent}dd !important;
             --bg: ${selectedTheme.bg} !important;
@@ -293,8 +282,10 @@ const AIThemeDialog = ({
             --text-muted: ${selectedTheme.muted} !important;
             --radius: ${selectedTheme.radius}px !important;
           }`
-        }
-      } catch {}
+    // Gửi CSS xem trước qua postMessage (hoạt động an toàn với webSecurity: true)
+    const iframes = document.querySelectorAll<HTMLIFrameElement>('.canvas__frame, iframe')
+    iframes.forEach((iframe) => {
+      sendToIframe(iframe, 'PM_SET_PREVIEW_CSS', { styleId, css: previewCss })
     })
 
     return () => {
@@ -304,9 +295,7 @@ const AIThemeDialog = ({
 
       if (!applied) {
         iframes.forEach((iframe) => {
-          try {
-            iframe.contentDocument?.getElementById(styleId)?.remove()
-          } catch {}
+          sendToIframe(iframe, 'PM_CLEAR_PREVIEW_CSS', { styleId })
         })
       }
     }

@@ -323,6 +323,16 @@ const api: PixelMindApi = {
       className?: string
       id?: string
     }) => ipcRenderer.invoke('inspect:sync-nav', payload),
+    onFrameLoadError: (
+      cb: (event: { url: string; errorCode: number; errorDescription: string }) => void,
+    ) => {
+      const listener = (
+        _e: IpcRendererEvent,
+        payload: { url: string; errorCode: number; errorDescription: string },
+      ) => cb(payload)
+      ipcRenderer.on('preview:frame-load-error', listener)
+      return () => ipcRenderer.removeListener('preview:frame-load-error', listener)
+    },
   },
   share: {
     start: (payload: {

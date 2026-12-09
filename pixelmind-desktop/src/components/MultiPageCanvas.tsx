@@ -23,6 +23,7 @@ import {
 } from 'lucide-react'
 import type { ProjectPage } from '@shared/types'
 import { api } from '../lib/bridge'
+import { sendToIframe } from '../lib/iframeBridge'
 import '../styles/multiPageCanvas.css'
 
 interface MultiPageCanvasProps {
@@ -267,46 +268,6 @@ function loadPrototypeInteractions(storageKey: string): PrototypeInteraction[] {
   } catch {
     return []
   }
-}
-
-/** Tìm lại đúng phần tử nguồn trong iframe từ thông tin đã lưu. */
-function findPrototypeElement(
-  doc: Document,
-  matched: Map<string, { childId: string; parentId: string; el: HTMLElement }>,
-  interaction: PrototypeInteraction
-): HTMLElement | null {
-  const matchedEl = interaction.anchorKey ? matched.get(interaction.anchorKey)?.el : null
-  if (matchedEl) return matchedEl
-
-  if (interaction.source.elementId) {
-    const byId = doc.getElementById(interaction.source.elementId)
-    if (byId) return byId
-  }
-
-  const text = (interaction.source.text || '').trim().toLowerCase()
-  if (!text) return null
-  const candidates = Array.from(
-    doc.querySelectorAll<HTMLElement>('a, button, [role="button"], [data-route], [onclick]')
-  )
-  return (
-    candidates.find((el) => (el.textContent || '').trim().toLowerCase() === text) || null
-  )
-}
-
-/** Tìm tương tác click khớp với phần tử vừa bấm trong iframe. */
-function findPrototypeClick(
-  doc: Document,
-  matched: Map<string, { childId: string; parentId: string; el: HTMLElement }>,
-  interactions: PrototypeInteraction[],
-  winId: string,
-  target: HTMLElement
-): PrototypeInteraction | null {
-  for (const interaction of interactions) {
-    if (!interaction.enabled || interaction.parentId !== winId || interaction.trigger !== 'click') continue
-    const el = findPrototypeElement(doc, matched, interaction)
-    if (el && (el === target || el.contains(target) || target.contains(el))) return interaction
-  }
-  return null
 }
 
 /** Dựng hình học dây nối từ tâm nút bấm thực tế trên trang cha tới cửa sổ đích. */
@@ -957,9 +918,19 @@ export default function MultiPageCanvas({
   const iframeRefs = useRef<Map<string, HTMLIFrameElement>>(new Map())
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('cluster')
 
-  // Quét tọa độ chính xác của nút bấm trên từng trang cha
+  // Quét tọa độ chính xác của nút bấm trên từng trang cha (nhận qua postMessage cross-origin)
   const [detectedAnchors, setDetectedAnchors] = useState<Record<string, DetectedAnchor[]>>({})
-  const matchedElementsRef = useRef<Map<string, { childId: string; parentId: string; el: HTMLElement }>>(new Map())
+  const remoteAnchorsByWinRef = useRef<
+    Map<
+      string,
+      Array<{
+        key: string
+        childId: string
+        rect: { left: number; top: number; right: number; bottom: number; width: number; height: number }
+        source: { text: string; tagName: string; className: string; elementId: string }
+      }>
+    >
+  >(new Map())
   const [isFlying, setIsFlying] = useState(false)
   const [flyingToWin, setFlyingToWin] = useState<CanvasWin | null>(null)
 
@@ -1049,7 +1020,6 @@ export default function MultiPageCanvas({
 
   const interactionsRef = useRef<PrototypeInteraction[]>(interactions)
   const prototypeRunningRef = useRef(prototypeRunning)
-  const prototypeBindingsRef = useRef<Map<string, () => void>>(new Map())
   const flashTimerRef = useRef<number | null>(null)
   const flashWireTimerRef = useRef<number | null>(null)
   const protoToastTimerRef = useRef<number | null>(null)
@@ -1096,8 +1066,6 @@ export default function MultiPageCanvas({
   // Dọn listener/iframe và timer khi đóng chế độ
   useEffect(
     () => () => {
-      prototypeBindingsRef.current.forEach((cleanup) => cleanup())
-      prototypeBindingsRef.current.clear()
       pendingTimersRef.current.forEach((timerId) => window.clearTimeout(timerId))
       pendingTimersRef.current.clear()
       if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current)
@@ -1240,20 +1208,14 @@ export default function MultiPageCanvas({
           unlinkedButtonsRef.current.add(`${wire.parentWin.id}:${wire.anchorKey}`)
         }
 
-        // Cập nhật DOM trực tiếp trong iframe nếu có
-        try {
-          const parentIframe = iframeRefs.current.get(wire.parentWin.id)
-          const doc = parentIframe?.contentDocument
-          if (doc) {
-            const matchedEl = wire.anchorKey ? matchedElementsRef.current.get(wire.anchorKey)?.el : null
-            const candidate =
-              matchedEl || (wire.source.elementId ? doc.getElementById(wire.source.elementId) : null)
-            if (candidate) {
-              candidate.setAttribute('href', '#')
-              candidate.removeAttribute('data-route')
-            }
-          }
-        } catch {}
+        // Cập nhật thuộc tính DOM trong iframe qua postMessage (an toàn cross-origin)
+        const parentIframe = iframeRefs.current.get(wire.parentWin.id)
+        sendToIframe(parentIframe, 'PM_MPC_UPDATE_HREF', {
+          anchorKey: wire.anchorKey,
+          elementId: wire.source.elementId,
+          href: '#',
+          dataRoute: null,
+        })
 
         // Xoá logic nối trang trong mã nguồn
         void syncWireCode('unlink', wire.source, wire.targetWin.route, wire.parentWin.route)
@@ -1541,27 +1503,13 @@ export default function MultiPageCanvas({
       }
 
       if (interaction.action === 'pulse_target') {
-        const doc = iframeRefs.current.get(interaction.parentId)?.contentDocument
-        const el = doc
-          ? findPrototypeElement(doc, matchedElementsRef.current, interaction)
-          : null
-        if (el) {
-          const prevTransition = el.style.transition
-          const prevOutline = el.style.outline
-          const prevOutlineOffset = el.style.outlineOffset
-          const prevTransform = el.style.transform
-          el.style.transition = 'outline 0.2s ease, transform 0.2s ease'
-          el.style.outline = '3px solid #a855f7'
-          el.style.outlineOffset = '3px'
-          el.style.transform = 'scale(1.04)'
-          const tId = window.setTimeout(() => {
-            pendingTimersRef.current.delete(tId)
-            el.style.transition = prevTransition
-            el.style.outline = prevOutline
-            el.style.outlineOffset = prevOutlineOffset
-            el.style.transform = prevTransform
-          }, 900)
-          pendingTimersRef.current.add(tId)
+        const parentIframe = iframeRefs.current.get(interaction.parentId)
+        if (parentIframe) {
+          sendToIframe(parentIframe, 'PM_MPC_PULSE_TARGET', {
+            anchorKey: interaction.anchorKey,
+            elementId: interaction.source.elementId,
+            sourceText: interaction.source.text,
+          })
         } else if (parent) {
           flyToWindow(parent, undefined, { record: false, markEndpoint: false })
         }
@@ -1601,21 +1549,13 @@ export default function MultiPageCanvas({
 
       if (interaction.action === 'reload') {
         showWindow(target.id)
-        try {
-          iframeRefs.current.get(target.id)?.contentWindow?.location.reload()
-        } catch {
-          // Bỏ qua nếu cross-origin
-        }
+        sendToIframe(iframeRefs.current.get(target.id), 'PM_MPC_RELOAD')
         return
       }
 
       if (interaction.action === 'scroll_top') {
         showWindow(target.id)
-        try {
-          iframeRefs.current.get(target.id)?.contentWindow?.scrollTo({ top: 0, behavior: 'smooth' })
-        } catch {
-          // Bỏ qua nếu cross-origin
-        }
+        sendToIframe(iframeRefs.current.get(target.id), 'PM_MPC_SCROLL_TOP')
         flyToWindow(target, undefined, { fromWinId: interaction.parentId })
         return
       }
@@ -1738,69 +1678,64 @@ export default function MultiPageCanvas({
     appendEventLog('Đã đặt lại toàn bộ bộ đếm sự kiện', 'run')
   }, [appendEventLog])
 
-  // Tính toán lại vị trí các nút theo thời gian thực khi cuộn trang hoặc co giãn trên mọi cửa sổ cha
+  // Tính toán lại vị trí các nút từ dữ liệu anchor nhận qua postMessage (an toàn cross-origin)
   const recomputeAnchors = useCallback(() => {
     const iframeH = WINDOW_HEIGHT - 34 // 566px
     const iframeW = WINDOW_WIDTH // 960px
 
     const flatAnchors: Record<string, DetectedAnchor> = {}
 
-    matchedElementsRef.current.forEach(({ parentId, el, childId }, key) => {
-      if (!el.isConnected) return
-      const parentIframe = iframeRefs.current.get(parentId)
-      if (!parentIframe) return
+    remoteAnchorsByWinRef.current.forEach((list, parentId) => {
+      if (!iframeRefs.current.has(parentId)) return
+      for (const item of list) {
+        const rect = item.rect
+        const centerX = rect.left + rect.width / 2
+        const centerY = rect.top + rect.height / 2
 
-      const rect = el.getBoundingClientRect()
-      const centerX = rect.left + rect.width / 2
-      const centerY = rect.top + rect.height / 2
+        let isClipped = false
+        let clippedSide: 'top' | 'bottom' | 'left' | 'right' | undefined
+        let clampedX = centerX
+        let clampedY = centerY
 
-      let isClipped = false
-      let clippedSide: 'top' | 'bottom' | 'left' | 'right' | undefined
-      let clampedX = centerX
-      let clampedY = centerY
+        if (rect.bottom < 4) {
+          isClipped = true
+          clippedSide = 'top'
+          clampedY = 0
+          clampedX = Math.max(16, Math.min(iframeW - 16, centerX))
+        } else if (rect.top > iframeH - 4) {
+          isClipped = true
+          clippedSide = 'bottom'
+          clampedY = iframeH
+          clampedX = Math.max(16, Math.min(iframeW - 16, centerX))
+        } else if (rect.right < 4) {
+          isClipped = true
+          clippedSide = 'left'
+          clampedX = 0
+          clampedY = Math.max(16, Math.min(iframeH - 16, centerY))
+        } else if (rect.left > iframeW - 4) {
+          isClipped = true
+          clippedSide = 'right'
+          clampedX = iframeW
+          clampedY = Math.max(16, Math.min(iframeH - 16, centerY))
+        } else {
+          isClipped = false
+          clampedX = Math.max(10, Math.min(iframeW - 10, centerX))
+          clampedY = Math.max(10, Math.min(iframeH - 10, centerY))
+        }
 
-      // Kiểm tra xem nút bấm có bị cuộn khuất khỏi viewport của iframe cha không
-      if (rect.bottom < 4) {
-        // Nút đã cuộn khuất qua mép trên
-        isClipped = true
-        clippedSide = 'top'
-        clampedY = 0 // Ghim ngay mép trên của khung web
-        clampedX = Math.max(16, Math.min(iframeW - 16, centerX))
-      } else if (rect.top > iframeH - 4) {
-        // Nút đã cuộn khuất qua mép dưới
-        isClipped = true
-        clippedSide = 'bottom'
-        clampedY = iframeH // Ghim ngay mép dưới của khung web
-        clampedX = Math.max(16, Math.min(iframeW - 16, centerX))
-      } else if (rect.right < 4) {
-        isClipped = true
-        clippedSide = 'left'
-        clampedX = 0
-        clampedY = Math.max(16, Math.min(iframeH - 16, centerY))
-      } else if (rect.left > iframeW - 4) {
-        isClipped = true
-        clippedSide = 'right'
-        clampedX = iframeW
-        clampedY = Math.max(16, Math.min(iframeH - 16, centerY))
-      } else {
-        // Đang hiển thị bình thường trong khung nhìn
-        isClipped = false
-        clampedX = Math.max(10, Math.min(iframeW - 10, centerX))
-        clampedY = Math.max(10, Math.min(iframeH - 10, centerY))
-      }
-
-      flatAnchors[key] = {
-        key,
-        childId,
-        parentId,
-        x: Math.round(clampedX),
-        y: Math.round(clampedY),
-        isClipped,
-        clippedSide,
-        text: (el.textContent || '').trim().slice(0, 30),
-        tagName: el.tagName.toLowerCase(),
-        className: typeof el.className === 'string' ? el.className : '',
-        elementId: el.id || '',
+        flatAnchors[item.key] = {
+          key: item.key,
+          childId: item.childId,
+          parentId,
+          x: Math.round(clampedX),
+          y: Math.round(clampedY),
+          isClipped,
+          clippedSide,
+          text: item.source.text,
+          tagName: item.source.tagName,
+          className: item.source.className,
+          elementId: item.source.elementId,
+        }
       }
     })
 
@@ -1811,206 +1746,198 @@ export default function MultiPageCanvas({
     setDetectedAnchors(grouped)
   }, [])
 
-  /** Gắn listener Hover / Scroll cho các tương tác Prototype bên trong iframe. */
-  const setupPrototypeInteractions = useCallback(
+  // Gửi cấu hình quét nút, chặn click điều hướng & Prototype sang Inspector script bên trong iframe qua postMessage
+  const setupIframeEvents = useCallback(
     (win: CanvasWin, iframe: HTMLIFrameElement | null) => {
-      prototypeBindingsRef.current.get(win.id)?.()
-      prototypeBindingsRef.current.delete(win.id)
       if (!iframe) return
+      const myChildren = windowsRef.current
+        .filter((w) => w.id !== win.id && getParentWinIdForRoute(w.route, windowsRef.current) === win.id)
+        .map((w) => ({ id: w.id, route: w.route, title: w.title }))
 
-      let doc: Document | null = null
-      try {
-        doc = iframe.contentDocument
-      } catch {
-        return
-      }
-      if (!doc) return
+      const winInteractions = interactionsRef.current
+        .filter((item) => item.enabled && item.parentId === win.id && item.trigger !== 'timer')
+        .map((item) => ({
+          id: item.id,
+          trigger: item.trigger,
+          triggerKey: item.triggerKey,
+          anchorKey: item.anchorKey,
+          elementId: item.source.elementId,
+          sourceText: item.source.text,
+        }))
 
-      const cleanups: Array<() => void> = []
-      prototypeBindingsRef.current.set(win.id, () => {
-        cleanups.forEach((cleanup) => cleanup())
-        cleanups.length = 0
-      })
-
-      if (!prototypeRunningRef.current) return
-
-      const iframeWin = iframe.contentWindow
-      const list = interactionsRef.current.filter(
-        (item) =>
-          item.enabled &&
-          item.parentId === win.id &&
-          item.trigger !== 'click' &&
-          item.trigger !== 'timer'
-      )
-      if (list.length === 0) return
-
-      const matched = matchedElementsRef.current
-      const IORef = (iframeWin as (Window & typeof globalThis) | null)?.IntersectionObserver
-
-      list.forEach((interaction) => {
-        const fire = () => {
-          if (!prototypeRunningRef.current || connectModeRef.current) return
-          triggerPrototypeInteractionRef.current(interaction)
-        }
-
-        if (interaction.trigger === 'keypress') {
-          const expectedKey = (interaction.triggerKey || 'Enter').trim().toLowerCase()
-          const onKeyDown = (e: KeyboardEvent) => {
-            if (!prototypeRunningRef.current || connectModeRef.current) return
-            if (e.key.toLowerCase() === expectedKey) {
-              fire()
-            }
-          }
-          doc?.addEventListener('keydown', onKeyDown)
-          cleanups.push(() => doc?.removeEventListener('keydown', onKeyDown))
-          return
-        }
-
-        const el = findPrototypeElement(doc as Document, matched, interaction)
-        if (!el) return
-
-        if (interaction.trigger === 'hover') {
-          let lastFired = 0
-          const onEnter = () => {
-            const now = Date.now()
-            // Tránh bắn liên tục khi chuột rung trong cùng một vùng
-            if (now - lastFired < 350) return
-            lastFired = now
-            fire()
-          }
-          el.addEventListener('mouseenter', onEnter)
-          cleanups.push(() => el.removeEventListener('mouseenter', onEnter))
-          return
-        }
-
-        if (interaction.trigger === 'mouseleave') {
-          el.addEventListener('mouseleave', fire)
-          cleanups.push(() => el.removeEventListener('mouseleave', fire))
-          return
-        }
-
-        if (interaction.trigger === 'dblclick') {
-          const onDbl = (e: MouseEvent) => {
-            e.preventDefault()
-            e.stopPropagation()
-            fire()
-          }
-          el.addEventListener('dblclick', onDbl)
-          cleanups.push(() => el.removeEventListener('dblclick', onDbl))
-          return
-        }
-
-        if (interaction.trigger === 'contextmenu') {
-          const onCtx = (e: MouseEvent) => {
-            e.preventDefault()
-            e.stopPropagation()
-            fire()
-          }
-          el.addEventListener('contextmenu', onCtx)
-          cleanups.push(() => el.removeEventListener('contextmenu', onCtx))
-          return
-        }
-
-        if (interaction.trigger === 'longpress') {
-          let holdTimer: number | null = null
-          const clearHold = () => {
-            if (holdTimer !== null) {
-              window.clearTimeout(holdTimer)
-              holdTimer = null
-            }
-          }
-          const onDown = () => {
-            clearHold()
-            holdTimer = window.setTimeout(() => {
-              holdTimer = null
-              fire()
-            }, 500)
-          }
-          el.addEventListener('mousedown', onDown)
-          el.addEventListener('mouseup', clearHold)
-          el.addEventListener('mouseleave', clearHold)
-          cleanups.push(() => {
-            clearHold()
-            el.removeEventListener('mousedown', onDown)
-            el.removeEventListener('mouseup', clearHold)
-            el.removeEventListener('mouseleave', clearHold)
-          })
-          return
-        }
-
-        if (interaction.trigger === 'focus') {
-          el.addEventListener('focus', fire)
-          cleanups.push(() => el.removeEventListener('focus', fire))
-          return
-        }
-
-        if (interaction.trigger === 'blur') {
-          el.addEventListener('blur', fire)
-          cleanups.push(() => el.removeEventListener('blur', fire))
-          return
-        }
-
-        // trigger === 'scroll': kích hoạt khi phần tử cuộn vào vùng nhìn
-        if (IORef) {
-          // Nếu phần tử đang hiện sẵn, chờ nó rời khỏi vùng nhìn rồi quay lại mới kích hoạt
-          const initialRect = el.getBoundingClientRect()
-          let wasVisible =
-            initialRect.top < (iframeWin?.innerHeight || 0) && initialRect.bottom > 0
-          const observer = new IORef(
-            (entries) => {
-              entries.forEach((entry) => {
-                if (entry.isIntersecting) {
-                  if (!wasVisible) {
-                    wasVisible = true
-                    fire()
-                  }
-                } else {
-                  wasVisible = false
-                }
-              })
-            },
-            { threshold: 0.5 }
-          )
-          observer.observe(el)
-          cleanups.push(() => observer.disconnect())
-          return
-        }
-
-        // Dự phòng khi iframe không hỗ trợ IntersectionObserver
-        let armed = false
-        const checkVisible = () => {
-          const rect = el.getBoundingClientRect()
-          const viewportH = iframeWin?.innerHeight || doc?.documentElement.clientHeight || 0
-          const visible = rect.bottom > 0 && rect.top < viewportH
-          if (visible && armed) {
-            armed = false
-            fire()
-          } else if (!visible) {
-            armed = true
-          }
-        }
-        doc?.addEventListener('scroll', checkVisible, { passive: true })
-        iframeWin?.addEventListener('scroll', checkVisible, { passive: true })
-        checkVisible()
-        cleanups.push(() => {
-          doc?.removeEventListener('scroll', checkVisible)
-          iframeWin?.removeEventListener('scroll', checkVisible)
-        })
+      sendToIframe(iframe, 'PM_MPC_CONFIGURE', {
+        winId: win.id,
+        connectMode: connectModeRef.current,
+        prototypeRunning: prototypeRunningRef.current,
+        myChildren,
+        maxAnchorsPerTarget: MAX_ANCHORS_PER_TARGET,
+        interactions: winInteractions,
       })
     },
-    []
+    [],
   )
 
-  // Gắn lại listener Prototype khi cấu hình hoặc công tắc "Chạy" thay đổi
+  // Cập nhật cấu hình iframe khi chế độ nối dây / Prototype / danh sách tương tác thay đổi
   useEffect(() => {
     interactionsRef.current = interactions
     prototypeRunningRef.current = prototypeRunning
     const winMap = new Map(windowsRef.current.map((win) => [win.id, win]))
     iframeRefs.current.forEach((iframe, winId) => {
       const win = winMap.get(winId)
-      if (win) setupPrototypeInteractions(win, iframe)
+      if (win) setupIframeEvents(win, iframe)
     })
-  }, [interactions, prototypeRunning, setupPrototypeInteractions])
+  }, [interactions, prototypeRunning, isConnectMode, setupIframeEvents])
+
+  // Nhận sự kiện từ các iframe con qua postMessage (anchor, click điều hướng, nối dây, prototype, lỗi tải)
+  useEffect(() => {
+    const handleMessage = (e: MessageEvent) => {
+      const data = e.data
+      if (!data || typeof data.type !== 'string') return
+
+      if (data.type === 'PM_FRAME_READY') {
+        for (const [winId, iframeEl] of iframeRefs.current.entries()) {
+          if (iframeEl.contentWindow === e.source) {
+            const win = windowsRef.current.find((w) => w.id === winId)
+            if (win) setupIframeEvents(win, iframeEl)
+            break
+          }
+        }
+        return
+      }
+
+      if (data.type === 'PM_MPC_ANCHORS' && typeof data.winId === 'string') {
+        const iframeEl = iframeRefs.current.get(data.winId)
+        if (!iframeEl || iframeEl.contentWindow !== e.source) return
+        remoteAnchorsByWinRef.current.set(data.winId, Array.isArray(data.anchors) ? data.anchors : [])
+        recomputeAnchors()
+        return
+      }
+
+      if (data.type === 'PM_MPC_PROTO_TRIGGER' && typeof data.winId === 'string') {
+        const iframeEl = iframeRefs.current.get(data.winId)
+        if (!iframeEl || iframeEl.contentWindow !== e.source) return
+        if (!prototypeRunningRef.current || connectModeRef.current) return
+        const found = interactionsRef.current.find((it) => it.id === data.interactionId)
+        if (found) triggerPrototypeInteractionRef.current(found)
+        return
+      }
+
+      if (data.type === 'PM_MPC_CLICK' && typeof data.winId === 'string') {
+        const iframeEl = iframeRefs.current.get(data.winId)
+        if (!iframeEl || iframeEl.contentWindow !== e.source) return
+        const winId = data.winId as string
+        const rawHref = String(data.rawHref || '').trim()
+        const text = String(data.text || '').trim()
+        const targetId = String(data.targetId || '').trim()
+        const anchorKey = typeof data.anchorKey === 'string' ? data.anchorKey : undefined
+
+        const normHref =
+          rawHref && rawHref !== '#' && rawHref !== 'javascript:void(0)'
+            ? normalizeRoute(rawHref.replace(/^https?:\/\/[^/]+/, '')).toLowerCase()
+            : ''
+        const cleanText = text.toLowerCase()
+
+        let bestWire: Wire | null = null
+        let bestScore = 0
+        for (const w of wiresRef.current) {
+          if (w.parentWin.id !== winId) continue
+          let score = 0
+          if (targetId && w.source?.elementId && targetId === w.source.elementId) score += 200
+          if (anchorKey && (w.anchorKey === anchorKey || w.satId === anchorKey)) score += 160
+          if (normHref) {
+            const targetRoute = normalizeRoute(w.targetWin.route).toLowerCase()
+            if (targetRoute === normHref) score += 140
+            else if (normHref.endsWith(targetRoute) || targetRoute.endsWith(normHref)) score += 100
+            else if (targetRoute.includes(normHref) || normHref.includes(targetRoute)) score += 70
+          }
+          if (cleanText && cleanText.length >= 2) {
+            const srcText = (w.source?.text || '').trim().toLowerCase()
+            const wireLabel = (w.label || w.targetWin.title || '').trim().toLowerCase()
+            if (srcText && srcText === cleanText) score += 120
+            else if (srcText && (srcText.includes(cleanText) || cleanText.includes(srcText))) score += 80
+            else if (wireLabel && (wireLabel === cleanText || wireLabel.includes(cleanText) || cleanText.includes(wireLabel))) {
+              score += 75
+            }
+          }
+          if (score > bestScore) {
+            bestScore = score
+            bestWire = w
+          }
+        }
+
+        if (bestWire && bestScore >= 70) {
+          flyToWindow(bestWire.targetWin, undefined, { fromWinId: winId })
+          return
+        }
+
+        const isExplicitlyUnlinked =
+          (anchorKey && hiddenWireIds.has(`wire-${anchorKey}`)) ||
+          (anchorKey && unlinkedButtonsRef.current.has(`${winId}:${anchorKey}`)) ||
+          (cleanText && unlinkedButtonsRef.current.has(`${winId}:${cleanText}`)) ||
+          (targetId && unlinkedButtonsRef.current.has(`${winId}:#${targetId}`)) ||
+          rawHref === '#' ||
+          rawHref === 'javascript:void(0)'
+        if (isExplicitlyUnlinked) return
+
+        const targetWin = findMatchingWindow(rawHref, text, windowsRef.current)
+        if (targetWin) flyToWindow(targetWin, undefined, { fromWinId: winId })
+        return
+      }
+
+      if (data.type === 'PM_MPC_CONNECT_START' && typeof data.winId === 'string') {
+        const iframeEl = iframeRefs.current.get(data.winId)
+        if (!iframeEl || iframeEl.contentWindow !== e.source) return
+        if (!connectModeRef.current) return
+        const parentWin = windowsRef.current.find((w) => w.id === data.winId)
+        const stageRect = stageRef.current?.getBoundingClientRect()
+        if (!parentWin || !stageRect) return
+
+        const relX = Number(data.relX || 0)
+        const relY = Number(data.relY || 0)
+        const srcWorldX = parentWin.x - parentWin.w / 2 + relX
+        const srcWorldY = parentWin.y - parentWin.h / 2 + 34 + relY
+        const v = viewRef.current
+        const srcClientX = stageRect.left + v.panX + srcWorldX * v.zoom
+        const srcClientY = stageRect.top + v.panY + srcWorldY * v.zoom
+
+        const dragInit: ConnectDrag = {
+          parentId: parentWin.id,
+          anchorKey: typeof data.anchorKey === 'string' ? data.anchorKey : undefined,
+          sourceX: relX,
+          sourceY: relY,
+          source: {
+            text: String(data.source?.text || '').slice(0, 30),
+            tagName: String(data.source?.tagName || 'a'),
+            className: String(data.source?.className || ''),
+            elementId: String(data.source?.elementId || ''),
+          },
+          srcWorldX,
+          srcWorldY,
+          srcClientX,
+          srcClientY,
+          clientX: srcClientX,
+          clientY: srcClientY,
+          hoverTargetId: null,
+        }
+        connectDragRef.current = dragInit
+        setConnectDrag(dragInit)
+      }
+    }
+
+    window.addEventListener('message', handleMessage)
+    return () => window.removeEventListener('message', handleMessage)
+  }, [flyToWindow, hiddenWireIds, recomputeAnchors, setupIframeEvents])
+
+  // Nhận báo lỗi tải iframe từ Electron Main (thay thế đọc chrome-error:// cross-origin)
+  useEffect(() => {
+    const unsub = api.inspect?.onFrameLoadError?.(() => {
+      setIsPreviewServerReady(false)
+      setServerRetryTick((t) => t + 1)
+    })
+    return () => {
+      unsub?.()
+    }
+  }, [])
 
   // Bộ hẹn giờ tự động cho các sự kiện trigger === 'timer' (tuân thủ maxRuns & intervalSec)
   useEffect(() => {
@@ -2037,377 +1964,6 @@ export default function MultiPageCanvas({
       timers.forEach((id) => window.clearInterval(id))
     }
   }, [interactions, prototypeRunning])
-
-  // Thiết lập bắt click & quét vị trí nút bấm trong iframe của từng trang cha
-  const setupIframeEvents = useCallback(
-    (win: CanvasWin, iframe: HTMLIFrameElement | null) => {
-      if (!iframe) return
-      try {
-        const iframeWin = iframe.contentWindow
-        const curHref = iframeWin?.location?.href || ''
-        if (!curHref || !/^https?:/i.test(curHref)) return
-
-        const doc = iframe.contentDocument
-        if (!doc) return
-
-        // 1. Chặn click điều hướng: thay vì đổi trang trong iframe, chuyển góc nhìn camera sang trang đích
-        const handleClick = (e: MouseEvent) => {
-          // Đang ở chế độ nối dây: không cho click điều hướng
-          if (connectModeRef.current) {
-            e.preventDefault()
-            e.stopPropagation()
-            return
-          }
-
-          const target = (e.target as HTMLElement).closest<HTMLElement>(
-            'a, button, [role="button"], input[type="button"], input[type="submit"], [data-route]'
-          )
-          if (!target) return
-
-          // Prototype Editor: hành động Click do người dùng cấu hình được ưu tiên
-          if (prototypeRunningRef.current) {
-            const clickInteraction = findPrototypeClick(
-              doc,
-              matchedElementsRef.current,
-              interactionsRef.current,
-              win.id,
-              target
-            )
-            if (clickInteraction) {
-              e.preventDefault()
-              e.stopPropagation()
-              triggerPrototypeInteractionRef.current(clickInteraction)
-              return
-            }
-          }
-
-          const rawHref = (target.getAttribute('href') || target.getAttribute('data-route') || '').trim()
-          const text = (target.textContent || '').trim()
-          const targetId = (target.id || '').trim()
-
-          if (rawHref.startsWith('#') && rawHref.length > 1) return
-
-          e.preventDefault()
-          e.stopPropagation()
-
-          // 1. Tìm anchorKey tương ứng trong matchedElementsRef
-          let anchorKey: string | undefined
-          matchedElementsRef.current.forEach((value, key) => {
-            if (value.parentId !== win.id) return
-            if (
-              value.el === target ||
-              value.el.contains(target) ||
-              (target.tagName.toLowerCase() === 'a' && value.el.closest('a') === target)
-            ) {
-              anchorKey = key
-            }
-          })
-
-          const normHref =
-            rawHref && rawHref !== '#' && rawHref !== 'javascript:void(0)'
-              ? normalizeRoute(rawHref.replace(/^https?:\/\/[^/]+/, '')).toLowerCase()
-              : ''
-          const cleanText = text.toLowerCase()
-
-          // 2. Tìm dây nối xuất phát từ nút bấm này: dùng hệ thống điểm số đa tiêu chí để chọn dây chính xác nhất
-          let bestWire: Wire | null = null
-          let bestScore = 0
-
-          for (const w of wiresRef.current) {
-            if (w.parentWin.id !== win.id) continue
-
-            let score = 0
-
-            // Khớp chính xác ID phần tử nếu có
-            if (targetId && w.source?.elementId && targetId === w.source.elementId) {
-              score += 200
-            }
-
-            // Khớp anchorKey hoặc satId với phần tử đã quét
-            if (anchorKey && (w.anchorKey === anchorKey || w.satId === anchorKey)) {
-              score += 160
-            }
-
-            // Khớp route đích của dây với href / data-route của nút
-            if (normHref) {
-              const targetRoute = normalizeRoute(w.targetWin.route).toLowerCase()
-              if (targetRoute === normHref) {
-                score += 140
-              } else if (normHref.endsWith(targetRoute) || targetRoute.endsWith(normHref)) {
-                score += 100
-              } else if (targetRoute.includes(normHref) || normHref.includes(targetRoute)) {
-                score += 70
-              }
-            }
-
-            // Khớp text của nút với text lưu trong dây nguồn hoặc tiêu đề trang đích
-            if (cleanText && cleanText.length >= 2) {
-              const srcText = (w.source?.text || '').trim().toLowerCase()
-              const wireLabel = (w.label || w.targetWin.title || '').trim().toLowerCase()
-              if (srcText && srcText === cleanText) {
-                score += 120
-              } else if (srcText && (srcText.includes(cleanText) || cleanText.includes(srcText))) {
-                score += 80
-              } else if (
-                wireLabel &&
-                (wireLabel === cleanText || wireLabel.includes(cleanText) || cleanText.includes(wireLabel))
-              ) {
-                score += 75
-              }
-            }
-
-            if (score > bestScore) {
-              bestScore = score
-              bestWire = w
-            }
-          }
-
-          if (bestWire && bestScore >= 70) {
-            flyToWindow(bestWire.targetWin, undefined, { fromWinId: win.id })
-            return
-          }
-
-          // Kiểm tra xem nút bấm này có từng bị xoá dây nối (unlinked) hay không
-          const isExplicitlyUnlinked =
-            (anchorKey && hiddenWireIds.has(`wire-${anchorKey}`)) ||
-            (anchorKey && unlinkedButtonsRef.current.has(`${win.id}:${anchorKey}`)) ||
-            (cleanText && unlinkedButtonsRef.current.has(`${win.id}:${cleanText}`)) ||
-            (targetId && unlinkedButtonsRef.current.has(`${win.id}:#${targetId}`)) ||
-            rawHref === '#' ||
-            rawHref === 'javascript:void(0)'
-
-          if (isExplicitlyUnlinked) {
-            // Đã xoá dây liên kết: không thực hiện điều hướng ngầm định
-            return
-          }
-
-          const targetWin = findMatchingWindow(rawHref, text, windowsRef.current)
-          if (targetWin) {
-            flyToWindow(targetWin, undefined, { fromWinId: win.id })
-          }
-        }
-
-        const docListeners = doc as Document & {
-          __pmClick?: (e: MouseEvent) => void
-          __pmConnectDown?: (e: PointerEvent) => void
-          __pmScroll?: () => void
-        }
-        if (docListeners.__pmClick) doc.removeEventListener('click', docListeners.__pmClick, true)
-        docListeners.__pmClick = handleClick
-        doc.addEventListener('click', handleClick, true)
-
-        // 1b. Chế độ nối dây: giữ chuột trên một nút bấm để bắt đầu kéo dây
-        const handleConnectPointerDown = (e: PointerEvent) => {
-          if (!connectModeRef.current || e.button !== 0) return
-          const target = (e.target as HTMLElement)?.closest<HTMLElement>(
-            'a, button, [role="button"], input[type="button"], input[type="submit"], [data-route], [onclick]'
-          )
-          if (!target) return
-
-          const parentWin = windowsRef.current.find((w) => w.id === win.id)
-          const stage = stageRef.current
-          const stageRect = stage?.getBoundingClientRect()
-          if (!parentWin || !stageRect) return
-
-          e.preventDefault()
-          e.stopPropagation()
-
-          const rect = target.getBoundingClientRect()
-          const relX = Math.round(rect.left + rect.width / 2)
-          const relY = Math.round(rect.top + rect.height / 2)
-
-          // Tìm anchor đã quét tương ứng để dây bám theo khi trang cha cuộn
-          let anchorKey: string | undefined
-          matchedElementsRef.current.forEach((value, key) => {
-            if (value.parentId !== win.id) return
-            if (value.el === target || value.el.contains(target) || target.contains(value.el)) {
-              anchorKey = key
-            }
-          })
-
-          const srcWorldX = parentWin.x - parentWin.w / 2 + relX
-          const srcWorldY = parentWin.y - parentWin.h / 2 + 34 + relY
-          const v = viewRef.current
-          const srcClientX = stageRect.left + v.panX + srcWorldX * v.zoom
-          const srcClientY = stageRect.top + v.panY + srcWorldY * v.zoom
-
-          const dragInit: ConnectDrag = {
-            parentId: win.id,
-            anchorKey,
-            sourceX: relX,
-            sourceY: relY,
-            source: {
-              text: (target.textContent || '').trim().slice(0, 30),
-              tagName: target.tagName.toLowerCase(),
-              className: target.getAttribute('class') || '',
-              elementId: target.id || '',
-            },
-            srcWorldX,
-            srcWorldY,
-            srcClientX,
-            srcClientY,
-            clientX: srcClientX,
-            clientY: srcClientY,
-            hoverTargetId: null,
-          }
-          connectDragRef.current = dragInit
-          setConnectDrag(dragInit)
-        }
-
-        if (docListeners.__pmConnectDown) {
-          doc.removeEventListener('pointerdown', docListeners.__pmConnectDown, true)
-        }
-        docListeners.__pmConnectDown = handleConnectPointerDown
-        doc.addEventListener('pointerdown', handleConnectPointerDown, true)
-
-        // 2. Tìm tất cả các trang con có cha trực tiếp là cửa sổ này (win.id)
-        const myChildren = windowsRef.current.filter((w) => {
-          if (w.id === win.id) return false
-          const pId = getParentWinIdForRoute(w.route, windowsRef.current)
-          return pId === win.id
-        })
-
-        if (myChildren.length > 0) {
-          const allCandidates = Array.from(
-            doc.querySelectorAll<HTMLElement>(
-              'a, button, [role="button"], input[type="button"], input[type="submit"], [data-route]'
-            )
-          ).filter((el) => {
-            if (el.querySelectorAll('a, button').length > 0) return false
-            const rect = el.getBoundingClientRect()
-            return rect.width > 6 && rect.height > 6
-          })
-
-          const matchScores: Array<{
-            childId: string
-            el: HTMLElement
-            score: number
-          }> = []
-
-          myChildren.forEach((child) => {
-            const childNorm = normalizeRoute(child.route).toLowerCase()
-            const childTitle = child.title.toLowerCase()
-            const lastSegment = childNorm.split('/').filter(Boolean).pop() || ''
-
-            allCandidates.forEach((el) => {
-              const href = (el.getAttribute('href') || el.getAttribute('data-route') || '').toLowerCase().trim()
-              const text = (el.textContent || '').toLowerCase().trim()
-              const id = (el.id || '').toLowerCase()
-              const className = (el.className || '').toLowerCase()
-
-              let score = 0
-
-              if (href && href !== '#' && href !== '/') {
-                const normHref = normalizeRoute(href.replace(/^https?:\/\/[^/]+/, ''))
-                if (normHref === childNorm) {
-                  score += 150
-                } else if (lastSegment && (normHref.endsWith(lastSegment) || normHref.includes(lastSegment))) {
-                  score += 110
-                } else if (normHref.includes(childNorm) || childNorm.includes(normHref)) {
-                  score += 80
-                }
-              }
-
-              if (text) {
-                if (text === childTitle) {
-                  score += 100
-                } else if (text.length >= 2 && (childTitle.includes(text) || text.includes(childTitle))) {
-                  score += 70
-                } else if (lastSegment && text.includes(lastSegment)) {
-                  score += 60
-                }
-              }
-
-              if (lastSegment === 'create' && (text.includes('thêm') || text.includes('tạo') || text.includes('create') || text.includes('new'))) {
-                score += 85
-              }
-              if (lastSegment === 'delete' && (text.includes('xóa') || text.includes('delete') || text.includes('remove'))) {
-                score += 85
-              }
-              if (lastSegment === 'edit' && (text.includes('sửa') || text.includes('chỉnh') || text.includes('edit') || text.includes('update'))) {
-                score += 85
-              }
-              if (lastSegment === 'details' && (text.includes('chi tiết') || text.includes('details') || text.includes('xem'))) {
-                score += 85
-              }
-              if (lastSegment === 'checkout' && (text.includes('thanh toán') || text.includes('checkout') || text.includes('đặt hàng'))) {
-                score += 85
-              }
-              if (childNorm.includes('leaderboard') && (text.includes('xếp hạng') || text.includes('leaderboard') || text.includes('rank'))) {
-                score += 85
-              }
-              if (childNorm.includes('lobby') && (text.includes('sảnh') || text.includes('chờ') || text.includes('lobby'))) {
-                score += 85
-              }
-              if (childNorm.includes('profile') && (text.includes('hồ sơ') || text.includes('profile'))) {
-                score += 85
-              }
-              if ((childNorm.includes('login') || childNorm.includes('account')) && (text.includes('đăng nhập') || text.includes('tài khoản') || id.includes('auth') || className.includes('auth'))) {
-                score += 85
-              }
-
-              if (id.includes('brand') || className.includes('brand')) {
-                score -= 100
-              }
-
-              if (score > 35) {
-                matchScores.push({ childId: child.id, el, score })
-              }
-            })
-          })
-
-          matchScores.sort((a, b) => b.score - a.score)
-
-          // Dọn dẹp các liên kết cũ của cửa sổ này trước khi lưu liên kết mới
-          for (const [k, v] of matchedElementsRef.current.entries()) {
-            if (v.parentId === win.id) {
-              matchedElementsRef.current.delete(k)
-            }
-          }
-
-          const claimedElements = new Set<HTMLElement>()
-          const anchorsByChild = new Map<string, number>()
-
-          for (const match of matchScores) {
-            if (claimedElements.has(match.el)) continue
-            const used = anchorsByChild.get(match.childId) ?? 0
-            if (used >= MAX_ANCHORS_PER_TARGET) continue
-            anchorsByChild.set(match.childId, used + 1)
-            claimedElements.add(match.el)
-            matchedElementsRef.current.set(`${match.childId}#${used}`, {
-              childId: match.childId,
-              parentId: win.id,
-              el: match.el,
-            })
-          }
-
-          recomputeAnchors()
-
-          const iframeWin = iframe.contentWindow
-          if (iframeWin) {
-            const handleScroll = () => {
-              recomputeAnchors()
-            }
-            if (docListeners.__pmScroll) {
-              iframeWin.removeEventListener('scroll', docListeners.__pmScroll)
-              doc.removeEventListener('scroll', docListeners.__pmScroll)
-              doc.removeEventListener('wheel', docListeners.__pmScroll)
-            }
-            docListeners.__pmScroll = handleScroll
-            iframeWin.addEventListener('scroll', handleScroll, { passive: true })
-            doc.addEventListener('scroll', handleScroll, { passive: true })
-            doc.addEventListener('wheel', handleScroll, { passive: true })
-          }
-        }
-
-        // Gắn hành vi Prototype (Hover / Scroll) sau khi đã quét lại anchor
-        setupPrototypeInteractions(win, iframe)
-      } catch {
-        // Safe cross-origin fallback
-      }
-    },
-    [flyToWindow, recomputeAnchors, setupPrototypeInteractions]
-  )
 
   // Áp dụng thuật toán sắp xếp
   const applyLayout = useCallback(
@@ -3068,20 +2624,14 @@ export default function MultiPageCanvas({
           },
         ])
 
-        // Cập nhật DOM trực tiếp trong iframe nếu có
-        try {
-          const parentIframe = iframeRefs.current.get(drag.parentId)
-          const doc = parentIframe?.contentDocument
-          if (doc) {
-            const matchedEl = drag.anchorKey ? matchedElementsRef.current.get(drag.anchorKey)?.el : null
-            const candidate =
-              matchedEl || (drag.source.elementId ? doc.getElementById(drag.source.elementId) : null)
-            if (candidate) {
-              candidate.setAttribute('href', target.route)
-              candidate.setAttribute('data-route', target.route)
-            }
-          }
-        } catch {}
+        // Cập nhật thuộc tính DOM trong iframe qua postMessage (an toàn cross-origin)
+        const parentIframe = iframeRefs.current.get(drag.parentId)
+        sendToIframe(parentIframe, 'PM_MPC_UPDATE_HREF', {
+          anchorKey: drag.anchorKey,
+          elementId: drag.source.elementId,
+          href: target.route,
+          dataRoute: target.route,
+        })
 
         // Thêm logic nối trang vào mã nguồn của nút bấm nguồn
         void syncWireCode('link', drag.source, target.route, parentRoute)
@@ -3101,44 +2651,28 @@ export default function MultiPageCanvas({
       finishConnectDragAt(e.clientX, e.clientY)
     }
 
+    const onIframePointerMessage = (e: MessageEvent) => {
+      const data = e.data
+      if (!data || (data.type !== 'PM_MPC_POINTER_MOVE' && data.type !== 'PM_MPC_POINTER_UP')) return
+      const iframeEl = typeof data.winId === 'string' ? iframeRefs.current.get(data.winId) : undefined
+      if (!iframeEl || iframeEl.contentWindow !== e.source) return
+      const rect = iframeEl.getBoundingClientRect()
+      const scaleX = rect.width / Math.max(1, iframeEl.offsetWidth || 1)
+      const scaleY = rect.height / Math.max(1, iframeEl.offsetHeight || 1)
+      const outerX = rect.left + Number(data.clientX || 0) * scaleX
+      const outerY = rect.top + Number(data.clientY || 0) * scaleY
+      if (data.type === 'PM_MPC_POINTER_MOVE') updateConnectDragAt(outerX, outerY)
+      else finishConnectDragAt(outerX, outerY)
+    }
+
     window.addEventListener('pointermove', onWindowMove, true)
     window.addEventListener('mousemove', onWindowMove, true)
     window.addEventListener('pointerup', onWindowUp, true)
     window.addEventListener('mouseup', onWindowUp, true)
+    window.addEventListener('message', onIframePointerMessage)
 
-    const iframeCleanups: Array<() => void> = []
     iframeRefs.current.forEach((iframeEl) => {
-      const iWin = iframeEl.contentWindow
-      if (!iWin) return
-      const toOuter = (e: PointerEvent | MouseEvent) => {
-        const rect = iframeEl.getBoundingClientRect()
-        const scaleX = rect.width / Math.max(1, iframeEl.offsetWidth || 1)
-        const scaleY = rect.height / Math.max(1, iframeEl.offsetHeight || 1)
-        return {
-          clientX: rect.left + e.clientX * scaleX,
-          clientY: rect.top + e.clientY * scaleY,
-        }
-      }
-      const onIframeMove = (e: PointerEvent | MouseEvent) => {
-        const pt = toOuter(e)
-        updateConnectDragAt(pt.clientX, pt.clientY)
-      }
-      const onIframeUp = (e: PointerEvent | MouseEvent) => {
-        const pt = toOuter(e)
-        finishConnectDragAt(pt.clientX, pt.clientY)
-      }
-      iWin.addEventListener('pointermove', onIframeMove, true)
-      iWin.addEventListener('mousemove', onIframeMove, true)
-      iWin.addEventListener('pointerup', onIframeUp, true)
-      iWin.addEventListener('mouseup', onIframeUp, true)
-      iframeCleanups.push(() => {
-        try {
-          iWin.removeEventListener('pointermove', onIframeMove, true)
-          iWin.removeEventListener('mousemove', onIframeMove, true)
-          iWin.removeEventListener('pointerup', onIframeUp, true)
-          iWin.removeEventListener('mouseup', onIframeUp, true)
-        } catch {}
-      })
+      sendToIframe(iframeEl, 'PM_MPC_SET_POINTER_TRACK', { enabled: true })
     })
 
     return () => {
@@ -3146,7 +2680,10 @@ export default function MultiPageCanvas({
       window.removeEventListener('mousemove', onWindowMove, true)
       window.removeEventListener('pointerup', onWindowUp, true)
       window.removeEventListener('mouseup', onWindowUp, true)
-      iframeCleanups.forEach((fn) => fn())
+      window.removeEventListener('message', onIframePointerMessage)
+      iframeRefs.current.forEach((iframeEl) => {
+        sendToIframe(iframeEl, 'PM_MPC_SET_POINTER_TRACK', { enabled: false })
+      })
     }
   }, [Boolean(connectDrag), updateConnectDragAt, finishConnectDragAt])
 
@@ -3457,14 +2994,6 @@ export default function MultiPageCanvas({
                       onLoad={() => {
                         const el = iframeRefs.current.get(win.id)
                         if (el) {
-                          try {
-                            const href = el.contentWindow?.location?.href || ''
-                            if (href.startsWith('chrome-error://')) {
-                              setIsPreviewServerReady(false)
-                              setServerRetryTick((t) => t + 1)
-                              return
-                            }
-                          } catch {}
                           setupIframeEvents(win, el)
                           setTimeout(() => setupIframeEvents(win, el), 600)
                           setTimeout(() => setupIframeEvents(win, el), 1800)

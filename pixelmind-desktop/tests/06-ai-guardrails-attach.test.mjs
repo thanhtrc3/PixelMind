@@ -26,6 +26,12 @@ import {
   startShareServer,
   stopShareServer,
 } from '../electron/main/shareServer.ts'
+import {
+  assertMainFrameSender,
+  assertPathInsideRoots,
+  isAllowedSubframeUrl,
+  isBlockedOpenTarget,
+} from '../electron/main/ipcGuard.ts'
 
 async function withTempDir(prefix, fn) {
   const dir = await fs.mkdtemp(join(tmpdir(), prefix))
@@ -157,6 +163,66 @@ describe('06. Bảo mật AI (Guardrails, Safe Pathing), Đính kèm phần tử
       } finally {
         const stopped = await stopShareServer()
         assert.equal(stopped.active, false)
+      }
+    })
+  })
+
+  it('ipcGuard: chặn truy cập tệp ngoài dự án, traversal, symlink thoát dự án, tệp thực thi ở fs:open và IPC từ subframe', async () => {
+    const mainFrame = { id: 'main' }
+    const childFrame = { id: 'child' }
+    assert.doesNotThrow(() => assertMainFrameSender(mainFrame, mainFrame))
+    assert.throws(() => assertMainFrameSender(childFrame, mainFrame), /từ chối/)
+    assert.throws(() => assertMainFrameSender(null, mainFrame), /từ chối/)
+
+    assert.equal(isAllowedSubframeUrl('http://localhost:5174/home', 'http://localhost:5173'), true)
+    assert.equal(isAllowedSubframeUrl('about:srcdoc', 'http://localhost:5173'), true)
+    assert.equal(isAllowedSubframeUrl('about:blank', null), true)
+    assert.equal(isAllowedSubframeUrl('http://localhost:5173/index.html', 'http://localhost:5173'), false)
+    assert.equal(isAllowedSubframeUrl('file:///C:/Windows/win.ini', null), false)
+    assert.equal(isAllowedSubframeUrl('javascript:alert(1)', null), false)
+
+    assert.equal(isBlockedOpenTarget('C:\\proj\\run.exe'), true)
+    assert.equal(isBlockedOpenTarget('C:\\proj\\evil.bat.'), true)
+    assert.equal(isBlockedOpenTarget('C:\\proj\\script.ps1 '), true)
+    assert.equal(isBlockedOpenTarget('C:\\proj\\hack.vbs'), true)
+    assert.equal(isBlockedOpenTarget('C:\\proj\\a.txt:evil.exe'), true)
+    assert.equal(isBlockedOpenTarget('C:\\proj\\index.html'), false)
+    assert.equal(isBlockedOpenTarget('C:\\proj\\assets\\logo.png'), false)
+
+    await withTempDir('pm-ipcguard-', async (base) => {
+      const projDir = join(base, 'opened-project')
+      const outsideDir = join(base, 'outside-secret')
+      await fs.mkdir(join(projDir, 'src'), { recursive: true })
+      await fs.mkdir(outsideDir, { recursive: true })
+      const insideFile = join(projDir, 'src', 'app.ts')
+      const outsideFile = join(outsideDir, 'secret.txt')
+      await fs.writeFile(insideFile, 'ok', 'utf8')
+      await fs.writeFile(outsideFile, 'secret', 'utf8')
+
+      // Cho phép tệp hợp lệ & tệp sắp tạo bên trong dự án đã mở
+      const resolvedInside = await assertPathInsideRoots(insideFile, [projDir])
+      assert.ok(resolvedInside.toLowerCase().endsWith('app.ts'))
+      const resolvedNew = await assertPathInsideRoots(join(projDir, 'src', 'new-file.ts'), [projDir])
+      assert.ok(resolvedNew.toLowerCase().endsWith('new-file.ts'))
+
+      // Chặn tệp ngoài dự án, traversal và xoá thư mục gốc khi allowRoot=false
+      await assert.rejects(() => assertPathInsideRoots(outsideFile, [projDir]), /ngoài dự án/)
+      await assert.rejects(() => assertPathInsideRoots(join(projDir, '..', 'outside-secret', 'secret.txt'), [projDir]), /ngoài dự án/)
+      await assert.rejects(() => assertPathInsideRoots(projDir, [projDir], { allowRoot: false }), /thư mục gốc/)
+      await assert.rejects(() => assertPathInsideRoots(`${insideFile}:hidden`, [projDir]), /không hợp lệ/)
+
+      // Cho phép đúng tệp exactFile (ví dụ pixelmind-store.json) nhưng chặn tệp lân cận
+      const allowedExact = await assertPathInsideRoots(outsideFile, [projDir], { allowedExactFiles: [outsideFile] })
+      assert.ok(allowedExact.toLowerCase().endsWith('secret.txt'))
+
+      // Chặn symlink (hoặc junction trên Windows) trỏ ra ngoài dự án
+      const linkDir = join(projDir, 'escape-link')
+      try {
+        await fs.symlink(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+        await assert.rejects(() => assertPathInsideRoots(join(linkDir, 'secret.txt'), [projDir]), /ngoài dự án/)
+        await assert.rejects(() => assertPathInsideRoots(join(linkDir, 'new-evil.txt'), [projDir]), /ngoài dự án/)
+      } catch (err) {
+        if (!['EPERM', 'EACCES'].includes(err?.code)) throw err
       }
     })
   })

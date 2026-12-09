@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, screen, session, shell, safeStorage, clipboard, nativeImage } from 'electron'
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promises as fs } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import type { MenuItemConstructorOptions, OpenDialogOptions, WebContents } from 'electron'
@@ -158,11 +158,13 @@ import { createCloudClient } from './supabaseCloud'
 import { syncDocs } from './cloudSync'
 import { buildSettingsSnapshot, readSettingsPayload, buildTokensSnapshot, readTokensPayload } from './cloudSnapshots'
 import { canWrite, type CloudDoc, type CloudRole, type CloudSyncReport } from '../../shared/cloud'
-
-// Tắt Same-Origin Policy & Site Isolation cho iframe trong Electron
-app.commandLine.appendSwitch('disable-web-security')
-app.commandLine.appendSwitch('disable-site-isolation-trials')
-app.commandLine.appendSwitch('disable-features', 'IsolateOrigins,site-per-process')
+import {
+  assertMainFrameSender,
+  assertPathInsideRoots,
+  isAllowedSubframeUrl,
+  isBlockedOpenTarget,
+  type AssertPathInsideRootsOptions,
+} from './ipcGuard'
 
 const isDev = !app.isPackaged
 
@@ -192,6 +194,27 @@ async function uniqueFilePath(dir: string, fileName: string): Promise<string> {
 }
 
 let mainWindow: BrowserWindow | null = null
+
+function assertTrustedIpcSender(event: Electron.IpcMainInvokeEvent): void {
+  const mainFrame = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.mainFrame : null
+  assertMainFrameSender(event.senderFrame, mainFrame)
+}
+
+async function openedProjectRoots(): Promise<string[]> {
+  return (await readStore()).projects.map((p) => p.path).filter(Boolean)
+}
+
+async function assertPathInOpenedProjects(
+  targetPath: string,
+  options?: AssertPathInsideRootsOptions,
+): Promise<string> {
+  return assertPathInsideRoots(targetPath, await openedProjectRoots(), options)
+}
+
+async function assertOpenedProjectDir(projectPath: string): Promise<string> {
+  const project = await requireOpenedProject(projectPath)
+  return assertPathInsideRoots(projectPath, [project.path], { allowRoot: true })
+}
 
 const mainWebContents = {
   send(channel: string, payload: unknown): void {
@@ -571,9 +594,9 @@ function createWindow() {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      webSecurity: false,
-      allowRunningInsecureContent: true,
-      sandbox: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      sandbox: true,
       spellcheck: false,
     },
   })
@@ -636,9 +659,20 @@ function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     try {
       if (!url || typeof url !== 'string') return { action: 'deny' }
-      // Không đẩy ra trình duyệt ngoài nếu là url nội bộ hoặc dev server localhost
+      // Không đẩy ra trình duyệt ngoài nếu là url nội bộ hoặc dev server localhost — nhưng tuyệt đối không kế thừa preload
       if (url.includes('localhost') || url.includes('127.0.0.1')) {
-        return { action: 'allow' }
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            webPreferences: {
+              preload: undefined,
+              nodeIntegration: false,
+              contextIsolation: true,
+              webSecurity: true,
+              sandbox: true,
+            },
+          },
+        }
       }
       if (/^https?:/i.test(url)) {
         const parsed = new URL(url)
@@ -649,6 +683,36 @@ function createWindow() {
     } catch {}
     return { action: 'deny' }
   })
+
+  // Chặn iframe xem trước điều hướng sang file:// hoặc trùng origin với renderer của PixelMind
+  mainWindow.webContents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame) return
+    let rendererOrigin: string | null = null
+    try {
+      const mainUrl = mainWindow?.webContents.getURL() || process.env['ELECTRON_RENDERER_URL'] || ''
+      if (/^https?:/i.test(mainUrl)) {
+        rendererOrigin = new URL(mainUrl).origin
+      }
+    } catch {}
+    if (!isAllowedSubframeUrl(details.url, rendererOrigin)) {
+      details.preventDefault()
+    }
+  })
+
+  // Báo cho renderer biết khi một iframe xem trước tải lỗi (thay vì đọc cross-origin chrome-error://)
+  mainWindow.webContents.on(
+    'did-fail-load',
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame) return
+      // Bỏ qua ERR_ABORTED (-3) do reload/huỷ tải bình thường
+      if (errorCode === -3) return
+      mainWebContents.send('preview:frame-load-error', {
+        url: validatedURL,
+        errorCode,
+        errorDescription,
+      })
+    },
+  )
 
   mainWindow.webContents.on('will-navigate', (event, url) => {
     try {
@@ -1763,79 +1827,118 @@ ipcMain.handle('project:add-dev-script', async (_e, projectId: string) => {
 
 /* ───────────────────────── IPC: tệp ───────────────────────── */
 
-ipcMain.handle('fs:tree', async (_e, root: string, showHidden: boolean) => {
-  if (!(await isDirectory(root))) return []
-  return readTree(root, { showHidden })
+ipcMain.handle('fs:tree', async (e, root: string, showHidden: boolean) => {
+  assertTrustedIpcSender(e)
+  const safeRoot = await assertPathInOpenedProjects(root)
+  if (!(await isDirectory(safeRoot))) return []
+  return readTree(safeRoot, { showHidden })
 })
 
-ipcMain.handle('fs:read', async (_e, target: string) => readFileContent(target))
+ipcMain.handle('fs:read', async (e, target: string) => {
+  assertTrustedIpcSender(e)
+  const safeTarget = await assertPathInOpenedProjects(target)
+  return readFileContent(safeTarget)
+})
 
-ipcMain.handle('fs:write', async (_e, target: string, text: string) => {
-  await writeFileContent(target, text)
+ipcMain.handle('fs:write', async (e, target: string, text: string) => {
+  assertTrustedIpcSender(e)
+  const safeTarget = await assertPathInOpenedProjects(target, { allowRoot: false })
+  await writeFileContent(safeTarget, text)
   return true
 })
 
-ipcMain.handle('fs:stat', async (_e, root: string) => statProject(root))
-
-ipcMain.handle('fs:git', async (_e, root: string) => gitBranch(root))
-
-ipcMain.handle('fs:show', async (_e, target: string) => {
-  shell.showItemInFolder(target)
+ipcMain.handle('fs:stat', async (e, root: string) => {
+  assertTrustedIpcSender(e)
+  const safeRoot = await assertPathInOpenedProjects(root)
+  return statProject(safeRoot)
 })
 
-ipcMain.handle('fs:open', async (_e, target: string) => {
-  const error = await shell.openPath(target)
+ipcMain.handle('fs:git', async (e, root: string) => {
+  assertTrustedIpcSender(e)
+  const safeRoot = await assertPathInOpenedProjects(root)
+  return gitBranch(safeRoot)
+})
+
+ipcMain.handle('fs:show', async (e, target: string) => {
+  assertTrustedIpcSender(e)
+  const safeTarget = await assertPathInOpenedProjects(target, { allowedExactFiles: [storeFilePath()] })
+  shell.showItemInFolder(safeTarget)
+})
+
+ipcMain.handle('fs:open', async (e, target: string) => {
+  assertTrustedIpcSender(e)
+  const safeTarget = await assertPathInOpenedProjects(target, { allowedExactFiles: [storeFilePath()] })
+  if (!(await isDirectory(safeTarget)) && isBlockedOpenTarget(safeTarget)) {
+    return 'Vì lý do bảo mật, PixelMind không cho phép mở trực tiếp tệp thực thi.'
+  }
+  const error = await shell.openPath(safeTarget)
   return error || null
 })
 
-ipcMain.handle('fs:exists', async (_e, target: string) => {
+ipcMain.handle('fs:exists', async (e, target: string) => {
+  assertTrustedIpcSender(e)
   try {
-    await fs.access(target)
+    const safeTarget = await assertPathInOpenedProjects(target, { allowedExactFiles: [storeFilePath()] })
+    await fs.access(safeTarget)
     return true
   } catch {
     return false
   }
 })
 
-ipcMain.handle('fs:special', async (_e, kind: 'userData' | 'home' | 'documents' | 'desktop') => {
+ipcMain.handle('fs:special', async (e, kind: 'userData' | 'home' | 'documents' | 'desktop') => {
+  assertTrustedIpcSender(e)
   if (kind === 'userData') return app.getPath('userData')
   if (kind === 'home') return app.getPath('home')
   if (kind === 'documents') return app.getPath('documents')
   return app.getPath('desktop')
 })
 
-ipcMain.handle('fs:create-file', async (_e, target: string, initialContent = '') => {
-  await fs.mkdir(dirname(target), { recursive: true })
-  await fs.writeFile(target, initialContent, { encoding: 'utf8', flag: 'wx' })
+ipcMain.handle('fs:create-file', async (e, target: string, initialContent = '') => {
+  assertTrustedIpcSender(e)
+  const safeTarget = await assertPathInOpenedProjects(target, { allowRoot: false })
+  await fs.mkdir(dirname(safeTarget), { recursive: true })
+  await fs.writeFile(safeTarget, initialContent, { encoding: 'utf8', flag: 'wx' })
   return true
 })
 
-ipcMain.handle('fs:create-dir', async (_e, target: string) => {
-  await fs.mkdir(target, { recursive: true })
+ipcMain.handle('fs:create-dir', async (e, target: string) => {
+  assertTrustedIpcSender(e)
+  const safeTarget = await assertPathInOpenedProjects(target, { allowRoot: false })
+  await fs.mkdir(safeTarget, { recursive: true })
   return true
 })
 
-ipcMain.handle('fs:rename', async (_e, oldPath: string, newPath: string) => {
-  await fs.rename(oldPath, newPath)
+ipcMain.handle('fs:rename', async (e, oldPath: string, newPath: string) => {
+  assertTrustedIpcSender(e)
+  const safeOld = await assertPathInOpenedProjects(oldPath, { allowRoot: false })
+  const safeNew = await assertPathInOpenedProjects(newPath, { allowRoot: false })
+  await fs.rename(safeOld, safeNew)
   return true
 })
 
-ipcMain.handle('fs:trash', async (_e, target: string) => {
-  await shell.trashItem(target)
+ipcMain.handle('fs:trash', async (e, target: string) => {
+  assertTrustedIpcSender(e)
+  const safeTarget = await assertPathInOpenedProjects(target, { allowRoot: false })
+  await shell.trashItem(safeTarget)
   return true
 })
 
 ipcMain.handle(
   'fs:search',
-  async (_e, root: string, query: string, options?: FileSearchOptions) => {
-    return searchProjectContent(root, query, options)
+  async (e, root: string, query: string, options?: FileSearchOptions) => {
+    assertTrustedIpcSender(e)
+    const safeRoot = await assertPathInOpenedProjects(root)
+    return searchProjectContent(safeRoot, query, options)
   },
 )
 
 /* ───────────────────────── IPC: tài nguyên ảnh ───────────────────────── */
 
-ipcMain.handle('assets:add', async (_e, projectPath: string) => {
+ipcMain.handle('assets:add', async (e, projectPath: string) => {
   try {
+    assertTrustedIpcSender(e)
+    const safeProjectPath = await assertOpenedProjectDir(projectPath)
     const options: OpenDialogOptions = {
       title: 'Chọn ảnh để thêm vào dự án',
       buttonLabel: 'Thêm ảnh',
@@ -1849,7 +1952,7 @@ ipcMain.handle('assets:add', async (_e, projectPath: string) => {
       return { canceled: true, added: [] as Array<{ source: string; destination: string; copied: boolean }> }
     }
 
-    const targetDir = join(projectPath, 'assets')
+    const targetDir = join(safeProjectPath, 'assets')
     await fs.mkdir(targetDir, { recursive: true })
 
     const added: Array<{ source: string; destination: string; copied: boolean }> = []
@@ -1877,13 +1980,15 @@ ipcMain.handle('assets:add', async (_e, projectPath: string) => {
   }
 })
 
-ipcMain.handle('assets:remove', async (_e, target: string) => {
+ipcMain.handle('assets:remove', async (e, target: string) => {
   try {
-    const extension = extname(target).replace(/^\./, '').toLowerCase()
+    assertTrustedIpcSender(e)
+    const safeTarget = await assertPathInOpenedProjects(target, { allowRoot: false })
+    const extension = extname(safeTarget).replace(/^\./, '').toLowerCase()
     if (!ASSET_EXTENSION_SET.has(extension)) {
       return { success: false, error: 'Chỉ có thể xoá tệp ảnh.' }
     }
-    const stat = await fs.stat(target)
+    const stat = await fs.stat(safeTarget)
     if (!stat.isFile()) {
       return { success: false, error: 'Chỉ có thể xoá tệp ảnh.' }
     }
@@ -1891,22 +1996,24 @@ ipcMain.handle('assets:remove', async (_e, target: string) => {
     // Giữ một bản sao lưu trước khi đưa vào Thùng rác để có thể hoàn tác.
     const backupDir = assetBackupDir()
     await fs.mkdir(backupDir, { recursive: true })
-    const backupPath = await uniqueFilePath(backupDir, `${Date.now()}-${basename(target)}`)
-    await fs.copyFile(target, backupPath)
+    const backupPath = await uniqueFilePath(backupDir, `${Date.now()}-${basename(safeTarget)}`)
+    await fs.copyFile(safeTarget, backupPath)
 
-    await shell.trashItem(target)
+    await shell.trashItem(safeTarget)
     return { success: true, backupPath }
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : String(error) }
   }
 })
 
-ipcMain.handle('assets:restore', async (_e, backupPath: string, destination: string) => {
+ipcMain.handle('assets:restore', async (e, backupPath: string, destination: string) => {
   try {
-    const backupRoot = resolve(assetBackupDir())
-    const resolvedBackup = resolve(backupPath)
-    if (!resolvedBackup.startsWith(`${backupRoot}${sep}`)) {
-      return { success: false, error: 'Đường dẫn sao lưu không hợp lệ.' }
+    assertTrustedIpcSender(e)
+    const resolvedBackup = await assertPathInsideRoots(backupPath, [assetBackupDir()], { allowRoot: false })
+    const safeDestination = await assertPathInOpenedProjects(destination, { allowRoot: false })
+    const destExt = extname(safeDestination).replace(/^\./, '').toLowerCase()
+    if (!ASSET_EXTENSION_SET.has(destExt)) {
+      return { success: false, error: 'Chỉ có thể khôi phục tệp ảnh hợp lệ vào dự án.' }
     }
 
     const stat = await fs.stat(resolvedBackup)
@@ -1915,10 +2022,10 @@ ipcMain.handle('assets:restore', async (_e, backupPath: string, destination: str
     }
 
     // Nếu vị trí cũ đã có tệp khác, khôi phục với tên mới để không ghi đè.
-    let finalDestination = destination
+    let finalDestination = safeDestination
     try {
       await fs.access(finalDestination)
-      finalDestination = await uniqueFilePath(dirname(destination), basename(destination))
+      finalDestination = await uniqueFilePath(dirname(safeDestination), basename(safeDestination))
     } catch {
       /* Vị trí cũ đang trống: dùng đúng đường dẫn ban đầu. */
     }
@@ -1933,36 +2040,65 @@ ipcMain.handle('assets:restore', async (_e, backupPath: string, destination: str
 
 /* ───────────────────────── IPC: tối ưu ảnh (D1-14) ───────────────────────── */
 
-ipcMain.handle('images:inspect', async (_e, target: string) => {
-  if (!target || typeof target !== 'string') {
-    return { ok: false, error: 'Chưa chọn ảnh để tối ưu.' }
+ipcMain.handle('images:inspect', async (e, target: string) => {
+  try {
+    assertTrustedIpcSender(e)
+    if (!target || typeof target !== 'string') {
+      return { ok: false, error: 'Chưa chọn ảnh để tối ưu.' }
+    }
+    const safeTarget = await assertPathInOpenedProjects(target, { allowRoot: false })
+    return inspectImage(safeTarget)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
-  return inspectImage(resolve(target))
 })
 
-ipcMain.handle('images:preview', async (_e, options: ImageOptimizeOptions) => {
-  if (!options?.path) {
-    return { ok: false, error: 'Chưa chọn ảnh để xem trước.' }
+ipcMain.handle('images:preview', async (e, options: ImageOptimizeOptions) => {
+  try {
+    assertTrustedIpcSender(e)
+    if (!options?.path) {
+      return { ok: false, error: 'Chưa chọn ảnh để xem trước.' }
+    }
+    const safePath = await assertPathInOpenedProjects(options.path, { allowRoot: false })
+    return previewImage({ ...options, path: safePath })
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
-  return previewImage({ ...options, path: resolve(options.path) })
 })
 
-ipcMain.handle('images:apply', async (_e, options: ImageApplyOptions) => {
-  if (!options?.path) {
-    return { ok: false, error: 'Chưa chọn ảnh để tối ưu.' }
+ipcMain.handle('images:apply', async (e, options: ImageApplyOptions) => {
+  try {
+    assertTrustedIpcSender(e)
+    if (!options?.path) {
+      return { ok: false, error: 'Chưa chọn ảnh để tối ưu.' }
+    }
+    const safePath = await assertPathInOpenedProjects(options.path, { allowRoot: false })
+    return applyOptimizedImage({
+      ...options,
+      path: safePath,
+      backupDir: assetBackupDir(),
+    })
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
-  return applyOptimizedImage({
-    ...options,
-    path: resolve(options.path),
-    backupDir: assetBackupDir(),
-  })
 })
 
-ipcMain.handle('images:revert', async (_e, backupPath: string, destination: string) => {
-  if (!backupPath || !destination) {
-    return { success: false, error: 'Thiếu thông tin khôi phục ảnh.' }
+ipcMain.handle('images:revert', async (e, backupPath: string, destination: string) => {
+  try {
+    assertTrustedIpcSender(e)
+    if (!backupPath || !destination) {
+      return { success: false, error: 'Thiếu thông tin khôi phục ảnh.' }
+    }
+    const safeBackup = await assertPathInsideRoots(backupPath, [assetBackupDir()], { allowRoot: false })
+    const safeDest = await assertPathInOpenedProjects(destination, { allowRoot: false })
+    const destExt = extname(safeDest).replace(/^\./, '').toLowerCase()
+    if (!ASSET_EXTENSION_SET.has(destExt)) {
+      return { success: false, error: 'Chỉ có thể khôi phục tệp ảnh hợp lệ vào dự án.' }
+    }
+    return revertOptimizedImage(safeBackup, safeDest, assetBackupDir())
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : String(error) }
   }
-  return revertOptimizedImage(backupPath, destination, assetBackupDir())
 })
 
 /* ───────────────────────── IPC: chạy dự án ───────────────────────── */
@@ -2066,28 +2202,41 @@ ipcMain.handle('run:ef-database-update', async (_e, projectId: string) => {
 
 /* ───────────────────────── IPC: Terminal tương tác thật (PTY) ───────────────────────── */
 
-ipcMain.handle('terminal:create', (_e, options?: TerminalCreateOptions) => {
-  return terminalManager.create(options)
+ipcMain.handle('terminal:create', async (e, options?: TerminalCreateOptions) => {
+  assertTrustedIpcSender(e)
+  let safeCwd = options?.cwd
+  if (options?.projectId) {
+    await requireOpenedProjectId(options.projectId)
+  }
+  if (safeCwd) {
+    safeCwd = await assertPathInOpenedProjects(safeCwd)
+  }
+  return terminalManager.create(options ? { ...options, cwd: safeCwd } : undefined)
 })
 
-ipcMain.handle('terminal:write', (_e, sessionId: string, data: string) => {
+ipcMain.handle('terminal:write', (e, sessionId: string, data: string) => {
+  assertTrustedIpcSender(e)
   return terminalManager.write(sessionId, data)
 })
 
-ipcMain.handle('terminal:resize', (_e, sessionId: string, cols: number, rows: number) => {
+ipcMain.handle('terminal:resize', (e, sessionId: string, cols: number, rows: number) => {
+  assertTrustedIpcSender(e)
   return terminalManager.resize(sessionId, cols, rows)
 })
 
-ipcMain.handle('terminal:kill', (_e, sessionId: string) => {
+ipcMain.handle('terminal:kill', (e, sessionId: string) => {
+  assertTrustedIpcSender(e)
   return terminalManager.kill(sessionId)
 })
 
-ipcMain.handle('terminal:kill-all', () => {
+ipcMain.handle('terminal:kill-all', (e) => {
+  assertTrustedIpcSender(e)
   terminalManager.killAll()
   return true
 })
 
-ipcMain.handle('terminal:list', () => {
+ipcMain.handle('terminal:list', (e) => {
+  assertTrustedIpcSender(e)
   return terminalManager.list()
 })
 
@@ -2751,6 +2900,7 @@ function getInspectorScript(isActive: boolean) {
       var hits = collectMarqueeHits(box);
       if (hits.length === 0) {
         setMultiSelected([], false, null);
+        lastSelected = null;
         return;
       }
 
@@ -2815,7 +2965,7 @@ function getInspectorScript(isActive: boolean) {
       if (picked.length === 0) picked = validHits;
 
       var next = setMultiSelected(picked, false, null);
-      if (next.length > 0) lastSelected = next[next.length - 1];
+      lastSelected = next.length > 0 ? next[next.length - 1] : null;
     }, true);
 
     document.addEventListener('dragstart', function(e) {
@@ -3259,14 +3409,20 @@ function getInspectorScript(isActive: boolean) {
       var target = e.target;
       if (!target || target === document.body || target === document.documentElement) return;
 
-      // Shift + Click: cộng/trừ phần tử khỏi vùng chọn nhiều
+      // Shift + Click: cộng/trừ phần tử khỏi vùng chọn nhiều (gộp luôn lastSelected ở lần đầu)
       if (e.shiftKey) {
-        if (multiSelected.indexOf(target) !== -1) {
-          setMultiSelected(multiSelected.filter(function(el) { return el !== target; }), false, target);
+        var base = multiSelected.length > 0
+          ? multiSelected
+          : (lastSelected && lastSelected.isConnected && lastSelected !== document.body && lastSelected !== document.documentElement
+              ? [lastSelected]
+              : []);
+        var next;
+        if (base.indexOf(target) !== -1) {
+          next = setMultiSelected(base.filter(function(el) { return el !== target; }), false, null);
         } else {
-          setMultiSelected(multiSelected.concat([target]), false, target);
+          next = setMultiSelected(base.concat([target]), false, target);
         }
-        lastSelected = target;
+        lastSelected = next.length > 0 ? (next.indexOf(target) !== -1 ? target : next[next.length - 1]) : null;
         return;
       }
 
@@ -3837,8 +3993,920 @@ function getInspectorScript(isActive: boolean) {
           action: 'info',
           info: infoEl ? extractElementInfo(infoEl) : null
         }, '*');
+      } else if (e.data.type === 'PM_SET_PREVIEW_CSS') {
+        try {
+          var cssId = String(e.data.styleId || 'pm-canvas-project-theme');
+          var cssText = String(e.data.css || '');
+          if (document.head) {
+            var stEl = document.getElementById(cssId);
+            if (!stEl) {
+              stEl = document.createElement('style');
+              stEl.id = cssId;
+              document.head.appendChild(stEl);
+            }
+            stEl.textContent = cssText;
+          }
+        } catch (err) {}
+      } else if (e.data.type === 'PM_CLEAR_PREVIEW_CSS') {
+        try {
+          var clrId = String(e.data.styleId || 'pm-canvas-project-theme');
+          var rmEl = document.getElementById(clrId);
+          if (rmEl) rmEl.remove();
+        } catch (err) {}
+      } else if (e.data.type === 'PM_ENABLE_SCROLL_SYNC') {
+        scrollSyncEnabled = !!e.data.enabled;
+      } else if (e.data.type === 'PM_SET_SCROLL_RATIO') {
+        try {
+          var docEl = document.documentElement || document.body;
+          if (docEl) {
+            var maxY = docEl.scrollHeight - window.innerHeight;
+            var maxX = docEl.scrollWidth - window.innerWidth;
+            var ty = maxY > 0 ? Math.round(Number(e.data.ratioY || 0) * maxY) : 0;
+            var tx = maxX > 0 ? Math.round(Number(e.data.ratioX || 0) * maxX) : 0;
+            ignoreScrollSyncUntil = Date.now() + 90;
+            window.scrollTo({ top: ty, left: tx, behavior: 'instant' });
+          }
+        } catch (err) {}
+      } else if (e.data.type === 'PM_APPLY_MULTI_STYLE') {
+        var styleItems = Array.isArray(e.data.items) ? e.data.items : [];
+        for (var si = 0; si < styleItems.length; si++) {
+          var item = styleItems[si];
+          if (!item || !item.styles) continue;
+          var mEl = item.uid
+            ? document.querySelector('[data-pm-uid="' + item.uid + '"]')
+            : (item.domPath ? document.querySelector(item.domPath) : null);
+          if (!mEl) continue;
+          for (var sk in item.styles) {
+            var sv = item.styles[sk];
+            var cssProp = sk.indexOf('--') === 0 ? sk : sk.replace(/([A-Z])/g, '-$1').toLowerCase();
+            if (sv === '' || sv === null || sv === undefined) mEl.style.removeProperty(cssProp);
+            else mEl.style.setProperty(cssProp, String(sv));
+          }
+        }
+      } else if (e.data.type === 'PM_SET_CSS_VAR') {
+        try {
+          var cvEl = findByUidOrSelector(e.data.uid, e.data.selector);
+          if (cvEl && e.data.varName) {
+            if (e.data.isDelete) cvEl.style.removeProperty(String(e.data.varName));
+            else cvEl.style.setProperty(String(e.data.varName), String(e.data.value || ''));
+          }
+        } catch (err) {}
+      } else if (e.data.type === 'PM_RESTORE_PSEUDO_STATE') {
+        restoreSavedPseudoState();
+      } else if (e.data.type === 'PM_MPC_CONFIGURE') {
+        configureMpc(e.data);
+      } else if (e.data.type === 'PM_MPC_SET_POINTER_TRACK') {
+        mpcState.trackPointer = !!e.data.enabled;
+      } else if (e.data.type === 'PM_MPC_UPDATE_HREF') {
+        try {
+          var uhEl = (e.data.anchorKey && mpcMatched[e.data.anchorKey]) ? mpcMatched[e.data.anchorKey].el : null;
+          if (!uhEl && e.data.elementId) uhEl = document.getElementById(String(e.data.elementId));
+          if (uhEl) {
+            if (e.data.href !== undefined) uhEl.setAttribute('href', String(e.data.href));
+            if (e.data.dataRoute === null) uhEl.removeAttribute('data-route');
+            else if (e.data.dataRoute !== undefined) uhEl.setAttribute('data-route', String(e.data.dataRoute));
+          }
+        } catch (err) {}
+      } else if (e.data.type === 'PM_MPC_PULSE_TARGET') {
+        try {
+          var pEl = findMpcProtoElement(e.data);
+          if (pEl) {
+            var prevTr = pEl.style.transition;
+            var prevOl = pEl.style.outline;
+            var prevOo = pEl.style.outlineOffset;
+            var prevTf = pEl.style.transform;
+            pEl.style.transition = 'outline 0.2s ease, transform 0.2s ease';
+            pEl.style.outline = '3px solid #a855f7';
+            pEl.style.outlineOffset = '3px';
+            pEl.style.transform = 'scale(1.04)';
+            setTimeout(function() {
+              pEl.style.outline = prevOl;
+              pEl.style.outlineOffset = prevOo;
+              pEl.style.transform = prevTf;
+              pEl.style.transition = prevTr;
+            }, 650);
+          }
+        } catch (err) {}
+      } else if (e.data.type === 'PM_MPC_RELOAD') {
+        try { window.location.reload(); } catch (err) {}
+      } else if (e.data.type === 'PM_MPC_SCROLL_TOP') {
+        try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (err) {}
+      } else if (e.data.type === 'PM_RPC_REQ' && e.data.requestId) {
+        var rpcId = e.data.requestId;
+        var rpcMethod = e.data.method;
+        var rpcPayload = e.data.payload || {};
+        try {
+          var rpcResult = handlePmRpc(rpcMethod, rpcPayload);
+          window.parent.postMessage({ type: 'PM_RPC_RES', requestId: rpcId, ok: true, result: rpcResult }, '*');
+        } catch (err) {
+          window.parent.postMessage({
+            type: 'PM_RPC_RES',
+            requestId: rpcId,
+            ok: false,
+            error: err && err.message ? err.message : String(err)
+          }, '*');
+        }
       }
     });
+
+    /* ── Cầu nối RPC & MultiPage/MultiViewport/Annotation/Pseudo-state an toàn cross-origin ── */
+    var scrollSyncEnabled = false;
+    var ignoreScrollSyncUntil = 0;
+    var savedPseudoState = null;
+    var protoHistory = [];
+    var mpcState = {
+      active: false,
+      winId: '',
+      connectMode: false,
+      prototypeRunning: false,
+      trackPointer: false,
+      interactions: [],
+      protoCleanups: [],
+      scrollRaf: 0
+    };
+    var mpcMatched = {};
+
+    function findByUidOrSelector(uid, selector) {
+      var el = null;
+      if (uid) {
+        try { el = document.querySelector('[data-pm-uid="' + uid + '"]'); } catch (err) {}
+      }
+      if (!el && selector) {
+        try { el = document.querySelector(selector); } catch (err) {}
+      }
+      return el;
+    }
+
+    function restoreSavedPseudoState() {
+      if (!savedPseudoState) return;
+      try {
+        var el = findByUidOrSelector(savedPseudoState.uid, savedPseudoState.selector);
+        if (el) {
+          el.style.cssText = savedPseudoState.inlineCssText || '';
+          try { el.blur(); } catch (err) {}
+          if (!savedPseudoState.hadDisabledAttr) el.removeAttribute('disabled');
+        }
+      } catch (err) {}
+      savedPseudoState = null;
+    }
+
+    function extractPseudoRulesForEl(el, state) {
+      var extracted = {};
+      if (!el || state === 'default') return extracted;
+      var pseudoSel = ':' + state;
+      try {
+        for (var i = 0; i < document.styleSheets.length; i++) {
+          var rules = null;
+          try { rules = document.styleSheets[i].cssRules || document.styleSheets[i].rules; } catch (err) { continue; }
+          if (!rules) continue;
+          for (var j = 0; j < rules.length; j++) {
+            var rule = rules[j];
+            if (!rule || !rule.selectorText || !rule.style || rule.selectorText.indexOf(pseudoSel) === -1) continue;
+            var subs = rule.selectorText.split(',');
+            for (var s = 0; s < subs.length; s++) {
+              var trimmed = subs[s].trim();
+              if (trimmed.indexOf(pseudoSel) === -1) continue;
+              var baseSel = trimmed.split(pseudoSel).join('').trim();
+              var hit = false;
+              try {
+                if (!baseSel || baseSel === '*' || el.matches(baseSel)) hit = true;
+              } catch (err) {
+                try {
+                  if (typeof CSS !== 'undefined' && CSS.escape && el.matches(CSS.escape(baseSel))) hit = true;
+                } catch (err2) {}
+              }
+              if (hit) {
+                for (var p = 0; p < rule.style.length; p++) {
+                  var prop = rule.style[p];
+                  var val = rule.style.getPropertyValue(prop);
+                  if (val) extracted[prop] = val;
+                }
+              }
+            }
+          }
+        }
+      } catch (err) {}
+      if (Object.keys(extracted).length === 0) {
+        if (state === 'hover') extracted['filter'] = 'brightness(1.12)';
+        else if (state === 'focus') { extracted['outline'] = '2px solid #6366f1'; extracted['outline-offset'] = '2px'; }
+        else if (state === 'active') { extracted['transform'] = 'scale(0.97)'; extracted['filter'] = 'brightness(0.92)'; }
+        else if (state === 'disabled') { extracted['opacity'] = '0.45'; extracted['cursor'] = 'not-allowed'; extracted['pointer-events'] = 'none'; }
+      }
+      return extracted;
+    }
+
+    function computeEnclosingHtml(nodes) {
+      if (!nodes || nodes.length < 2) return '';
+      var ancestor = nodes[0].parentElement;
+      while (ancestor) {
+        var allIn = true;
+        for (var i = 0; i < nodes.length; i++) {
+          if (!ancestor.contains(nodes[i])) { allIn = false; break; }
+        }
+        if (allIn) break;
+        ancestor = ancestor.parentElement;
+      }
+      if (!ancestor || ancestor === document.body || ancestor === document.documentElement) return '';
+      function prune(el) {
+        var clone = el.cloneNode(false);
+        for (var c = 0; c < el.childNodes.length; c++) {
+          var child = el.childNodes[c];
+          if (nodes.indexOf(child) !== -1) {
+            clone.appendChild(child.cloneNode(true));
+          } else if (child.nodeType === 1) {
+            var inner = prune(child);
+            if (inner) clone.appendChild(inner);
+          }
+        }
+        return clone.childNodes.length > 0 ? clone : null;
+      }
+      var res = prune(ancestor);
+      return res ? res.outerHTML : '';
+    }
+
+    function miniElInfo(el) {
+      if (!el || el.nodeType !== 1) return null;
+      return {
+        tagName: el.tagName ? el.tagName.toLowerCase() : 'div',
+        id: el.id || '',
+        className: typeof el.className === 'string' ? el.className : '',
+        uid: el.getAttribute('data-pm-uid') || '',
+        textSnippet: (el.textContent || '').trim().slice(0, 80)
+      };
+    }
+
+    function handlePmRpc(method, payload) {
+      if (method === 'getDocMetrics') {
+        var de = document.documentElement;
+        return {
+          href: window.location.href || '',
+          pathname: window.location.pathname || '/',
+          scrollWidth: Math.max(de ? de.scrollWidth : 0, document.body ? document.body.scrollWidth : 0, window.innerWidth || 0),
+          scrollHeight: Math.max(de ? de.scrollHeight : 0, document.body ? document.body.scrollHeight : 0, window.innerHeight || 0)
+        };
+      }
+      if (method === 'getOuterHtml') {
+        return {
+          href: window.location.href || '',
+          outerHTML: document.documentElement ? document.documentElement.outerHTML : ''
+        };
+      }
+      if (method === 'annotationResolvePins') {
+        var pins = Array.isArray(payload.pins) ? payload.pins : [];
+        var vpW = window.innerWidth || 10000;
+        var vpH = window.innerHeight || 10000;
+        var sx = window.scrollX || window.pageXOffset || 0;
+        var sy = window.scrollY || window.pageYOffset || 0;
+        var positions = {};
+        for (var pi = 0; pi < pins.length; pi++) {
+          var pin = pins[pi];
+          var tEl = findByUidOrSelector(pin.targetUid, pin.targetSelector);
+          if (tEl) {
+            var r = tEl.getBoundingClientRect();
+            var offX = typeof pin.elementOffsetX === 'number' ? pin.elementOffsetX : 50;
+            var offY = typeof pin.elementOffsetY === 'number' ? pin.elementOffsetY : 50;
+            var px = r.left + (r.width * offX) / 100;
+            var py = r.top + (r.height * offY) / 100;
+            var vis = r.bottom > 0 && r.top < vpH && r.right > 0 && r.left < vpW;
+            positions[pin.id] = { left: px, top: py, isVisible: vis, anchored: true };
+          }
+        }
+        return { vpWidth: vpW, vpHeight: vpH, scrollX: sx, scrollY: sy, pathname: window.location.pathname || '/', positions: positions };
+      }
+      if (method === 'annotationHitTest') {
+        var hx = Number(payload.x || 0);
+        var hy = Number(payload.y || 0);
+        var hit = document.elementFromPoint(hx, hy);
+        var res = {
+          pathname: window.location.pathname || '/',
+          scrollX: window.scrollX || window.pageXOffset || 0,
+          scrollY: window.scrollY || window.pageYOffset || 0,
+          targetUid: undefined,
+          targetSelector: undefined,
+          elementOffsetX: undefined,
+          elementOffsetY: undefined
+        };
+        if (hit && hit !== document.body && hit !== document.documentElement) {
+          var huid = hit.getAttribute('data-pm-uid');
+          if (!huid) {
+            huid = 'pm_' + Math.random().toString(36).slice(2, 9);
+            hit.setAttribute('data-pm-uid', huid);
+          }
+          res.targetUid = huid;
+          res.targetSelector = getUniqueSelector(hit);
+          var hr = hit.getBoundingClientRect();
+          if (hr.width > 0 && hr.height > 0) {
+            res.elementOffsetX = Math.round((Math.max(0, Math.min(hr.width, hx - hr.left)) / hr.width) * 1000) / 10;
+            res.elementOffsetY = Math.round((Math.max(0, Math.min(hr.height, hy - hr.top)) / hr.height) * 1000) / 10;
+          }
+        }
+        return res;
+      }
+      if (method === 'prototypeAction') {
+        var act = payload.action;
+        if (act === 'resetAll') {
+          while (protoHistory.length > 0) {
+            var oldItem = protoHistory.pop();
+            if (oldItem && oldItem.el) {
+              try {
+                oldItem.el.style.display = oldItem.prevDisplay;
+                oldItem.el.style.visibility = oldItem.prevVisibility;
+                oldItem.el.style.opacity = oldItem.prevOpacity;
+                oldItem.el.className = oldItem.prevClass;
+              } catch (err) {}
+            }
+          }
+          return { ok: true, remaining: 0 };
+        }
+        if (act === 'restore') {
+          var prev = protoHistory.pop();
+          if (!prev || !prev.el) return { ok: false, empty: true };
+          prev.el.style.display = prev.prevDisplay;
+          prev.el.style.visibility = prev.prevVisibility;
+          prev.el.style.opacity = prev.prevOpacity;
+          prev.el.className = prev.prevClass;
+          return { ok: true, remaining: protoHistory.length };
+        }
+        if (!payload.target) return { ok: false, error: 'Thiếu selector mục tiêu' };
+        var pTarget = document.querySelector(String(payload.target));
+        if (!pTarget) return { ok: false, error: 'Target lỗi: Không tìm thấy selector "' + payload.target + '" trên DOM' };
+        protoHistory.push({
+          el: pTarget,
+          prevDisplay: pTarget.style.display,
+          prevVisibility: pTarget.style.visibility,
+          prevOpacity: pTarget.style.opacity,
+          prevClass: pTarget.className
+        });
+        if (act === 'modal') {
+          if (pTarget.classList.contains('hidden')) pTarget.classList.remove('hidden');
+          pTarget.classList.add('is-open', 'active', 'show');
+          if (window.getComputedStyle(pTarget).display === 'none') {
+            pTarget.style.display = 'block';
+          }
+          return { ok: true, remaining: protoHistory.length };
+        }
+        if (act === 'toggle_state') {
+          var cls = String(payload.stateClass || 'is-active');
+          var toggled = pTarget.classList.toggle(cls);
+          return { ok: true, toggled: toggled, stateClass: cls, remaining: protoHistory.length };
+        }
+        return { ok: false };
+      }
+      if (method === 'capturePartData') {
+        var uids = Array.isArray(payload.uids) ? payload.uids : [];
+        var enclosing = '';
+        if (uids.length > 1) {
+          var nodes = [];
+          for (var ni = 0; ni < uids.length; ni++) {
+            var nd = document.querySelector('[data-pm-uid="' + uids[ni] + '"]');
+            if (nd) nodes.push(nd);
+          }
+          if (nodes.length === uids.length) enclosing = computeEnclosingHtml(nodes);
+        }
+        var singleOuterHtml = '';
+        if (payload.singleUid || payload.singleSelector) {
+          var sNode = findByUidOrSelector(payload.singleUid, payload.singleSelector);
+          if (sNode) singleOuterHtml = sNode.outerHTML || '';
+        }
+        var stylesheets = [];
+        var links = document.querySelectorAll('link[rel="stylesheet"]');
+        for (var li = 0; li < links.length; li++) {
+          if (links[li].href) stylesheets.push(links[li].href);
+        }
+        var inlineStyles = [];
+        var styles = document.querySelectorAll('style');
+        for (var sti = 0; sti < styles.length; sti++) {
+          if (styles[sti].textContent) inlineStyles.push(styles[sti].textContent);
+        }
+        var sheetRules = [];
+        for (var shi = 0; shi < document.styleSheets.length && sheetRules.length < 4000; shi++) {
+          try {
+            var sRules = document.styleSheets[shi].cssRules || document.styleSheets[shi].rules;
+            if (!sRules) continue;
+            for (var rj = 0; rj < sRules.length && sheetRules.length < 4000; rj++) {
+              var sr = sRules[rj];
+              if (sr && sr.selectorText && sr.cssText) {
+                sheetRules.push({ selectorText: sr.selectorText, cssText: sr.cssText });
+              }
+            }
+          } catch (err) {}
+        }
+        var inlineScripts = [];
+        var scripts = document.querySelectorAll('script');
+        for (var sci = 0; sci < scripts.length; sci++) {
+          if (scripts[sci].textContent) inlineScripts.push(scripts[sci].textContent);
+        }
+        return { enclosingHtml: enclosing, singleOuterHtml: singleOuterHtml, stylesheets: stylesheets, inlineStyles: inlineStyles, inlineScripts: inlineScripts, sheetRules: sheetRules };
+      }
+      if (method === 'getDomParentMeta') {
+        var gEl = payload.uid ? document.querySelector('[data-pm-uid="' + payload.uid + '"]') : null;
+        if (!gEl || !gEl.parentElement) return null;
+        var gParent = gEl.parentElement;
+        if (!gParent.getAttribute('data-pm-uid')) {
+          gParent.setAttribute('data-pm-uid', 'pm_' + Math.random().toString(36).slice(2, 9));
+        }
+        var idx = Array.prototype.indexOf.call(gParent.childNodes, gEl);
+        return {
+          parentUid: gParent.getAttribute('data-pm-uid') || '',
+          index: idx,
+          elementInfo: miniElInfo(gEl),
+          parentInfo: miniElInfo(gParent),
+          prevSiblingInfo: miniElInfo(gEl.previousElementSibling),
+          nextSiblingInfo: miniElInfo(gEl.nextElementSibling)
+        };
+      }
+      if (method === 'getCssVariables') {
+        var vEl = findByUidOrSelector(payload.uid, payload.selector);
+        if (!vEl) return [];
+        var varsMap = {};
+        var comp = window.getComputedStyle(vEl);
+        try {
+          for (var vi = 0; vi < vEl.style.length; vi++) {
+            var vp = vEl.style[vi];
+            if (vp && vp.indexOf('--') === 0) {
+              var rawV = vEl.style.getPropertyValue(vp).trim();
+              varsMap[vp] = { name: vp, value: rawV, computedValue: comp.getPropertyValue(vp).trim() || rawV, isInline: true, isInherited: false, sourceSelector: 'inline' };
+            }
+          }
+        } catch (err) {}
+        try {
+          for (var ci = 0; ci < comp.length; ci++) {
+            var cp = comp[ci];
+            if (cp && cp.indexOf('--') === 0 && !varsMap[cp]) {
+              var cv = comp.getPropertyValue(cp).trim();
+              if (cv) varsMap[cp] = { name: cp, value: cv, computedValue: cv, isInline: false, isInherited: true, sourceSelector: 'inherited' };
+            }
+          }
+        } catch (err) {}
+        try {
+          for (var vs = 0; vs < document.styleSheets.length; vs++) {
+            var vRules = null;
+            try { vRules = document.styleSheets[vs].cssRules || document.styleSheets[vs].rules; } catch (err) { continue; }
+            if (!vRules) continue;
+            for (var vr = 0; vr < vRules.length; vr++) {
+              var rule = vRules[vr];
+              if (!rule || !rule.style || !rule.selectorText) continue;
+              var sel = rule.selectorText.trim();
+              var isRoot = sel === ':root' || sel === 'html' || sel === 'body';
+              var matched = isRoot;
+              if (!matched && typeof vEl.matches === 'function') {
+                try { matched = vEl.matches(sel); } catch (err) { matched = false; }
+              }
+              if (matched) {
+                for (var rp = 0; rp < rule.style.length; rp++) {
+                  var rprop = rule.style[rp];
+                  if (rprop && rprop.indexOf('--') === 0) {
+                    var rv = rule.style.getPropertyValue(rprop).trim();
+                    var cv2 = comp.getPropertyValue(rprop).trim() || rv;
+                    if (!varsMap[rprop]) {
+                      varsMap[rprop] = { name: rprop, value: rv, computedValue: cv2, isInline: false, isInherited: isRoot, sourceSelector: sel };
+                    } else if (!varsMap[rprop].isInline && varsMap[rprop].sourceSelector === 'inherited') {
+                      varsMap[rprop].sourceSelector = sel;
+                      varsMap[rprop].isInherited = isRoot;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch (err) {}
+        var list = Object.keys(varsMap).map(function(k) { return varsMap[k]; });
+        list.sort(function(a, b) {
+          if (a.isInline && !b.isInline) return -1;
+          if (!a.isInline && b.isInline) return 1;
+          return a.name.localeCompare(b.name);
+        });
+        return list;
+      }
+      if (method === 'getSnapRects') {
+        var sEl = payload.uid ? document.querySelector('[data-pm-uid="' + payload.uid + '"]') : null;
+        var siblings = [];
+        var domOldParentUid = '';
+        var domOldIndex = -1;
+        var liveParentRect = null;
+        if (sEl && sEl.parentElement) {
+          var par = sEl.parentElement;
+          if (!par.getAttribute('data-pm-uid')) {
+            par.setAttribute('data-pm-uid', par === document.body ? 'pm_body' : ('pm_' + Math.random().toString(36).slice(2, 9)));
+          }
+          domOldParentUid = par.getAttribute('data-pm-uid') || '';
+          domOldIndex = Array.prototype.indexOf.call(par.childNodes, sEl);
+          var pr = par.getBoundingClientRect();
+          liveParentRect = { top: pr.top, left: pr.left, width: pr.width, height: pr.height };
+          for (var si2 = 0; si2 < par.children.length; si2++) {
+            var sib = par.children[si2];
+            if (sib !== sEl) {
+              var sr2 = sib.getBoundingClientRect();
+              if (sr2.width >= 4 && sr2.height >= 4) {
+                siblings.push({
+                  left: Math.round(sr2.left),
+                  top: Math.round(sr2.top),
+                  width: Math.round(sr2.width),
+                  height: Math.round(sr2.height),
+                  label: sib.tagName ? sib.tagName.toLowerCase() : 'el'
+                });
+              }
+            }
+          }
+        }
+        return { siblings: siblings, domOldParentUid: domOldParentUid, domOldIndex: domOldIndex, liveParentRect: liveParentRect };
+      }
+      if (method === 'getAlignRects') {
+        var aUids = Array.isArray(payload.uids) ? payload.uids : [];
+        var out = [];
+        for (var ai = 0; ai < aUids.length; ai++) {
+          var aEl = document.querySelector('[data-pm-uid="' + aUids[ai] + '"]');
+          if (!aEl) continue;
+          var ar = aEl.getBoundingClientRect();
+          var ac = window.getComputedStyle(aEl);
+          var isAbs = ac.position === 'absolute' || ac.position === 'fixed';
+          var pEl2 = (isAbs ? aEl.offsetParent : null) || aEl.parentElement || document.body;
+          var pr2 = pEl2 ? pEl2.getBoundingClientRect() : null;
+          var directParent = aEl.parentElement;
+          var parentContentWidth = 0;
+          if (directParent) {
+            var pcs = window.getComputedStyle(directParent);
+            var pad = (parseFloat(pcs.paddingLeft) || 0) + (parseFloat(pcs.paddingRight) || 0);
+            parentContentWidth = Math.max(0, directParent.clientWidth - pad);
+          }
+          out.push({
+            uid: aUids[ai],
+            rect: { left: ar.left, top: ar.top, right: ar.right, bottom: ar.bottom, width: ar.width, height: ar.height },
+            curLeft: parseFloat(ac.left) || 0,
+            curTop: parseFloat(ac.top) || 0,
+            position: ac.position,
+            display: ac.display,
+            isAbsolute: isAbs,
+            parentRect: pr2 ? { left: pr2.left, top: pr2.top, right: pr2.right, bottom: pr2.bottom, width: pr2.width, height: pr2.height } : null,
+            parentClientWidth: pEl2 ? pEl2.clientWidth : 0,
+            parentClientHeight: pEl2 ? pEl2.clientHeight : 0,
+            parentContentWidth: parentContentWidth
+          });
+        }
+        return out;
+      }
+      if (method === 'togglePseudoState') {
+        var targetState = String(payload.state || 'default');
+        restoreSavedPseudoState();
+        if (targetState === 'default') return { state: 'default', pseudoStyles: {} };
+        var psEl = findByUidOrSelector(payload.uid, payload.selector);
+        if (!psEl) return null;
+        savedPseudoState = {
+          uid: payload.uid,
+          selector: payload.selector,
+          inlineCssText: psEl.style.cssText,
+          hadDisabledAttr: psEl.hasAttribute('disabled')
+        };
+        var pStyles = extractPseudoRulesForEl(psEl, targetState);
+        if (targetState === 'focus') {
+          try { psEl.focus({ preventScroll: true }); } catch (err) {}
+        } else if (targetState === 'disabled') {
+          psEl.setAttribute('disabled', 'true');
+        }
+        for (var pk in pStyles) {
+          psEl.style.setProperty(pk, pStyles[pk], 'important');
+        }
+        return { state: targetState, pseudoStyles: pStyles };
+      }
+      return null;
+    }
+
+    function normalizeMpcRoute(r) {
+      if (!r) return '/';
+      var clean = String(r).split('?')[0].split('#')[0].trim();
+      if (!clean) return '/';
+      if (clean.charAt(0) !== '/') clean = '/' + clean;
+      if (clean.length > 1 && clean.charAt(clean.length - 1) === '/') clean = clean.slice(0, -1);
+      return clean;
+    }
+
+    function findMpcProtoElement(spec) {
+      if (!spec) return null;
+      if (spec.anchorKey && mpcMatched[spec.anchorKey] && mpcMatched[spec.anchorKey].el) {
+        return mpcMatched[spec.anchorKey].el;
+      }
+      if (spec.elementId) {
+        var byId = document.getElementById(String(spec.elementId));
+        if (byId) return byId;
+      }
+      if (spec.sourceSelector) {
+        try {
+          var bySel = document.querySelector(spec.sourceSelector);
+          if (bySel) return bySel;
+        } catch (err) {}
+      }
+      if (spec.sourceText) {
+        var q = String(spec.sourceText).trim().toLowerCase();
+        var els = document.querySelectorAll('a, button, [role="button"], input[type="button"], input[type="submit"], [data-route], [onclick]');
+        for (var i = 0; i < els.length; i++) {
+          if ((els[i].textContent || '').trim().toLowerCase() === q) return els[i];
+        }
+      }
+      return null;
+    }
+
+    function emitMpcAnchors() {
+      if (!mpcState.active || !mpcState.winId) return;
+      var anchors = [];
+      for (var key in mpcMatched) {
+        var entry = mpcMatched[key];
+        if (!entry || !entry.el || !entry.el.isConnected) continue;
+        var rect = entry.el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+        anchors.push({
+          key: key,
+          childId: entry.childId,
+          rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height },
+          source: {
+            text: (entry.el.textContent || '').trim().slice(0, 30),
+            tagName: entry.el.tagName ? entry.el.tagName.toLowerCase() : 'a',
+            className: typeof entry.el.className === 'string' ? entry.el.className : '',
+            elementId: entry.el.id || ''
+          }
+        });
+      }
+      window.parent.postMessage({
+        type: 'PM_MPC_ANCHORS',
+        winId: mpcState.winId,
+        anchors: anchors
+      }, '*');
+    }
+
+    function bindMpcProtoListeners() {
+      for (var i = 0; i < mpcState.protoCleanups.length; i++) {
+        try { mpcState.protoCleanups[i](); } catch (err) {}
+      }
+      mpcState.protoCleanups = [];
+      if (!mpcState.active || !mpcState.prototypeRunning) return;
+      var list = mpcState.interactions || [];
+      for (var j = 0; j < list.length; j++) {
+        (function(inter) {
+          if (!inter || inter.trigger === 'click' || inter.trigger === 'timer') return;
+          var fire = function() {
+            if (!mpcState.prototypeRunning || mpcState.connectMode) return;
+            window.parent.postMessage({ type: 'PM_MPC_PROTO_TRIGGER', winId: mpcState.winId, interactionId: inter.id }, '*');
+          };
+          if (inter.trigger === 'keypress') {
+            var expectedKey = String(inter.triggerKey || 'Enter').trim().toLowerCase();
+            var onKeyDown = function(e) {
+              if (!mpcState.prototypeRunning || mpcState.connectMode) return;
+              if (e.key && e.key.toLowerCase() === expectedKey) fire();
+            };
+            document.addEventListener('keydown', onKeyDown);
+            mpcState.protoCleanups.push(function() { document.removeEventListener('keydown', onKeyDown); });
+            return;
+          }
+          var el = findMpcProtoElement(inter);
+          if (!el) return;
+          if (inter.trigger === 'hover') {
+            var lastFired = 0;
+            var onEnter = function() {
+              var now = Date.now();
+              if (now - lastFired < 350) return;
+              lastFired = now;
+              fire();
+            };
+            el.addEventListener('mouseenter', onEnter);
+            mpcState.protoCleanups.push(function() { el.removeEventListener('mouseenter', onEnter); });
+            return;
+          }
+          if (inter.trigger === 'mouseleave') {
+            el.addEventListener('mouseleave', fire);
+            mpcState.protoCleanups.push(function() { el.removeEventListener('mouseleave', fire); });
+            return;
+          }
+          if (inter.trigger === 'dblclick') {
+            var onDbl = function(e) { e.preventDefault(); e.stopPropagation(); fire(); };
+            el.addEventListener('dblclick', onDbl);
+            mpcState.protoCleanups.push(function() { el.removeEventListener('dblclick', onDbl); });
+            return;
+          }
+          if (inter.trigger === 'contextmenu') {
+            var onCtx = function(e) { e.preventDefault(); e.stopPropagation(); fire(); };
+            el.addEventListener('contextmenu', onCtx);
+            mpcState.protoCleanups.push(function() { el.removeEventListener('contextmenu', onCtx); });
+            return;
+          }
+          if (inter.trigger === 'longpress') {
+            var holdTimer = null;
+            var clearHold = function() { if (holdTimer !== null) { clearTimeout(holdTimer); holdTimer = null; } };
+            var onDown = function() { clearHold(); holdTimer = setTimeout(function() { holdTimer = null; fire(); }, 500); };
+            el.addEventListener('mousedown', onDown);
+            el.addEventListener('mouseup', clearHold);
+            el.addEventListener('mouseleave', clearHold);
+            mpcState.protoCleanups.push(function() {
+              clearHold();
+              el.removeEventListener('mousedown', onDown);
+              el.removeEventListener('mouseup', clearHold);
+              el.removeEventListener('mouseleave', clearHold);
+            });
+            return;
+          }
+          if (inter.trigger === 'focus') {
+            el.addEventListener('focus', fire);
+            mpcState.protoCleanups.push(function() { el.removeEventListener('focus', fire); });
+            return;
+          }
+          if (inter.trigger === 'blur') {
+            el.addEventListener('blur', fire);
+            mpcState.protoCleanups.push(function() { el.removeEventListener('blur', fire); });
+            return;
+          }
+          if (typeof IntersectionObserver !== 'undefined') {
+            var initRect = el.getBoundingClientRect();
+            var wasVisible = initRect.top < (window.innerHeight || 0) && initRect.bottom > 0;
+            var obs = new IntersectionObserver(function(entries) {
+              for (var k = 0; k < entries.length; k++) {
+                if (entries[k].isIntersecting) {
+                  if (!wasVisible) { wasVisible = true; fire(); }
+                } else {
+                  wasVisible = false;
+                }
+              }
+            }, { threshold: 0.5 });
+            obs.observe(el);
+            mpcState.protoCleanups.push(function() { obs.disconnect(); });
+          }
+        })(list[j]);
+      }
+    }
+
+    function configureMpc(cfg) {
+      mpcState.active = true;
+      mpcState.winId = String(cfg.winId || '');
+      mpcState.connectMode = !!cfg.connectMode;
+      mpcState.prototypeRunning = !!cfg.prototypeRunning;
+      mpcState.interactions = Array.isArray(cfg.interactions) ? cfg.interactions : [];
+      var myChildren = Array.isArray(cfg.myChildren) ? cfg.myChildren : [];
+      var maxPerTarget = Number(cfg.maxAnchorsPerTarget || 3);
+
+      mpcMatched = {};
+      if (myChildren.length > 0) {
+        var rawCandidates = document.querySelectorAll('a, button, [role="button"], input[type="button"], input[type="submit"], [data-route]');
+        var allCandidates = [];
+        for (var ci = 0; ci < rawCandidates.length; ci++) {
+          var cel = rawCandidates[ci];
+          if (cel.querySelectorAll('a, button').length > 0) continue;
+          var cr = cel.getBoundingClientRect();
+          if (cr.width > 6 && cr.height > 6) allCandidates.push(cel);
+        }
+        var scores = [];
+        for (var chIdx = 0; chIdx < myChildren.length; chIdx++) {
+          var child = myChildren[chIdx];
+          var childNorm = normalizeMpcRoute(child.route).toLowerCase();
+          var childTitle = String(child.title || '').toLowerCase();
+          var segs = childNorm.split('/').filter(Boolean);
+          var lastSeg = segs.length > 0 ? segs[segs.length - 1] : '';
+          for (var ei = 0; ei < allCandidates.length; ei++) {
+            var el = allCandidates[ei];
+            var href = (el.getAttribute('href') || el.getAttribute('data-route') || '').toLowerCase().trim();
+            var text = (el.textContent || '').toLowerCase().trim();
+            var id = (el.id || '').toLowerCase();
+            var cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+            var score = 0;
+            if (href && href !== '#' && href !== '/') {
+              var nh = normalizeMpcRoute(href.replace(/^https?:\\/\\/[^/]+/, ''));
+              if (nh === childNorm) score += 150;
+              else if (lastSeg && (nh.slice(-lastSeg.length) === lastSeg || nh.indexOf(lastSeg) !== -1)) score += 110;
+              else if (nh.indexOf(childNorm) !== -1 || childNorm.indexOf(nh) !== -1) score += 80;
+            }
+            if (text) {
+              if (text === childTitle) score += 100;
+              else if (text.length >= 2 && (childTitle.indexOf(text) !== -1 || text.indexOf(childTitle) !== -1)) score += 70;
+              else if (lastSeg && text.indexOf(lastSeg) !== -1) score += 60;
+            }
+            if (lastSeg === 'create' && (text.indexOf('thêm') !== -1 || text.indexOf('tạo') !== -1 || text.indexOf('create') !== -1 || text.indexOf('new') !== -1)) score += 85;
+            if (lastSeg === 'delete' && (text.indexOf('xóa') !== -1 || text.indexOf('delete') !== -1 || text.indexOf('remove') !== -1)) score += 85;
+            if (lastSeg === 'edit' && (text.indexOf('sửa') !== -1 || text.indexOf('chỉnh') !== -1 || text.indexOf('edit') !== -1 || text.indexOf('update') !== -1)) score += 85;
+            if (lastSeg === 'details' && (text.indexOf('chi tiết') !== -1 || text.indexOf('details') !== -1 || text.indexOf('xem') !== -1)) score += 85;
+            if (lastSeg === 'checkout' && (text.indexOf('thanh toán') !== -1 || text.indexOf('checkout') !== -1 || text.indexOf('đặt hàng') !== -1)) score += 85;
+            if (childNorm.indexOf('leaderboard') !== -1 && (text.indexOf('xếp hạng') !== -1 || text.indexOf('leaderboard') !== -1 || text.indexOf('rank') !== -1)) score += 85;
+            if (childNorm.indexOf('lobby') !== -1 && (text.indexOf('sảnh') !== -1 || text.indexOf('chờ') !== -1 || text.indexOf('lobby') !== -1)) score += 85;
+            if (childNorm.indexOf('profile') !== -1 && (text.indexOf('hồ sơ') !== -1 || text.indexOf('profile') !== -1)) score += 85;
+            if ((childNorm.indexOf('login') !== -1 || childNorm.indexOf('account') !== -1) && (text.indexOf('đăng nhập') !== -1 || text.indexOf('tài khoản') !== -1 || id.indexOf('auth') !== -1 || cls.indexOf('auth') !== -1)) score += 85;
+            if (id.indexOf('brand') !== -1 || cls.indexOf('brand') !== -1) score -= 100;
+            if (score > 35) scores.push({ childId: child.id, el: el, score: score });
+          }
+        }
+        scores.sort(function(a, b) { return b.score - a.score; });
+        var claimed = [];
+        var byChild = {};
+        for (var si3 = 0; si3 < scores.length; si3++) {
+          var m = scores[si3];
+          if (claimed.indexOf(m.el) !== -1) continue;
+          var used = byChild[m.childId] || 0;
+          if (used >= maxPerTarget) continue;
+          byChild[m.childId] = used + 1;
+          claimed.push(m.el);
+          mpcMatched[m.childId + '#' + used] = { childId: m.childId, el: m.el };
+        }
+      }
+      emitMpcAnchors();
+      bindMpcProtoListeners();
+    }
+
+    document.addEventListener('click', function(e) {
+      if (!mpcState.active) return;
+      if (mpcState.connectMode) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      var target = e.target && e.target.closest
+        ? e.target.closest('a, button, [role="button"], input[type="button"], input[type="submit"], [data-route]')
+        : null;
+      if (!target) return;
+
+      var clickInteractionId = null;
+      if (mpcState.prototypeRunning) {
+        for (var i = 0; i < mpcState.interactions.length; i++) {
+          var inter = mpcState.interactions[i];
+          if (inter.trigger !== 'click') continue;
+          var pel = findMpcProtoElement(inter);
+          if (pel && (pel === target || pel.contains(target) || target.contains(pel))) {
+            clickInteractionId = inter.id;
+            break;
+          }
+        }
+        if (clickInteractionId) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.parent.postMessage({ type: 'PM_MPC_PROTO_TRIGGER', winId: mpcState.winId, interactionId: clickInteractionId }, '*');
+          return;
+        }
+      }
+
+      var rawHref = (target.getAttribute('href') || target.getAttribute('data-route') || '').trim();
+      if (rawHref.charAt(0) === '#' && rawHref.length > 1) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      var anchorKey = undefined;
+      for (var k in mpcMatched) {
+        var v = mpcMatched[k];
+        if (!v || !v.el) continue;
+        if (v.el === target || v.el.contains(target) || (target.tagName.toLowerCase() === 'a' && v.el.closest('a') === target)) {
+          anchorKey = k;
+          break;
+        }
+      }
+      window.parent.postMessage({
+        type: 'PM_MPC_CLICK',
+        winId: mpcState.winId,
+        rawHref: rawHref,
+        text: (target.textContent || '').trim(),
+        targetId: (target.id || '').trim(),
+        anchorKey: anchorKey
+      }, '*');
+    }, true);
+
+    document.addEventListener('pointerdown', function(e) {
+      if (!mpcState.active || !mpcState.connectMode || e.button !== 0) return;
+      var target = e.target && e.target.closest
+        ? e.target.closest('a, button, [role="button"], input[type="button"], input[type="submit"], [data-route], [onclick]')
+        : null;
+      if (!target) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var rect = target.getBoundingClientRect();
+      var anchorKey = undefined;
+      for (var k in mpcMatched) {
+        var v = mpcMatched[k];
+        if (v && v.el && (v.el === target || v.el.contains(target) || target.contains(v.el))) {
+          anchorKey = k;
+          break;
+        }
+      }
+      window.parent.postMessage({
+        type: 'PM_MPC_CONNECT_START',
+        winId: mpcState.winId,
+        anchorKey: anchorKey,
+        relX: Math.round(rect.left + rect.width / 2),
+        relY: Math.round(rect.top + rect.height / 2),
+        source: {
+          text: (target.textContent || '').trim().slice(0, 30),
+          tagName: target.tagName.toLowerCase(),
+          className: target.getAttribute('class') || '',
+          elementId: target.id || ''
+        }
+      }, '*');
+    }, true);
+
+    function forwardMpcPointer(type, e) {
+      if (!mpcState.active || !mpcState.trackPointer) return;
+      window.parent.postMessage({
+        type: type,
+        winId: mpcState.winId,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        innerWidth: window.innerWidth || 1,
+        innerHeight: window.innerHeight || 1
+      }, '*');
+    }
+    window.addEventListener('pointermove', function(e) { forwardMpcPointer('PM_MPC_POINTER_MOVE', e); }, true);
+    window.addEventListener('mousemove', function(e) { forwardMpcPointer('PM_MPC_POINTER_MOVE', e); }, true);
+    window.addEventListener('pointerup', function(e) { forwardMpcPointer('PM_MPC_POINTER_UP', e); }, true);
+    window.addEventListener('mouseup', function(e) { forwardMpcPointer('PM_MPC_POINTER_UP', e); }, true);
 
     function emitScrollAndSelectionRect() {
       var selectedRect = null;
@@ -3860,6 +4928,24 @@ function getInspectorScript(isActive: boolean) {
         selectedUid: selectedUid,
         selectedRect: selectedRect,
       }, '*');
+      if (scrollSyncEnabled && Date.now() >= ignoreScrollSyncUntil) {
+        var docEl2 = document.documentElement || document.body;
+        if (docEl2) {
+          var maxY2 = docEl2.scrollHeight - window.innerHeight;
+          var maxX2 = docEl2.scrollWidth - window.innerWidth;
+          window.parent.postMessage({
+            type: 'PM_VIEWPORT_SCROLL',
+            ratioY: maxY2 > 0 ? Math.max(0, Math.min(1, (window.scrollY || 0) / maxY2)) : 0,
+            ratioX: maxX2 > 0 ? Math.max(0, Math.min(1, (window.scrollX || 0) / maxX2)) : 0
+          }, '*');
+        }
+      }
+      if (mpcState.active && !mpcState.scrollRaf) {
+        mpcState.scrollRaf = requestAnimationFrame(function() {
+          mpcState.scrollRaf = 0;
+          emitMpcAnchors();
+        });
+      }
     }
 
     // capture: true để bắt cả sự kiện cuộn của container con (overflow: auto), không chỉ window.
@@ -4078,6 +5164,7 @@ function getInspectorScript(isActive: boolean) {
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey && /^(v|h|r|t|c|m|f|i|escape)$/i.test(e.key)) {
         if (e.key === 'Escape' && window.__PM_INSPECT_ACTIVE && multiSelected.length > 0) {
           setMultiSelected([], false, null);
+          lastSelected = null;
         }
         window.parent.postMessage({
           type: 'PM_KEYBOARD_SHORTCUT',
@@ -4109,6 +5196,9 @@ function getInspectorScript(isActive: boolean) {
     }
     reportUrl();
     setTimeout(sendDomTree, 200);
+    try {
+      window.parent.postMessage({ type: 'PM_FRAME_READY', href: window.location.href }, '*');
+    } catch (err) {}
 
     // Bắt điều hướng popstate, hashchange, load
     window.addEventListener('popstate', function() {
@@ -4569,51 +5659,76 @@ async function scanProjectForSource(
 
 ipcMain.handle(
   'inspect:locate-source',
-  async (_e, { projectPath, textSnippet, tagName, className, currentPath, id, selector, domPath }) => {
+  async (e, { projectPath, textSnippet, tagName, className, currentPath, id, selector, domPath }) => {
+    assertTrustedIpcSender(e)
     if (!projectPath) return null
-    return await scanProjectForSource(projectPath, textSnippet, tagName, className, currentPath, id, selector, domPath)
+    const safeProjectPath = await assertOpenedProjectDir(projectPath)
+    return await scanProjectForSource(safeProjectPath, textSnippet, tagName, className, currentPath, id, selector, domPath)
   }
 )
 
 /* ───────────────────────── IPC: Chia sẻ Web (Chỉ xem & Ghi chú) ───────────────────────── */
 
-ipcMain.handle('share:start', async (_e, payload) => {
+ipcMain.handle('share:start', async (e, payload) => {
+  assertTrustedIpcSender(e)
+  if (payload?.projectPath) {
+    await assertOpenedProjectDir(payload.projectPath)
+  }
   return await startShareServer(payload || {})
 })
 
-ipcMain.handle('share:stop', async () => {
+ipcMain.handle('share:stop', async (e) => {
+  assertTrustedIpcSender(e)
   return await stopShareServer()
 })
 
-ipcMain.handle('share:start-tunnel', async () => {
+ipcMain.handle('share:start-tunnel', async (e) => {
+  assertTrustedIpcSender(e)
   return await startShareTunnel()
 })
 
-ipcMain.handle('share:sync-comments', async (_e, payload) => {
+ipcMain.handle('share:sync-comments', async (e, payload) => {
+  assertTrustedIpcSender(e)
+  if (payload?.projectPath) {
+    await assertOpenedProjectDir(payload.projectPath)
+  }
   return await syncShareComments(payload || {})
 })
 
 /* ───────────────────────── IPC: Toolbox (Hộp công cụ) ───────────────────────── */
 
-ipcMain.handle('toolbox:mutate', async (_e, payload: ToolboxMutationPayload) => {
+ipcMain.handle('toolbox:mutate', async (e, payload: ToolboxMutationPayload) => {
   try {
-    return await runToolboxMutation(payload)
+    assertTrustedIpcSender(e)
+    const safeProjectPath = await assertOpenedProjectDir(payload?.projectPath)
+    return await runToolboxMutation({ ...payload, projectPath: safeProjectPath })
   } catch (error) {
     return { success: false, error: (error as Error).message }
   }
 })
 
-ipcMain.handle('toolbox:write-file', async (_e, payload: ToolboxWritePayload) => {
+ipcMain.handle('toolbox:write-file', async (e, payload: ToolboxWritePayload) => {
   try {
-    return await writeToolboxFile(payload)
+    assertTrustedIpcSender(e)
+    let safeFullPath: string
+    let safeProjectPath = payload?.projectPath
+    if (safeProjectPath) {
+      safeProjectPath = await assertOpenedProjectDir(safeProjectPath)
+      safeFullPath = await assertPathInsideRoots(payload.fullPath, [safeProjectPath], { allowRoot: false })
+    } else {
+      safeFullPath = await assertPathInOpenedProjects(payload.fullPath, { allowRoot: false })
+    }
+    return await writeToolboxFile({ ...payload, projectPath: safeProjectPath, fullPath: safeFullPath })
   } catch (error) {
     return { success: false, error: (error as Error).message }
   }
 })
 
-ipcMain.handle('toolbox:scan', async (_e, projectPath: string) => {
+ipcMain.handle('toolbox:scan', async (e, projectPath: string) => {
   try {
-    return await scanProjectToolbox(projectPath)
+    assertTrustedIpcSender(e)
+    const safeProjectPath = await assertOpenedProjectDir(projectPath)
+    return await scanProjectToolbox(safeProjectPath)
   } catch (error) {
     return {
       success: false,
@@ -4627,73 +5742,115 @@ ipcMain.handle('toolbox:scan', async (_e, projectPath: string) => {
   }
 })
 
-ipcMain.handle('toolbox:parts-list', async (_e, projectPath?: string) => {
-  return await listCustomParts(app.getPath('userData'), projectPath)
+ipcMain.handle('toolbox:parts-list', async (e, projectPath?: string) => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = projectPath ? await assertOpenedProjectDir(projectPath) : undefined
+  return await listCustomParts(app.getPath('userData'), safeProjectPath)
 })
 
-ipcMain.handle('toolbox:parts-save', async (_e, input: CustomPartInput) => {
-  return await saveCustomPart(app.getPath('userData'), input)
+ipcMain.handle('toolbox:parts-save', async (e, input: CustomPartInput) => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = input?.projectPath ? await assertOpenedProjectDir(input.projectPath) : undefined
+  return await saveCustomPart(app.getPath('userData'), { ...input, projectPath: safeProjectPath })
 })
 
-ipcMain.handle('toolbox:parts-delete', async (_e, id: string, projectPath?: string) => {
-  return await deleteCustomPart(app.getPath('userData'), id, projectPath)
+ipcMain.handle('toolbox:parts-delete', async (e, id: string, projectPath?: string) => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = projectPath ? await assertOpenedProjectDir(projectPath) : undefined
+  return await deleteCustomPart(app.getPath('userData'), id, safeProjectPath)
 })
 
 /* ───────────────────────── IPC: Annotation Pins (D2-15) ───────────────────────── */
 
-ipcMain.handle('annotation:list', async (_e, projectPath: string) => {
-  return await listAnnotations(projectPath)
+ipcMain.handle('annotation:list', async (e, projectPath: string) => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = await assertOpenedProjectDir(projectPath)
+  return await listAnnotations(safeProjectPath)
 })
 
-ipcMain.handle('annotation:add', async (_e, projectPath: string, input: AnnotationInput) => {
-  return await addAnnotation(projectPath, input)
+ipcMain.handle('annotation:add', async (e, projectPath: string, input: AnnotationInput) => {
+  try {
+    assertTrustedIpcSender(e)
+    const safeProjectPath = await assertOpenedProjectDir(projectPath)
+    return await addAnnotation(safeProjectPath, input)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
 })
 
 ipcMain.handle(
   'annotation:update',
   async (
-    _e,
+    e,
     projectPath: string,
     pinId: string,
     changes: Partial<Pick<AnnotationPin, 'content' | 'resolved' | 'color'>>
   ) => {
-    return await updateAnnotation(projectPath, pinId, changes)
+    try {
+      assertTrustedIpcSender(e)
+      const safeProjectPath = await assertOpenedProjectDir(projectPath)
+      return await updateAnnotation(safeProjectPath, pinId, changes)
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
   }
 )
 
-ipcMain.handle('annotation:delete', async (_e, projectPath: string, pinId: string) => {
-  return await deleteAnnotation(projectPath, pinId)
+ipcMain.handle('annotation:delete', async (e, projectPath: string, pinId: string) => {
+  try {
+    assertTrustedIpcSender(e)
+    const safeProjectPath = await assertOpenedProjectDir(projectPath)
+    return await deleteAnnotation(safeProjectPath, pinId)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
 })
 
 /* ───────────────────────── IPC: Prototype Interactions (D2-20) ───────────────────────── */
 
-ipcMain.handle('prototype:list', async (_e, projectPath: string) => {
-  return await listPrototypeInteractions(projectPath)
+ipcMain.handle('prototype:list', async (e, projectPath: string) => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = await assertOpenedProjectDir(projectPath)
+  return await listPrototypeInteractions(safeProjectPath)
 })
 
 ipcMain.handle(
   'prototype:save',
-  async (_e, projectPath: string, interactions: PrototypeInteraction[]) => {
-    return await savePrototypeInteractions(projectPath, interactions)
+  async (e, projectPath: string, interactions: PrototypeInteraction[]) => {
+    try {
+      assertTrustedIpcSender(e)
+      const safeProjectPath = await assertOpenedProjectDir(projectPath)
+      return await savePrototypeInteractions(safeProjectPath, interactions)
+    } catch (error) {
+      return { ok: false, count: 0, error: error instanceof Error ? error.message : String(error) }
+    }
   }
 )
 
 /* ───────────────────────── IPC: Mock API ───────────────────────── */
 
-ipcMain.handle('mock:load', async (_e, projectPath: string) => readMockConfig(projectPath))
+ipcMain.handle('mock:load', async (e, projectPath: string) => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = await assertOpenedProjectDir(projectPath)
+  return readMockConfig(safeProjectPath)
+})
 
-ipcMain.handle('mock:save', async (_e, projectPath: string, config: MockApiConfig) => {
+ipcMain.handle('mock:save', async (e, projectPath: string, config: MockApiConfig) => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = await assertOpenedProjectDir(projectPath)
   const { errors } = normalizeMockConfig(config)
   if (errors.length > 0) return { success: false, errors }
-  await writeMockConfig(projectPath, config)
+  await writeMockConfig(safeProjectPath, config)
   return { success: true }
 })
 
-ipcMain.handle('mock:start', async (_e, projectPath: string, config: MockApiConfig) => {
+ipcMain.handle('mock:start', async (e, projectPath: string, config: MockApiConfig) => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = await assertOpenedProjectDir(projectPath)
   const { config: safe, errors } = normalizeMockConfig(config)
-  if (errors.length > 0) return { ...emptyMockState(), projectPath, error: errors.join(' ') }
-  const state = await mockApi.start(safe, projectPath)
-  if (state.running) await writeMockConfig(projectPath, safe).catch(() => undefined)
+  if (errors.length > 0) return { ...emptyMockState(), projectPath: safeProjectPath, error: errors.join(' ') }
+  const state = await mockApi.start(safe, safeProjectPath)
+  if (state.running) await writeMockConfig(safeProjectPath, safe).catch(() => undefined)
   return state
 })
 
@@ -5290,7 +6447,7 @@ async function detectTailwindVersion(root: string | null): Promise<'v3' | 'v4' |
 ipcMain.handle(
   'inspect:sync-code',
   async (
-    _e,
+    e,
     {
       fullPath,
       oldText,
@@ -5312,7 +6469,13 @@ ipcMain.handle(
     }
   ) => {
     try {
+      assertTrustedIpcSender(e)
       if (!fullPath) return { success: false, error: 'Không có đường dẫn tệp nguồn' }
+      const safeProjectPath = projectPath ? await assertOpenedProjectDir(projectPath) : undefined
+      fullPath = safeProjectPath
+        ? await assertPathInsideRoots(fullPath, [safeProjectPath], { allowRoot: false })
+        : await assertPathInOpenedProjects(fullPath, { allowRoot: false })
+      projectPath = safeProjectPath
       let content = await fs.readFile(fullPath, 'utf8')
       const isJsx = fullPath.endsWith('.tsx') || fullPath.endsWith('.jsx')
       const lines = content.split(/\r?\n/)
@@ -5850,7 +7013,7 @@ function removeNavigation(attrs: string, route: string): string {
 ipcMain.handle(
   'inspect:sync-nav',
   async (
-    _e,
+    e,
     payload: {
       projectPath: string
       currentPath?: string
@@ -5863,12 +7026,14 @@ ipcMain.handle(
     }
   ) => {
     try {
+      assertTrustedIpcSender(e)
       if (!payload?.projectPath || !payload.targetRoute) {
         return { success: false, error: 'Thiếu thông tin dự án hoặc trang đích' }
       }
+      const safeProjectPath = await assertOpenedProjectDir(payload.projectPath)
 
       const loc = await scanProjectForSource(
-        payload.projectPath,
+        safeProjectPath,
         payload.textSnippet,
         payload.tagName,
         payload.className,
@@ -5878,6 +7043,8 @@ ipcMain.handle(
       if (!loc) {
         return { success: false, error: 'Không tìm thấy tệp mã nguồn chứa nút bấm' }
       }
+      const safeFullPath = await assertPathInsideRoots(loc.fullPath, [safeProjectPath], { allowRoot: false })
+      loc.fullPath = safeFullPath
 
       const content = await fs.readFile(loc.fullPath, 'utf8')
       const tags = collectSourceTags(content)
@@ -5973,14 +7140,16 @@ async function findProjectCssDir(rootDir: string): Promise<string> {
   return rootDir
 }
 
-ipcMain.handle('tokens:get', async (_e, projectPath: string): Promise<DesignTokens> => {
-  return readProjectDesignTokens(projectPath)
+ipcMain.handle('tokens:get', async (e, projectPath: string): Promise<DesignTokens> => {
+  assertTrustedIpcSender(e)
+  const safeProjectPath = await assertOpenedProjectDir(projectPath)
+  return readProjectDesignTokens(safeProjectPath)
 })
 
 ipcMain.handle(
   'tokens:save',
   async (
-    _e,
+    e,
     {
       projectPath,
       tokens,
@@ -5993,6 +7162,8 @@ ipcMain.handle(
   ): Promise<{ success: boolean; filePath?: string; tailwindPath?: string; error?: string }> => {
     if (!projectPath) return { success: false, error: 'Chưa có đường dẫn dự án' }
     try {
+      assertTrustedIpcSender(e)
+      projectPath = await assertOpenedProjectDir(projectPath)
       // 1. Lưu metadata trọn vẹn vào .pixelmind/tokens.json
       const metaDir = join(projectPath, '.pixelmind')
       await fs.mkdir(metaDir, { recursive: true })

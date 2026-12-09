@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import type { AnnotationPin } from '../../../shared/annotation'
 import { calculateRelativePosition, filterAnnotations } from '../../../shared/annotation'
+import { requestFromIframe } from '../../lib/iframeBridge'
 
 export interface AnnotationOverlayProps {
   annotations: AnnotationPin[]
@@ -35,21 +36,6 @@ export interface AnnotationOverlayProps {
   containerRef: React.RefObject<HTMLDivElement | null>
   iframeRef?: React.RefObject<HTMLIFrameElement | null>
   stageRef?: React.RefObject<HTMLDivElement | null>
-}
-
-/**
- * Tạo CSS selector duy nhất cho phần tử để tìm lại chính xác khi trang tải lại
- */
-function getUniqueCssSelector(el: HTMLElement): string {
-  if (!el || el.nodeType !== 1) return ''
-  if (el.id) return `#${el.id}`
-  const parent = el.parentElement
-  if (!parent || parent === document.documentElement) return el.tagName.toLowerCase()
-  const siblings = Array.prototype.filter.call(parent.children, (c) => c.tagName === el.tagName)
-  const index = Array.prototype.indexOf.call(siblings, el) + 1
-  const part = `${el.tagName.toLowerCase()}:nth-of-type(${index})`
-  const parentSel = getUniqueCssSelector(parent)
-  return parentSel ? `${parentSel} > ${part}` : part
 }
 
 export const AnnotationOverlay: React.FC<AnnotationOverlayProps> = ({
@@ -113,76 +99,92 @@ export const AnnotationOverlay: React.FC<AnnotationOverlayProps> = ({
     }
   }, [activePinId, activePin?.content])
 
-  // Cập nhật vị trí ghim bám dính theo phần tử trong iframe hoặc độ cuộn trang
+  const pinResolveSeqRef = useRef(0)
+
+  // Cập nhật vị trí ghim bám dính theo phần tử trong iframe qua cầu nối postMessage an toàn
   const updatePinPositions = useCallback(() => {
     const iframe = iframeRef?.current
     const container = containerRef.current
     if (!container) return
 
-    const doc = iframe?.contentDocument || iframe?.contentWindow?.document
-    const win = iframe?.contentWindow
-
     const iframeOffsetLeft = iframe ? iframe.offsetLeft : 0
     const iframeOffsetTop = iframe ? iframe.offsetTop : 0
+    const cWidth = container.clientWidth || container.offsetWidth || 1
+    const cHeight = container.clientHeight || container.offsetHeight || 1
 
-    const vpWidth = win ? win.innerWidth : (iframe ? iframe.offsetWidth : 10000)
-    const vpHeight = win ? win.innerHeight : (iframe ? iframe.offsetHeight : 10000)
-
-    const newPositions: Record<string, { left: number; top: number; isVisible: boolean }> = {}
-
-    for (const pin of visiblePins) {
-      let targetEl: HTMLElement | null = null
-      if (doc && pin.targetUid) {
-        targetEl = doc.querySelector(`[data-pm-uid="${pin.targetUid}"]`) as HTMLElement | null
+    const applyPositions = (
+      rpcRes: {
+        vpWidth: number
+        vpHeight: number
+        scrollX: number
+        scrollY: number
+        pathname?: string
+        positions: Record<string, { left: number; top: number; isVisible: boolean }>
+      } | null,
+    ) => {
+      if (rpcRes?.pathname && rpcRes.pathname !== iframeRoute) {
+        setIframeRoute(rpcRes.pathname)
       }
-      if (!targetEl && doc && pin.targetSelector) {
-        try {
-          targetEl = doc.querySelector(pin.targetSelector) as HTMLElement | null
-        } catch {}
-      }
+      const vpHeight = rpcRes?.vpHeight ?? (iframe ? iframe.offsetHeight : 10000)
+      const scrollX = rpcRes?.scrollX ?? 0
+      const scrollY = rpcRes?.scrollY ?? 0
+      const newPositions: Record<string, { left: number; top: number; isVisible: boolean }> = {}
 
-      if (targetEl) {
-        const r = targetEl.getBoundingClientRect()
-        // Tọa độ tính tương đối với container overlay (container và iframe cùng toạ độ unscaled)
-        const posX = iframeOffsetLeft + r.left + (r.width * (pin.elementOffsetX ?? 50)) / 100
-        const posY = iframeOffsetTop + r.top + (r.height * (pin.elementOffsetY ?? 50)) / 100
-
-        // Kiểm tra xem phần tử có nằm trong khung nhìn hiển thị của iframe không
-        const isVisible =
-          r.bottom > 0 &&
-          r.top < vpHeight &&
-          r.right > 0 &&
-          r.left < vpWidth
-
-        newPositions[pin.id] = {
-          left: posX,
-          top: posY,
-          isVisible,
-        }
-      } else if (win && typeof pin.documentX === 'number' && typeof pin.documentY === 'number') {
-        // Fallback theo tọa độ document trừ đi scroll của iframe
-        const posX = iframeOffsetLeft + (pin.documentX - win.scrollX)
-        const posY = iframeOffsetTop + (pin.documentY - win.scrollY)
-        const isVisible = posY > -40 && posY < vpHeight + 40
-        newPositions[pin.id] = {
-          left: posX,
-          top: posY,
-          isVisible,
-        }
-      } else {
-        // Fallback cho ghim cũ theo % container
-        const cWidth = container.clientWidth || container.offsetWidth || 1
-        const cHeight = container.clientHeight || container.offsetHeight || 1
-        newPositions[pin.id] = {
-          left: (pin.xPercent / 100) * cWidth,
-          top: (pin.yPercent / 100) * cHeight,
-          isVisible: true,
+      for (const pin of visiblePins) {
+        const anchored = rpcRes?.positions?.[pin.id]
+        if (anchored) {
+          newPositions[pin.id] = {
+            left: iframeOffsetLeft + anchored.left,
+            top: iframeOffsetTop + anchored.top,
+            isVisible: anchored.isVisible,
+          }
+        } else if (rpcRes && typeof pin.documentX === 'number' && typeof pin.documentY === 'number') {
+          const posX = iframeOffsetLeft + (pin.documentX - scrollX)
+          const posY = iframeOffsetTop + (pin.documentY - scrollY)
+          const isVisible = posY > -40 && posY < vpHeight + 40
+          newPositions[pin.id] = { left: posX, top: posY, isVisible }
+        } else {
+          newPositions[pin.id] = {
+            left: (pin.xPercent / 100) * cWidth,
+            top: (pin.yPercent / 100) * cHeight,
+            isVisible: true,
+          }
         }
       }
+      setPinPositions(newPositions)
     }
 
-    setPinPositions(newPositions)
-  }, [visiblePins, iframeRef, containerRef])
+    if (!iframe || visiblePins.length === 0) {
+      applyPositions(null)
+      return
+    }
+
+    const seq = ++pinResolveSeqRef.current
+    void requestFromIframe<{
+      vpWidth: number
+      vpHeight: number
+      scrollX: number
+      scrollY: number
+      pathname?: string
+      positions: Record<string, { left: number; top: number; isVisible: boolean }>
+    }>(
+      iframe,
+      'annotationResolvePins',
+      {
+        pins: visiblePins.map((p) => ({
+          id: p.id,
+          targetUid: p.targetUid,
+          targetSelector: p.targetSelector,
+          elementOffsetX: p.elementOffsetX,
+          elementOffsetY: p.elementOffsetY,
+        })),
+      },
+      600,
+    ).then((res) => {
+      if (seq !== pinResolveSeqRef.current) return
+      applyPositions(res)
+    })
+  }, [visiblePins, iframeRef, containerRef, iframeRoute])
 
   // Tính toán vị trí thông minh của popover (tự động tránh vật cản: panel terminal bên dưới, viền khung, inspector bên phải...)
   const updatePopoverPlacement = useCallback(() => {
@@ -312,22 +314,28 @@ export const AnnotationOverlay: React.FC<AnnotationOverlayProps> = ({
     })
   }, [activePin, pinPositions, isEditing, containerRef, stageRef])
 
-  // Lắng nghe scroll & resize của iframe để ghim di chuyển theo phần tử mượt mà
+  // Lắng nghe scroll & chuyển trang từ iframe qua postMessage để ghim bám sát phần tử
   useEffect(() => {
     updatePinPositions()
     updatePopoverPlacement()
-
-    const iframe = iframeRef?.current
-    const win = iframe?.contentWindow
 
     const handleScrollOrResize = () => {
       updatePinPositions()
       updatePopoverPlacement()
     }
 
-    if (win) {
-      win.addEventListener('scroll', handleScrollOrResize, { passive: true })
-      win.addEventListener('resize', handleScrollOrResize, { passive: true })
+    const handleMessage = (e: MessageEvent) => {
+      const iframeWin = iframeRef?.current?.contentWindow
+      if (iframeWin && e.source !== iframeWin) return
+      if (e.data?.type === 'PM_LOCATION_CHANGE') {
+        const curPath = e.data.payload?.pathname
+        if (typeof curPath === 'string' && curPath && curPath !== iframeRoute) {
+          setIframeRoute(curPath)
+        }
+        handleScrollOrResize()
+      } else if (e.data?.type === 'PM_SCROLL' || e.data?.type === 'PM_FRAME_READY') {
+        handleScrollOrResize()
+      }
     }
 
     const container = containerRef.current
@@ -336,26 +344,18 @@ export const AnnotationOverlay: React.FC<AnnotationOverlayProps> = ({
     }
 
     window.addEventListener('resize', handleScrollOrResize, { passive: true })
+    window.addEventListener('message', handleMessage)
 
-    // Interval theo dõi chuyển trang, layout shift hoặc animation
+    // Interval nhẹ để bắt layout shift hoặc animation trong iframe
     const interval = setInterval(() => {
-      try {
-        const curPath = iframeRef?.current?.contentWindow?.location?.pathname
-        if (curPath && curPath !== iframeRoute) {
-          setIframeRoute(curPath)
-        }
-      } catch {}
       updatePinPositions()
       updatePopoverPlacement()
-    }, 150)
+    }, 350)
 
     return () => {
       clearInterval(interval)
       window.removeEventListener('resize', handleScrollOrResize)
-      if (win) {
-        win.removeEventListener('scroll', handleScrollOrResize)
-        win.removeEventListener('resize', handleScrollOrResize)
-      }
+      window.removeEventListener('message', handleMessage)
       if (container) {
         container.removeEventListener('scroll', handleScrollOrResize)
       }
@@ -371,7 +371,7 @@ export const AnnotationOverlay: React.FC<AnnotationOverlayProps> = ({
   }, [activePinId, isEditing, updatePopoverPlacement])
 
   // Xử lý click tạo ghim mới khi đang bật chế độ Annotate
-  const handleOverlayClick = (e: React.MouseEvent) => {
+  const handleOverlayClick = async (e: React.MouseEvent) => {
     if (!isAnnotateMode) return
 
     // Bỏ qua nếu click vào chính popover hoặc marker
@@ -384,7 +384,7 @@ export const AnnotationOverlay: React.FC<AnnotationOverlayProps> = ({
     const rect = containerRef.current.getBoundingClientRect()
     const coords = calculateRelativePosition(e.clientX, e.clientY, rect)
 
-    // Xác định phần tử thật trong iframe (để ghim dính chặt vào phần tử)
+    // Xác định phần tử thật trong iframe qua RPC (an toàn cross-origin)
     let targetUid: string | undefined
     let targetSelector: string | undefined
     let elementOffsetX: number | undefined
@@ -396,45 +396,29 @@ export const AnnotationOverlay: React.FC<AnnotationOverlayProps> = ({
     const iframe = iframeRef?.current
     if (iframe) {
       const iframeRect = iframe.getBoundingClientRect()
-      // Tỷ lệ scale của Canvas zoom (màn hình vs nội bộ iframe)
       const scaleX = iframeRect.width > 0 && iframe.offsetWidth > 0 ? iframe.offsetWidth / iframeRect.width : 1
       const scaleY = iframeRect.height > 0 && iframe.offsetHeight > 0 ? iframe.offsetHeight / iframeRect.height : 1
-
-      // Chuyển tọa độ click chuột thành tọa độ viewport nội bộ của iframe (đã triệt tiêu hệ số Canvas zoom)
       const iframeX = (e.clientX - iframeRect.left) * scaleX
       const iframeY = (e.clientY - iframeRect.top) * scaleY
 
-      const doc = iframe.contentDocument || iframe.contentWindow?.document
-      const win = iframe.contentWindow
+      const hit = await requestFromIframe<{
+        pathname?: string
+        scrollX?: number
+        scrollY?: number
+        targetUid?: string
+        targetSelector?: string
+        elementOffsetX?: number
+        elementOffsetY?: number
+      }>(iframe, 'annotationHitTest', { x: iframeX, y: iframeY }, 800)
 
-      if (win && win.location && win.location.pathname) {
-        pinRoute = win.location.pathname
-      }
-
-      if (doc) {
-        const clickedEl = doc.elementFromPoint(iframeX, iframeY) as HTMLElement | null
-        if (clickedEl && clickedEl !== doc.body && clickedEl !== doc.documentElement) {
-          let uid = clickedEl.getAttribute('data-pm-uid')
-          if (!uid) {
-            uid = 'pm_' + Math.random().toString(36).slice(2, 9)
-            clickedEl.setAttribute('data-pm-uid', uid)
-          }
-          targetUid = uid
-          targetSelector = getUniqueCssSelector(clickedEl)
-
-          const elRect = clickedEl.getBoundingClientRect()
-          if (elRect.width > 0 && elRect.height > 0) {
-            elementOffsetX =
-              Math.round((Math.max(0, Math.min(elRect.width, iframeX - elRect.left)) / elRect.width) * 1000) / 10
-            elementOffsetY =
-              Math.round((Math.max(0, Math.min(elRect.height, iframeY - elRect.top)) / elRect.height) * 1000) / 10
-          }
-        }
-
-        if (win) {
-          documentX = Math.round(iframeX + win.scrollX)
-          documentY = Math.round(iframeY + win.scrollY)
-        }
+      if (hit) {
+        if (hit.pathname) pinRoute = hit.pathname
+        targetUid = hit.targetUid
+        targetSelector = hit.targetSelector
+        elementOffsetX = hit.elementOffsetX
+        elementOffsetY = hit.elementOffsetY
+        documentX = Math.round(iframeX + (hit.scrollX || 0))
+        documentY = Math.round(iframeY + (hit.scrollY || 0))
       }
     }
 

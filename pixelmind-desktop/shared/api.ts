@@ -320,6 +320,9 @@ export interface PixelMindApi {
       oldLine?: string
       newLine?: string
     }>
+    onFrameLoadError?(
+      cb: (event: { url: string; errorCode: number; errorDescription: string }) => void,
+    ): () => void
   }
   share: {
     start(payload: {
