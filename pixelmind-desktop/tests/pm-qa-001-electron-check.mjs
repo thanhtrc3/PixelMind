@@ -1,0 +1,375 @@
+/* Kiểm thử thật trên Electron: PM-QA-001 (bảo mật IPC/iframe) + hồi quy tương tác Canvas qua iframeBridge.
+   Yêu cầu: chạy `npm run build` trước để có out/main + out/renderer mới nhất.
+   Chạy: node tests/pm-qa-001-electron-check.mjs  (hoặc npm run test:e2e)
+   Dùng userData + dự án tạm, không đụng dữ liệu thật của người dùng. */
+import { _electron as electron } from 'playwright'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, writeFileSync, symlinkSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+setTimeout(() => { console.log('WATCHDOG TIMEOUT'); process.exit(1) }, 240000).unref()
+
+const log = (...a) => console.log(...a)
+const results = []
+const check = async (name, fn) => {
+  try {
+    const detail = await fn()
+    results.push({ name, ok: true })
+    console.log(`  PASS  ${name}${detail ? ` — ${detail}` : ''}`)
+  } catch (err) {
+    results.push({ name, ok: false })
+    console.log(`  FAIL  ${name} — ${err.message}`)
+  }
+}
+const assert = (cond, msg) => { if (!cond) throw new Error(msg) }
+
+const userData = mkdtempSync(join(tmpdir(), 'pm-userdata-'))
+const proj = mkdtempSync(join(tmpdir(), 'pm-proj-'))
+writeFileSync(join(proj, 'index.html'), `<!doctype html><html><head><style>
+body{margin:0;font-family:sans-serif;background:#f6f7fb}
+#a{width:120px;height:60px;background:#3b82f6;color:#fff;margin:20px}
+#b{width:160px;height:60px;background:#22c55e;margin:20px}
+#c{width:100px;height:100px;background:#ef4444;margin:20px}
+</style></head><body>
+<div id="a">Alpha</div><div id="b">Beta</div><div id="c">Gamma</div>
+<button id="btn">Go</button>
+<div style="height:2400px"></div>
+</body></html>`)
+
+const app = await electron.launch({ args: ['tests/qa-main.cjs'], env: { ...process.env, PM_TEST_USER_DATA: userData } })
+const win = await app.firstWindow()
+const frameOf = () => win.frames().find((fr) => /^http:\/\/localhost:\d+\/?$/.test(fr.url()) && fr !== win.mainFrame())
+const shot = (name) => win.screenshot({ path: `tests/evidence/${name}.png` })
+const waitFor = async (fn, timeout = 5000, step = 100) => {
+  const end = Date.now() + timeout
+  for (;;) {
+    const v = await fn()
+    if (v) return v
+    if (Date.now() > end) return v
+    await win.waitForTimeout(step)
+  }
+}
+
+log('\n== Chuẩn bị: dự án tĩnh tạm, mở màn hình làm việc ==')
+await win.waitForTimeout(1200)
+const projId = await win.evaluate(async (dir) => {
+  const p = await window.pixelmind.projects.add(dir)
+  await window.pixelmind.projects.open(p.id)
+  return p.id
+}, proj)
+await win.evaluate(() => location.reload())
+await win.waitForTimeout(2500)
+await win.locator('button[title^="Màn hình làm việc"]').first().click({ timeout: 5000 })
+await win.waitForTimeout(800)
+const runState = await win.evaluate((id) => window.pixelmind.run.start(id, 'static'), projId)
+assert(runState.status === 'running', 'server không chạy')
+const f = await waitFor(() => frameOf(), 8000)
+assert(f, 'không thấy iframe xem trước')
+await f.waitForLoadState('domcontentloaded').catch(() => {})
+await win.waitForTimeout(800)
+log('   preview:', f.url())
+
+log('\n== Phần 1: bảo mật PM-QA-001 ==')
+await check('S1 fs.read ngoài dự án bị chặn', async () => {
+  const msg = await win.evaluate(async () => {
+    try { await window.pixelmind.fs.read('C:\\\\Windows\\\\win.ini'); return 'KHÔNG BỊ CHẶN' }
+    catch (e) { return String(e.message) }
+  })
+  assert(/ngoài dự án/i.test(msg), `thông điệp: ${msg}`)
+  return msg
+})
+
+await check('S2 path traversal ../../Windows bị chặn', async () => {
+  const msg = await win.evaluate(async (p) => {
+    try { await window.pixelmind.fs.read(p + '\\\\..\\\\..\\\\Windows\\\\win.ini'); return 'KHÔNG BỊ CHẶN' }
+    catch (e) { return String(e.message) }
+  }, proj)
+  assert(/ngoài dự án|không hợp lệ/i.test(msg), `thông điệp: ${msg}`)
+  return msg
+})
+
+await check('S3 junction trỏ ra C:\\Windows bị chặn', async () => {
+  const link = join(proj, 'escape-link')
+  if (!existsSync(link)) symlinkSync('C:\\\\Windows', link, 'junction')
+  const msg = await win.evaluate(async (target) => {
+    try { await window.pixelmind.fs.read(target); return 'KHÔNG BỊ CHẶN' }
+    catch (e) { return String(e.message) }
+  }, join(link, 'win.ini'))
+  assert(/ngoài dự án/i.test(msg), `thông điệp: ${msg}`)
+  return msg
+})
+
+await check('S4 NTFS ADS (file.txt:evil) bị chặn', async () => {
+  const msg = await win.evaluate(async (target) => {
+    try { await window.pixelmind.fs.write(target, 'x'); return 'KHÔNG BỊ CHẶN' }
+    catch (e) { return String(e.message) }
+  }, join(proj, 'ads.txt:evil'))
+  assert(/không hợp lệ/i.test(msg), `thông điệp: ${msg}`)
+  return msg
+})
+
+await check('S5 mở tệp thực thi .bat qua fs.open bị chặn', async () => {
+  const res = await win.evaluate(async (target) => {
+    await window.pixelmind.fs.createFile(target, 'echo evil')
+    return window.pixelmind.fs.openPath(target)
+  }, join(proj, 'evil.bat'))
+  assert(/không cho phép mở trực tiếp tệp thực thi/i.test(String(res)), `kết quả: ${res}`)
+  return String(res)
+})
+
+await check('S6 ngoại lệ store:path vẫn đọc được', async () => {
+  const ok = await win.evaluate(async () => {
+    const p = await window.pixelmind.store.path()
+    return window.pixelmind.fs.exists(p)
+  })
+  assert(ok === true, 'không đọc được store.json')
+  return 'fs.exists(store.json) = true'
+})
+
+await check('S7 iframe xem trước không đọc được window.top.pixelmind', async () => {
+  const fr = frameOf()
+  const res = await fr.evaluate(() => {
+    try { return { le: typeof window.top.pixelmind } }
+    catch (e) { return { blocked: e.name } }
+  })
+  assert(res.blocked === 'SecurityError', `kết quả: ${JSON.stringify(res)}`)
+  return 'SecurityError'
+})
+
+await check('S8 iframe xem trước không có window.pixelmind', async () => {
+  const t = await frameOf().evaluate(() => typeof window.pixelmind)
+  assert(t === 'undefined', `typeof = ${t}`)
+  return 'undefined'
+})
+
+await check('S9 subframe điều hướng file:// bị chặn', async () => {
+  const res = await win.evaluate(async () => {
+    const ifr = document.createElement('iframe')
+    ifr.src = 'file:///C:/Windows/win.ini'
+    document.body.appendChild(ifr)
+    await new Promise((r) => setTimeout(r, 1200))
+    let href = '', text = ''
+    try { href = ifr.contentWindow.location.href } catch (e) { href = 'ERR:' + e.name }
+    try { text = (ifr.contentDocument?.body?.innerText || '').slice(0, 60) } catch (e) { text = 'ERR:' + e.name }
+    ifr.remove()
+    return { href, text }
+  })
+  assert(!/win\.ini/i.test(res.href) && !/\[fonts\]/i.test(res.text), `đã điều hướng: ${JSON.stringify(res)}`)
+  return `href=${res.href}`
+})
+
+await check('S10 popup localhost không kế thừa preload', async () => {
+  const previewUrl = frameOf().url()
+  const popupPromise = app.waitForEvent('window', { timeout: 8000 })
+  await win.evaluate((u) => { window.open(u, '_blank', 'width=800,height=600') }, previewUrl)
+  const popup = await popupPromise
+  await popup.waitForLoadState('domcontentloaded').catch(() => {})
+  await popup.waitForTimeout(500)
+  const apiType = await popup.evaluate(() => typeof window.pixelmind)
+  await popup.close().catch(() => {})
+  assert(apiType === 'undefined', `popup vẫn có window.pixelmind (typeof = ${apiType})`)
+  return 'window.pixelmind = undefined'
+})
+
+log('\n== Phần 2: tương tác Canvas qua cầu postMessage (inspector thật) ==')
+await win.locator('button[title*="chế độ Soi phần tử"]').first().click()
+await win.waitForTimeout(400)
+const f2 = frameOf()
+await f2.locator('#a').click()
+await win.waitForTimeout(1000)
+await check('C1 chọn phần tử hiện đúng thông tin (div#a)', async () => {
+  const body = await win.locator('body').innerText()
+  assert(body.includes('div#a · 120×60'), 'không thấy nhãn div#a · 120×60')
+  return 'div#a · 120×60'
+})
+
+await win.locator('button[title^="Mở cửa sổ Thuộc tính"]').first().click()
+await win.waitForTimeout(600)
+await check('C2 mở cửa sổ Thuộc tính (F4)', async () => {
+  const vis = await win.locator('.pm-propwin').first().isVisible()
+  assert(vis, '.pm-propwin không hiển thị')
+  const txt = await win.locator('.pm-propwin').first().innerText()
+  assert(/background/i.test(txt) && /color/i.test(txt), 'thiếu hàng background/color')
+  return 'có hàng background & color'
+})
+
+await check('C3 đổi màu nền áp dụng thật vào iframe', async () => {
+  const before = await frameOf().evaluate(() => getComputedStyle(document.getElementById('a')).backgroundColor)
+  await win.locator('.pm-propwin input[title="Chọn màu background"]').first().evaluate((el) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+    setter.call(el, '#ff00ff')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const after = await waitFor(async () => {
+    const v = await frameOf().evaluate(() => getComputedStyle(document.getElementById('a')).backgroundColor)
+    return v === 'rgb(255, 0, 255)' ? v : null
+  }, 4000)
+  assert(after === 'rgb(255, 0, 255)', `màu sau khi đổi: ${after} (trước: ${before})`)
+  return `${before} → ${after}`
+})
+
+await check('C4 Shift+Click lần đầu gộp với phần tử đang chọn & toggle bỏ chọn', async () => {
+  // Sau C1–C3, #a đang là lastSelected (multiSelected rỗng).
+  // Shift+Click 1 lần duy nhất lên #b phải gộp ngay thành 2 phần tử (#a + #b).
+  const shiftClick = (elId) =>
+    frameOf().evaluate((id) => {
+      const el = document.getElementById(id)
+      el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }))
+    }, elId)
+
+  await shiftClick('b')
+  await win.waitForTimeout(500)
+  const afterFirst = await frameOf().evaluate(() =>
+    Array.from(document.querySelectorAll('[data-pm-multi]')).map((el) => el.id).sort(),
+  )
+  assert(
+    afterFirst.length === 2 && afterFirst[0] === 'a' && afterFirst[1] === 'b',
+    `Shift+Click lần đầu lên #b kỳ vọng [a,b], thực tế: ${JSON.stringify(afterFirst)}`,
+  )
+
+  // Shift+Click lại #b để bỏ chọn #b (còn lại #a), rồi Shift+Click lại #b để gộp lại 2 phần tử cho C5
+  await shiftClick('b')
+  await win.waitForTimeout(300)
+  const afterToggleOff = await frameOf().evaluate(() =>
+    Array.from(document.querySelectorAll('[data-pm-multi]')).map((el) => el.id),
+  )
+  assert(
+    afterToggleOff.length === 1 && afterToggleOff[0] === 'a',
+    `Shift+Click bỏ chọn #b kỳ vọng [a], thực tế: ${JSON.stringify(afterToggleOff)}`,
+  )
+
+  await shiftClick('b')
+  await win.waitForTimeout(700)
+  const marked = await frameOf().evaluate(() => document.querySelectorAll('[data-pm-multi]').length)
+  const propText = await win.locator('.pm-propwin').first().innerText().catch(() => '')
+  assert(marked >= 2 || /\+1|2 phần tử/.test(propText), `data-pm-multi=${marked}; propwin="${propText.slice(0, 120)}"`)
+  return `Shift+Click lần đầu → [a,b], toggle → [a] → [a,b] (data-pm-multi=${marked})`
+})
+
+await check('C5 Căn giữa ngang đưa 2 phần tử về cùng tâm', async () => {
+  const rects = () => frameOf().evaluate(() => ['a', 'b'].map((id) => {
+    const r = document.getElementById(id).getBoundingClientRect()
+    return r.left + r.width / 2
+  }))
+  const before = await rects()
+  await win.locator('.pm-propwin__tab', { hasText: 'Thẻ' }).first().click()
+  await win.waitForTimeout(400)
+  await win.locator('button[title="Căn giữa ngang các phần tử"]').first().click()
+  await win.waitForTimeout(1200)
+  const after = await rects()
+  const gapBefore = Math.abs(before[0] - before[1])
+  const gapAfter = Math.abs(after[0] - after[1])
+  assert(gapAfter < 3 && gapAfter < gapBefore, `lệch tâm trước ${gapBefore.toFixed(1)}px, sau ${gapAfter.toFixed(1)}px`)
+  return `lệch tâm ${gapBefore.toFixed(1)}px → ${gapAfter.toFixed(1)}px`
+})
+
+await check('C5b Marquee rỗng xoá lastSelected nên Shift+Click sau đó không kéo phần tử cũ vào', async () => {
+  const result = await frameOf().evaluate(() => {
+    const c = document.getElementById('c')
+    c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX: 420, clientY: 25 }))
+    document.body.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, button: 0, clientX: 490, clientY: 75 }))
+    document.body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, clientX: 490, clientY: 75 }))
+    // Tiêu cờ suppressClickOnce sau khi kết thúc marquee
+    document.body.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    const a = document.getElementById('a')
+    a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }))
+    return Array.from(document.querySelectorAll('[data-pm-multi]')).map((el) => el.id).sort()
+  })
+  assert(result.length === 1 && result[0] === 'a', `kỳ vọng ["a"], thực tế: ${JSON.stringify(result)}`)
+  return `marquee rỗng → Shift+Click #a → ${JSON.stringify(result)}`
+})
+
+await win.locator('button[title^="Đóng cửa sổ Thuộc tính"]').first().click({ force: true }).catch(() => {})
+await win.waitForTimeout(400)
+
+await shot('qa-canvas-select-align')
+
+await check('C6 AI Theme: chọn theme đổi CSS iframe, đóng thì hoàn nguyên', async () => {
+  const themeBtn = win.locator('button.pm-ai-ft-btn[title="Sinh theme và nội dung mẫu"]').first()
+  await themeBtn.evaluate((el) => el.click())
+  await win.waitForTimeout(800)
+  assert(await win.locator('.pm-ai-theme').first().isVisible(), 'không mở dialog AI Theme')
+  const cards = win.locator('.pm-ai-theme__grid button')
+  assert((await cards.count()) >= 2, 'không có danh sách theme')
+  await cards.nth(1).click()
+  const injected = await waitFor(() => frameOf().evaluate(() => {
+    const el = document.getElementById('pm-canvas-project-theme')
+    return el ? el.textContent.slice(0, 120) : null
+  }), 4000)
+  assert(injected && injected.includes('--accent'), `không thấy style xem trước: ${injected}`)
+  const closeBtn = win.locator('.pm-modal__ft button').filter({ hasText: 'Đóng' }).first()
+  if (await closeBtn.isVisible().catch(() => false)) await closeBtn.click()
+  else await win.keyboard.press('Escape')
+  const cleared = await waitFor(() => frameOf().evaluate(() => !document.getElementById('pm-canvas-project-theme')), 4000)
+  assert(cleared, 'style xem trước không bị xoá sau khi đóng')
+  return 'đã tiêm & đã xoá style xem trước'
+})
+
+await check('C7 MultiViewport: cuộn 1 khung, khung khác cuộn theo', async () => {
+  await win.waitForTimeout(600)
+  await win.locator('button[title^="Song song"]').first().click()
+  await win.waitForTimeout(2500)
+  const frames = win.frames().filter((fr) => /localhost:\d+/.test(fr.url()))
+  assert(frames.length >= 2, `chỉ có ${frames.length} khung xem trước`)
+  await frames[0].evaluate(() => window.scrollTo(0, 500))
+  const synced = await waitFor(async () => {
+    const y = await frames[1].evaluate(() => window.scrollY)
+    return y > 100 ? y : null
+  }, 5000)
+  assert(synced, `khung thứ 2 scrollY = ${await frames[1].evaluate(() => window.scrollY)}`)
+  return `${frames.length} khung, khung 2 scrollY=${synced}`
+})
+
+await shot('qa-multiviewport')
+
+await check('C8 Terminal PTY mở trong dự án và chạy lệnh', async () => {
+  const out = await win.evaluate(async (dir) => {
+    window.__qaTermOut = ''
+    const off = window.pixelmind.terminal.onData((ev) => { window.__qaTermOut += ev.data })
+    const s = await window.pixelmind.terminal.create({ cwd: dir, cols: 80, rows: 20, title: 'QA' })
+    await window.pixelmind.terminal.write(s.id, 'echo qa-ok\r')
+    await new Promise((r) => setTimeout(r, 2500))
+    await window.pixelmind.terminal.kill(s.id)
+    off()
+    return window.__qaTermOut
+  }, proj)
+  assert(out.includes('qa-ok'), `output: ${out.slice(-200)}`)
+  return 'PTY chạy "echo qa-ok" trong dự án'
+})
+
+await check('C9 terminal:create cwd ngoài dự án bị chặn', async () => {
+  const msg = await win.evaluate(async () => {
+    try { await window.pixelmind.terminal.create({ cwd: 'C:\\\\Windows', cols: 80, rows: 20 }); return 'KHÔNG BỊ CHẶN' }
+    catch (e) { return String(e.message) }
+  })
+  assert(/ngoài dự án/i.test(msg), `thông điệp: ${msg}`)
+  return msg
+})
+
+await check('C10 fs tạo/đổi tên/xoá trong dự án vẫn hoạt động', async () => {
+  const ok = await win.evaluate(async (dir) => {
+    const f1 = dir + '\\\\qa-temp.txt'
+    const f2 = dir + '\\\\qa-temp-renamed.txt'
+    await window.pixelmind.fs.createFile(f1, 'qa')
+    await window.pixelmind.fs.rename(f1, f2)
+    const exists = await window.pixelmind.fs.exists(f2)
+    await window.pixelmind.fs.trash(f2)
+    return { exists, gone: !(await window.pixelmind.fs.exists(f2)) }
+  }, proj)
+  assert(ok.exists && ok.gone, JSON.stringify(ok))
+  return 'tạo → đổi tên → thùng rác OK'
+})
+
+log('\n== Dọn dẹp ==')
+await win.evaluate(() => window.pixelmind.terminal.killAll().catch(() => {})).catch(() => {})
+await win.evaluate(() => window.pixelmind.run.stopAll().catch(() => {})).catch(() => {})
+await win.waitForTimeout(800)
+try { execFileSync('taskkill', ['/PID', String(app.process().pid), '/T', '/F'], { stdio: 'ignore' }) } catch {}
+
+const failed = results.filter((r) => !r.ok)
+log(`\nKẾT QUẢ: ${results.length - failed.length}/${results.length} PASS`)
+if (failed.length) log(`FAIL: ${failed.map((r) => r.name).join(' | ')}`)
+process.exit(failed.length ? 1 : 0)

@@ -12,6 +12,7 @@
     "preview:web": "node scripts/preview-web.mjs",
     "test": "node --experimental-strip-types --test tests/01-projects-pages.test.mjs tests/02-toolbox-parts.test.mjs tests/03-runner-lifecycle.test.mjs tests/04-canvas-design.test.mjs tests/05-capture-pdf-a11y-images.test.mjs tests/06-ai-guardrails-attach.test.mjs tests/07-archive-mockapi-deploy.test.mjs tests/08-auth-cloud-sync.test.mjs tests/09-workspace-ui-state.test.mjs",
     "test:ui": "node tests/ui-visual-check.mjs",
+    "test:e2e": "node tests/pm-qa-001-electron-check.mjs",
     "check:api": "node scripts/check-api-contract.mjs",
     "dist": "electron-vite build && electron-builder --win",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
