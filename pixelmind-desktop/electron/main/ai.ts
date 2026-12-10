@@ -247,11 +247,20 @@ export async function resolveConfig(projectPath?: string): Promise<{
           : 'openai'
 
   let defaults = DEFAULTS[provider]
-  let baseUrl = (
+  let rawBaseUrl = (
     env['PIXELMIND_AI_BASE_URL'] ||
     settings?.aiBaseUrl ||
     defaults.baseUrl
   ).replace(/\/+$/, '')
+  let baseUrl = defaults.baseUrl
+  try {
+    const parsed = new URL(rawBaseUrl)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      baseUrl = rawBaseUrl
+    }
+  } catch {
+    baseUrl = defaults.baseUrl
+  }
   let model = env['PIXELMIND_AI_MODEL'] || settings?.aiModel || defaults.model
 
   const temperature = Number(env['PIXELMIND_AI_TEMPERATURE'] ?? settings?.aiTemperature ?? 0.2)

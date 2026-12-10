@@ -6,6 +6,14 @@
 import type { CloudDoc, CloudRole, CloudSnapshot } from '../../shared/cloud.ts'
 import { isCloudRole } from '../../shared/cloud.ts'
 
+const CLOUD_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+export function isValidCloudEmail(email: unknown): email is string {
+  if (typeof email !== 'string') return false
+  const trimmed = email.trim()
+  return trimmed.length > 3 && trimmed.length <= 254 && CLOUD_EMAIL_RE.test(trimmed)
+}
+
 export interface CloudClientDeps {
   baseUrl: string
   anonKey: string
@@ -23,6 +31,9 @@ export interface CloudClient {
 }
 
 async function readError(res: { status: number; json?: () => Promise<any>; text?: () => Promise<string> }): Promise<string> {
+  if (res.status === 401) {
+    return 'Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.'
+  }
   try {
     if (typeof res.json === 'function') {
       const data = await res.json()
@@ -102,7 +113,7 @@ export function createCloudClient(deps: CloudClientDeps): CloudClient {
       })
 
       if (!res.ok) {
-        if (res.status === 401 || res.status === 403) {
+        if (res.status === 403) {
           throw new Error('Tài khoản của bạn không có quyền ghi vào workspace này (Viewer chỉ được xem).')
         }
         throw new Error(await readError(res))
@@ -148,6 +159,12 @@ export function createCloudClient(deps: CloudClientDeps): CloudClient {
     },
 
     async invite(workspaceId: string, email: string, role: CloudRole): Promise<void> {
+      if (!isValidCloudEmail(email)) {
+        throw new Error('Email thành viên không hợp lệ.')
+      }
+      if (!isCloudRole(role)) {
+        throw new Error('Vai trò thành viên không hợp lệ.')
+      }
       const url = `${baseUrl}/rest/v1/pm_members`
       const headers = getHeaders({
         Prefer: 'resolution=merge-duplicates',
@@ -158,7 +175,7 @@ export function createCloudClient(deps: CloudClientDeps): CloudClient {
         headers,
         body: JSON.stringify({
           workspace_id: workspaceId,
-          email: email.toLowerCase(),
+          email: email.trim().toLowerCase(),
           role,
         }),
       })
@@ -169,10 +186,18 @@ export function createCloudClient(deps: CloudClientDeps): CloudClient {
     },
 
     async setRole(workspaceId: string, email: string, role: CloudRole): Promise<void> {
+      if (!isValidCloudEmail(email)) {
+        throw new Error('Email thành viên không hợp lệ.')
+      }
+      if (!isCloudRole(role)) {
+        throw new Error('Vai trò thành viên không hợp lệ.')
+      }
       const ws = encodeURIComponent(workspaceId)
-      const mail = encodeURIComponent(email.toLowerCase())
+      const mail = encodeURIComponent(email.trim().toLowerCase())
       const url = `${baseUrl}/rest/v1/pm_members?workspace_id=eq.${ws}&email=eq.${mail}`
-      const headers = getHeaders()
+      const headers = getHeaders({
+        Prefer: 'return=representation',
+      })
 
       const res = await deps.fetchImpl(url, {
         method: 'PATCH',
@@ -182,6 +207,11 @@ export function createCloudClient(deps: CloudClientDeps): CloudClient {
 
       if (!res.ok) {
         throw new Error(await readError(res))
+      }
+
+      const updated = (await res.json().catch(() => [])) as unknown
+      if (!Array.isArray(updated) || updated.length === 0) {
+        throw new Error('Không tìm thấy thành viên để cập nhật vai trò hoặc bạn không có quyền.')
       }
     },
   }

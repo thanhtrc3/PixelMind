@@ -53,13 +53,14 @@ let ws = Array.isArray(existing) ? existing[0] : null
 if (ws) {
   console.log(`workspace đã có: ${ws.id} (${ws.name})`)
 } else {
-  const created = await post('/rest/v1/pm_workspaces', { name: 'PixelMind Test', owner_email: sessions.owner.email }, { ...authHeader('owner'), Prefer: 'return=representation' })
-  if (!created.json?.[0]?.id) {
+  const created = await post('/rest/v1/rpc/create_workspace', { p_name: 'PixelMind Test' }, authHeader('owner'))
+  const row = Array.isArray(created.json) ? created.json[0] : created.json
+  if (!row?.id) {
     console.log(`TẠO WORKSPACE THẤT BẠI: ${created.status} ${created.text.slice(0, 200)}`)
     process.exit(1)
   }
-  ws = created.json[0]
-  console.log(`đã tạo workspace: ${ws.id}`)
+  ws = row
+  console.log(`đã tạo workspace qua RPC create_workspace: ${ws.id}`)
 }
 
 // 4. Bảo đảm 3 hàng pm_members

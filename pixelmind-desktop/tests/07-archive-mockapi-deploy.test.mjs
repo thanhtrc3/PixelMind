@@ -19,6 +19,7 @@ import {
 import { matchMockRoute, normalizeMockConfig, normalizeMockPath } from '../shared/mockApi.ts'
 import { MockApiServer, readMockConfig, writeMockConfig } from '../electron/main/mockApi.ts'
 import { deployErrorMessage, idleDeployState, parseDeployUrl, redactSecrets } from '../shared/deploy.ts'
+import * as deployShared from '../shared/deploy.ts'
 import { runDeployCommand } from '../electron/main/deploy.ts'
 import { createSecretStore } from '../electron/main/secretStore.ts'
 
@@ -192,6 +193,49 @@ describe('07. Bảo mật nén/giải nén ZIP, Mock API Server & Deploy Runner 
       assert.equal(await store.load(), 'my-token-xyz')
       await store.save(null)
       assert.equal(await store.load(), null)
+
+      // PM-QA-005: sanitizeDeployTokenEnv chỉ nhận tên biến môi trường hợp lệ
+      assert.equal(typeof deployShared.sanitizeDeployTokenEnv, 'function')
+      assert.equal(deployShared.sanitizeDeployTokenEnv('MY_CUSTOM_TOKEN', 'vercel'), 'MY_CUSTOM_TOKEN')
+      assert.equal(deployShared.sanitizeDeployTokenEnv('BAD=NAME', 'vercel'), 'VERCEL_TOKEN')
+      assert.equal(deployShared.sanitizeDeployTokenEnv('', 'netlify'), 'NETLIFY_AUTH_TOKEN')
+
+      // PM-QA-024: SecretStore.available không trả true lạc quan trước khi isAsyncEncryptionAvailable hoàn tất
+      const unavailStore = createSecretStore(join(dir, 'unavail.json'), {
+        isAsyncEncryptionAvailable: async () => false,
+      })
+      assert.equal(unavailStore.available, false, 'không được trả true lạc quan trước khi async check xong')
+      assert.equal(await unavailStore.isAvailable(), false)
+
+      // PM-QA-024: lỗi đọc tạm thời (không phải JSON hỏng) không được unlink tệp bí mật, còn JSON hỏng mới dọn
+      const corruptFile = join(dir, 'corrupt-secret.json')
+      await fs.writeFile(corruptFile, '{not-valid-json', 'utf8')
+      const corruptStore = createSecretStore(corruptFile, {
+        isEncryptionAvailable: () => true,
+        encryptString: (v) => Buffer.from(v),
+        decryptString: (b) => b.toString('utf8'),
+      })
+      assert.equal(await corruptStore.load(), null)
+      await assert.rejects(() => fs.access(corruptFile), 'file JSON hỏng phải được dọn dẹp')
+
+      // Khi file hợp lệ nhưng gặp lỗi tạm thời (EBUSY/keychain locked) tuyệt đối không được xoá file bí mật
+      const validSecretFile = join(dir, 'valid-secret.json')
+      let failOnce = true
+      const resilientStore = createSecretStore(validSecretFile, {
+        isEncryptionAvailable: () => true,
+        encryptString: (v) => Buffer.from(`enc:${v}`, 'utf8'),
+        decryptString: (b) => {
+          if (failOnce) {
+            failOnce = false
+            throw Object.assign(new Error('Keychain locked'), { code: 'EBUSY' })
+          }
+          return b.toString('utf8').replace(/^enc:/, '')
+        },
+      })
+      await resilientStore.save('keep-me-safe')
+      assert.equal(await resilientStore.load(), null, 'lần đọc gặp lỗi tạm thời trả null')
+      await fs.access(validSecretFile) // tệp hợp lệ vẫn còn nguyên trên đĩa
+      assert.equal(await resilientStore.load(), 'keep-me-safe', 'lần đọc sau khi hết lỗi vẫn giải mã được secret')
     })
   })
 })

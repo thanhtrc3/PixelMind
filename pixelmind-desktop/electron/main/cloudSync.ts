@@ -28,6 +28,14 @@ export function hashPayload(value: unknown): string {
   return createHash('sha256').update(stableStringify(value)).digest('hex')
 }
 
+export function cloudSyncStateKey(workspaceId: string, doc: CloudDoc, projectPath?: string): string {
+  const ws = workspaceId.trim()
+  if (doc === 'settings') return `ws:${ws}:settings`
+  const rawProj = (projectPath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  const normProj = process.platform === 'win32' ? rawProj.toLowerCase() : rawProj
+  return `ws:${ws}:proj:${normProj}:designTokens`
+}
+
 export type MergeAction = 'push' | 'pull' | 'noop' | 'conflict'
 
 export function decideMerge(input: {
@@ -123,8 +131,13 @@ export async function syncDocs(
       }
     } catch (err) {
       report.ok = false
-      report.error = (err as Error).message || String(err)
-      return report
+      if (!report.error) {
+        report.error = (err as Error).message || String(err)
+      }
+      // Nếu lỗi xảy ra lúc push (vd. Viewer không có quyền ghi settings), vẫn tiếp tục kéo các doc chỉ-đọc còn lại
+      if (action !== 'push') {
+        return report
+      }
     }
   }
 

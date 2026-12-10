@@ -10,10 +10,34 @@ create table if not exists public.pm_workspaces (
 
 create table if not exists public.pm_members (
   workspace_id uuid not null references public.pm_workspaces(id) on delete cascade,
-  email text not null check (email = lower(email)),
+  email text not null constraint pm_members_email_valid_chk check (
+    email = lower(email)
+    and char_length(email) > 3
+    and position('@' in email) > 1
+    and email !~ '\s'
+  ),
   role text not null check (role in ('owner','editor','viewer')),
   primary key (workspace_id, email)
 );
+
+-- Áp dụng ràng buộc email hợp lệ ngay cả khi bảng pm_members đã tồn tại trên DB cũ
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'pm_members_email_valid_chk'
+      and conrelid = 'public.pm_members'::regclass
+  ) then
+    alter table public.pm_members
+      add constraint pm_members_email_valid_chk check (
+        email = lower(email)
+        and char_length(email) > 3
+        and position('@' in email) > 1
+        and email !~ '\s'
+      );
+  end if;
+end;
+$$;
 
 create table if not exists public.pm_snapshots (
   workspace_id uuid not null references public.pm_workspaces(id) on delete cascade,
@@ -32,9 +56,89 @@ as $$
   select m.role
   from public.pm_members m
   where m.workspace_id = p_workspace
-    and m.email = lower(coalesce(auth.jwt() ->> 'email', ''))
+    and nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '') is not null
+    and m.email = lower(trim(auth.jwt() ->> 'email'))
   limit 1
 $$;
+
+-- Tạo workspace và tự thêm Owner nguyên tử (tránh lỗi bootstrap RLS giữa pm_workspaces và pm_members)
+create or replace function public.create_workspace(p_name text)
+returns public.pm_workspaces
+language plpgsql security definer set search_path = public
+as $$
+declare
+  v_email text := nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '');
+  v_name text := nullif(trim(coalesce(p_name, '')), '');
+  v_ws public.pm_workspaces;
+begin
+  if v_email is null or char_length(v_email) <= 3 or position('@' in v_email) <= 1 then
+    raise exception 'Authenticated email is required';
+  end if;
+  if v_name is null then
+    raise exception 'Workspace name is required';
+  end if;
+
+  insert into public.pm_workspaces (name, owner_email)
+  values (v_name, v_email)
+  returning * into v_ws;
+
+  insert into public.pm_members (workspace_id, email, role)
+  values (v_ws.id, v_email, 'owner');
+
+  return v_ws;
+end;
+$$;
+
+revoke all on function public.create_workspace(text) from public;
+grant execute on function public.create_workspace(text) to authenticated;
+
+-- Chặn xoá hoặc hạ quyền Owner cuối cùng của workspace (khoá row workspace bằng FOR UPDATE để chống race, vẫn cho phép cascade khi xoá workspace)
+create or replace function public.pm_guard_last_owner()
+returns trigger
+language plpgsql security definer set search_path = public
+as $$
+begin
+  if old.role = 'owner' and (tg_op = 'DELETE' or new.role <> 'owner') then
+    perform 1 from public.pm_workspaces w where w.id = old.workspace_id for update;
+    if not found then
+      return case when tg_op = 'DELETE' then old else new end;
+    end if;
+
+    if not exists (
+      select 1 from public.pm_members m
+      where m.workspace_id = old.workspace_id
+        and m.role = 'owner'
+        and m.email <> old.email
+    ) then
+      raise exception 'Cannot remove or demote the last workspace owner';
+    end if;
+  end if;
+
+  return case when tg_op = 'DELETE' then old else new end;
+end;
+$$;
+
+drop trigger if exists trg_pm_guard_last_owner on public.pm_members;
+create trigger trg_pm_guard_last_owner
+  before update or delete on public.pm_members
+  for each row execute function public.pm_guard_last_owner();
+
+-- Ép server tự đóng dấu updated_at và updated_by trên mọi ghi đè snapshot
+create or replace function public.pm_snapshots_stamp()
+returns trigger
+language plpgsql set search_path = public
+as $$
+begin
+  new.updated_at := now();
+  new.updated_by := auth.uid();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_pm_snapshots_stamp on public.pm_snapshots;
+create trigger trg_pm_snapshots_stamp
+  before insert or update on public.pm_snapshots
+  for each row execute function public.pm_snapshots_stamp();
 
 alter table public.pm_workspaces enable row level security;
 alter table public.pm_members enable row level security;
@@ -46,7 +150,10 @@ create policy pm_ws_select on public.pm_workspaces
 
 drop policy if exists pm_ws_insert on public.pm_workspaces;
 create policy pm_ws_insert on public.pm_workspaces
-  for insert with check (lower(owner_email) = lower(auth.jwt() ->> 'email'));
+  for insert with check (
+    nullif(lower(trim(coalesce(auth.jwt() ->> 'email', ''))), '') is not null
+    and lower(owner_email) = lower(trim(auth.jwt() ->> 'email'))
+  );
 
 drop policy if exists pm_mem_select on public.pm_members;
 create policy pm_mem_select on public.pm_members
@@ -54,18 +161,7 @@ create policy pm_mem_select on public.pm_members
 
 drop policy if exists pm_mem_insert on public.pm_members;
 create policy pm_mem_insert on public.pm_members
-  for insert with check (
-    public.pm_role(workspace_id) = 'owner'
-    or (
-      role = 'owner'
-      and email = lower(coalesce(auth.jwt() ->> 'email', ''))
-      and exists (
-        select 1 from public.pm_workspaces w
-        where w.id = pm_members.workspace_id
-          and lower(w.owner_email) = lower(auth.jwt() ->> 'email')
-      )
-    )
-  );
+  for insert with check (public.pm_role(workspace_id) = 'owner');
 
 drop policy if exists pm_mem_update on public.pm_members;
 create policy pm_mem_update on public.pm_members

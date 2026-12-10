@@ -48,6 +48,8 @@ export function createAuthService(deps: AuthDeps): AuthService {
   let currentAccessToken: string | null = null
   let currentRefreshToken: string | null = null
   let tokenExpiresAt: number | null = null
+  let refreshInFlight: Promise<AuthState> | null = null
+  let authEpoch = 0
 
   let currentState: AuthState = deps.config
     ? { status: 'signed-out', user: null, expiresAt: null }
@@ -70,6 +72,8 @@ export function createAuthService(deps: AuthDeps): AuthService {
     },
 
     async signIn(email: string, password: string): Promise<SignInResult> {
+      authEpoch += 1
+      refreshInFlight = null
       if (!deps.config) {
         const error = 'Chưa cấu hình Supabase.'
         currentState = { status: 'unconfigured', user: null, expiresAt: null, error }
@@ -133,83 +137,107 @@ export function createAuthService(deps: AuthDeps): AuthService {
     },
 
     async refresh(): Promise<AuthState> {
+      if (refreshInFlight) return refreshInFlight
       if (!deps.config) {
         currentState = { status: 'unconfigured', user: null, expiresAt: null }
         return { ...currentState }
       }
 
-      const rt = currentRefreshToken || (await deps.session.load())
-      if (!rt) {
-        currentState = { status: 'signed-out', user: null, expiresAt: null }
-        return { ...currentState }
-      }
-
-      const url = `${deps.config.url}/auth/v1/token?grant_type=refresh_token`
-      const headers = {
-        apikey: deps.config.anonKey,
-        'Content-Type': 'application/json',
-      }
-
-      try {
-        const res = await deps.fetchImpl(url, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ refresh_token: rt }),
-        })
-
-        let body: any = null
-        try {
-          body = await res.json()
-        } catch {
-          body = {}
+      const epoch = authEpoch
+      const run = (async (): Promise<AuthState> => {
+        const rt = currentRefreshToken || (await deps.session.load())
+        if (epoch !== authEpoch) return { ...currentState }
+        if (!rt) {
+          currentState = { status: 'signed-out', user: null, expiresAt: null }
+          return { ...currentState }
         }
 
-        if (!res.ok) {
-          // Token hỏng hoặc thu hồi -> xoá session
-          if (res.status === 400 || res.status === 401) {
+        const url = `${deps.config!.url}/auth/v1/token?grant_type=refresh_token`
+        const headers = {
+          apikey: deps.config!.anonKey,
+          'Content-Type': 'application/json',
+        }
+
+        try {
+          const res = await deps.fetchImpl(url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ refresh_token: rt }),
+          })
+
+          let body: any = null
+          try {
+            body = await res.json()
+          } catch {
+            body = {}
+          }
+
+          if (epoch !== authEpoch) return { ...currentState }
+
+          if (!res.ok) {
+            // Token hỏng hoặc thu hồi -> xoá session
+            if (res.status === 400 || res.status === 401) {
+              await deps.session.save(null)
+              currentAccessToken = null
+              currentRefreshToken = null
+              tokenExpiresAt = null
+              currentState = {
+                status: 'signed-out',
+                user: null,
+                expiresAt: null,
+                error: 'Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.',
+              }
+              return { ...currentState }
+            }
+            const error = authErrorMessage(res.status, body)
+            currentState = { status: 'signed-out', user: null, expiresAt: null, error }
+            return { ...currentState }
+          }
+
+          currentAccessToken = body.access_token
+          currentRefreshToken = body.refresh_token || rt
+          const expiresInSec = typeof body.expires_in === 'number' ? body.expires_in : 3600
+          tokenExpiresAt = now() + expiresInSec * 1000
+
+          await deps.session.save(currentRefreshToken)
+          if (epoch !== authEpoch) {
             await deps.session.save(null)
             currentAccessToken = null
             currentRefreshToken = null
             tokenExpiresAt = null
-            currentState = {
-              status: 'signed-out',
-              user: null,
-              expiresAt: null,
-              error: 'Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.',
-            }
             return { ...currentState }
           }
-          const error = authErrorMessage(res.status, body)
-          currentState = { status: 'signed-out', user: null, expiresAt: null, error }
+
+          currentState = {
+            status: 'signed-in',
+            user: {
+              id: body.user?.id || currentState.user?.id || '',
+              email: body.user?.email || currentState.user?.email || '',
+            },
+            expiresAt: tokenExpiresAt,
+          }
+
+          return { ...currentState }
+        } catch {
+          if (epoch !== authEpoch) return { ...currentState }
+          // Lỗi mạng: giữ token cũ, không xoá phiên để lần sau thử lại
+          currentState = {
+            status: 'signed-out',
+            user: null,
+            expiresAt: null,
+            error: 'Không kết nối được Supabase. Kiểm tra mạng rồi thử lại.',
+          }
           return { ...currentState }
         }
+      })()
 
-        currentAccessToken = body.access_token
-        currentRefreshToken = body.refresh_token || rt
-        const expiresInSec = typeof body.expires_in === 'number' ? body.expires_in : 3600
-        tokenExpiresAt = now() + expiresInSec * 1000
-
-        await deps.session.save(currentRefreshToken)
-
-        currentState = {
-          status: 'signed-in',
-          user: {
-            id: body.user?.id || currentState.user?.id || '',
-            email: body.user?.email || currentState.user?.email || '',
-          },
-          expiresAt: tokenExpiresAt,
+      refreshInFlight = run
+      try {
+        return await run
+      } finally {
+        if (refreshInFlight === run) {
+          refreshInFlight = null
         }
-
-        return { ...currentState }
-      } catch {
-        // Lỗi mạng: giữ token cũ, không xoá phiên để lần sau thử lại
-        currentState = {
-          status: 'signed-out',
-          user: null,
-          expiresAt: null,
-          error: 'Không kết nối được Supabase. Kiểm tra mạng rồi thử lại.',
-        }
-        return { ...currentState }
       }
     },
 
@@ -230,11 +258,21 @@ export function createAuthService(deps: AuthDeps): AuthService {
     },
 
     async signOut(): Promise<AuthState> {
-      if (deps.config && currentAccessToken) {
+      authEpoch += 1
+      refreshInFlight = null
+      const tokenToRevoke = currentAccessToken
+      currentAccessToken = null
+      currentRefreshToken = null
+      tokenExpiresAt = null
+      currentState = deps.config
+        ? { status: 'signed-out', user: null, expiresAt: null }
+        : { status: 'unconfigured', user: null, expiresAt: null }
+
+      if (deps.config && tokenToRevoke) {
         const url = `${deps.config.url}/auth/v1/logout`
         const headers = {
           apikey: deps.config.anonKey,
-          Authorization: `Bearer ${currentAccessToken}`,
+          Authorization: `Bearer ${tokenToRevoke}`,
         }
         try {
           await deps.fetchImpl(url, { method: 'POST', headers })
@@ -243,15 +281,7 @@ export function createAuthService(deps: AuthDeps): AuthService {
         }
       }
 
-      currentAccessToken = null
-      currentRefreshToken = null
-      tokenExpiresAt = null
       await deps.session.save(null)
-
-      currentState = deps.config
-        ? { status: 'signed-out', user: null, expiresAt: null }
-        : { status: 'unconfigured', user: null, expiresAt: null }
-
       return { ...currentState }
     },
   }

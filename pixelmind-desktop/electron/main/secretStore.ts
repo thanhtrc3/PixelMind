@@ -68,7 +68,6 @@ export function createSecretStore(file: string, codec: SecretCodec): SecretStore
         void codec.isAsyncEncryptionAvailable().then((v) => {
           cachedAvailable = v
         }).catch(() => {})
-        return true
       }
       try {
         return codec.isEncryptionAvailable?.() ?? false
@@ -86,17 +85,29 @@ export function createSecretStore(file: string, codec: SecretCodec): SecretStore
     async load(): Promise<string | null> {
       const isAvail = await this.isAvailable()
       if (!isAvail) return null
+      let text: string
       try {
-        const text = await fs.readFile(file, 'utf8')
-        const parsed = JSON.parse(text)
-        if (!parsed || parsed.v !== 1 || typeof parsed.data !== 'string') {
-          return null
-        }
+        text = await fs.readFile(file, 'utf8')
+      } catch {
+        // Không xoá file khi gặp lỗi I/O tạm thời (EBUSY/EACCES/ENOENT...)
+        return null
+      }
+      let parsed: any
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        await fs.unlink(file).catch(() => {})
+        return null
+      }
+      if (!parsed || parsed.v !== 1 || typeof parsed.data !== 'string') {
+        await fs.unlink(file).catch(() => {})
+        return null
+      }
+      try {
         const buf = Buffer.from(parsed.data, 'base64')
         return await doDecrypt(codec, buf)
       } catch {
-        // Nếu file hỏng, thử xoá dọn dẹp
-        await fs.unlink(file).catch(() => {})
+        // Không xoá file khi keychain/DPAPI lỗi tạm thời
         return null
       }
     },
@@ -126,12 +137,13 @@ export function createSecretStore(file: string, codec: SecretCodec): SecretStore
       await fs.mkdir(dirname(file), { recursive: true })
       const temp = `${file}.${process.pid}.${Date.now()}.tmp`
       try {
-        await fs.writeFile(temp, content, 'utf8')
+        await fs.writeFile(temp, content, { encoding: 'utf8', mode: 0o600 })
         await fs.rename(temp, file)
       } catch {
-        await fs.writeFile(file, content, 'utf8')
+        await fs.writeFile(file, content, { encoding: 'utf8', mode: 0o600 })
         await fs.unlink(temp).catch(() => {})
       }
+      await fs.chmod(file, 0o600).catch(() => {})
     },
   }
 }

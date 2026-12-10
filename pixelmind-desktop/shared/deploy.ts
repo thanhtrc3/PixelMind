@@ -19,6 +19,14 @@ export interface DeployState {
 
 export const DEPLOY_PROVIDERS: DeployProvider[] = ['vercel', 'netlify', 'custom']
 
+const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/i
+
+export function sanitizeDeployTokenEnv(raw: string | undefined, provider: DeployProvider): string {
+  const trimmed = (raw || '').trim()
+  if (ENV_VAR_NAME_RE.test(trimmed)) return trimmed
+  return provider === 'netlify' ? 'NETLIFY_AUTH_TOKEN' : 'VERCEL_TOKEN'
+}
+
 export function redactSecrets(text: string, secrets: string[]): string {
   if (!text || !Array.isArray(secrets) || secrets.length === 0) return text
   let result = text

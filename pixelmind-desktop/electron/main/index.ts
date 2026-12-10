@@ -151,13 +151,13 @@ import type {
 import type { FileSearchOptions } from '../../shared/api'
 import { createSecretStore } from './secretStore'
 import { runDeployCommand } from './deploy'
-import { idleDeployState, type DeployProvider, type DeployState } from '../../shared/deploy'
+import { idleDeployState, sanitizeDeployTokenEnv, type DeployProvider, type DeployState } from '../../shared/deploy'
 import { parseEnvText, readSupabaseConfig, type SupabaseConfig } from './supabaseConfig'
 import { createAuthService } from './auth'
-import { createCloudClient } from './supabaseCloud'
-import { syncDocs } from './cloudSync'
+import { createCloudClient, isValidCloudEmail } from './supabaseCloud'
+import { cloudSyncStateKey, syncDocs } from './cloudSync'
 import { buildSettingsSnapshot, readSettingsPayload, buildTokensSnapshot, readTokensPayload } from './cloudSnapshots'
-import { canWrite, type CloudDoc, type CloudRole, type CloudSyncReport } from '../../shared/cloud'
+import { canWrite, isCloudRole, type CloudDoc, type CloudRole, type CloudSyncReport } from '../../shared/cloud'
 import {
   assertMainFrameSender,
   assertPathInsideRoots,
@@ -257,30 +257,40 @@ const sendDeploy = () => mainWebContents.send('deploy:state', deployState)
 
 let supabaseConfig: SupabaseConfig | null = null
 let authService: ReturnType<typeof createAuthService> | null = null
+let authInitPromise: Promise<ReturnType<typeof createAuthService>> | null = null
 
 async function initSupabaseAuth() {
   if (authService) return authService
-  const envFile = join(app.getAppPath(), '.env')
-  const envText = await fs.readFile(envFile, 'utf8').catch(() => '')
-  const env = { ...parseEnvText(envText), ...process.env }
-  supabaseConfig = readSupabaseConfig(env)
-  const sessionStore = createSecretStore(join(app.getPath('userData'), 'supabase-session.json'), safeStorage)
-  let memoryRefreshToken: string | null = null
-  authService = createAuthService({
-    config: supabaseConfig,
-    fetchImpl: fetch,
-    session: {
-      load: async () => (sessionStore.available ? sessionStore.load() : memoryRefreshToken),
-      save: async (value) => {
-        memoryRefreshToken = value
-        if (sessionStore.available) await sessionStore.save(value)
+  if (authInitPromise) return authInitPromise
+  authInitPromise = (async () => {
+    const envFile = join(app.getAppPath(), '.env')
+    const envText = await fs.readFile(envFile, 'utf8').catch(() => '')
+    const env = { ...parseEnvText(envText), ...process.env }
+    supabaseConfig = readSupabaseConfig(env)
+    const sessionStore = createSecretStore(join(app.getPath('userData'), 'supabase-session.json'), safeStorage)
+    let memoryRefreshToken: string | null = null
+    const service = createAuthService({
+      config: supabaseConfig,
+      fetchImpl: fetch,
+      session: {
+        load: async () => ((await sessionStore.isAvailable()) ? sessionStore.load() : memoryRefreshToken),
+        save: async (value) => {
+          memoryRefreshToken = value
+          if (await sessionStore.isAvailable()) await sessionStore.save(value)
+        },
       },
-    },
-  })
-  void authService.restore().then((state) => {
-    mainWindow?.webContents.send('auth:state', state)
-  }).catch(() => undefined)
-  return authService
+    })
+    authService = service
+    void service.restore().then((state) => {
+      mainWindow?.webContents.send('auth:state', state)
+    }).catch(() => undefined)
+    return service
+  })()
+  try {
+    return await authInitPromise
+  } finally {
+    if (!authService) authInitPromise = null
+  }
 }
 
 /* ── Chặn thoát khi dev server còn chạy (Settings → confirmQuitRunning) ── */
@@ -5918,9 +5928,7 @@ ipcMain.handle('deploy:start', async (_e, projectId: string) => {
   }
   const store = getDeployStore(provider)
   const token = await store.load()
-  const envName =
-    (settings.deployTokenEnv || '').trim() ||
-    (provider === 'netlify' ? 'NETLIFY_AUTH_TOKEN' : 'VERCEL_TOKEN')
+  const envName = sanitizeDeployTokenEnv(settings.deployTokenEnv, provider)
   const env: Record<string, string> = token ? { [envName]: token } : {}
   const secrets = token ? [token] : []
 
@@ -6015,18 +6023,38 @@ ipcMain.handle('cloud:sync', async (_e, projectPath: string): Promise<CloudSyncR
   const local: Array<{ doc: CloudDoc; payload: unknown }> = [
     { doc: 'settings', payload: buildSettingsSnapshot(store.settings) },
   ]
-  const tokensFile = join(projectPath || '', '.pixelmind', 'tokens.json')
-  try {
-    const rawTokens = JSON.parse(await fs.readFile(tokensFile, 'utf8')) as DesignTokens
-    if (rawTokens && Array.isArray(rawTokens.colors)) {
-      local.push({ doc: 'designTokens', payload: buildTokensSnapshot(rawTokens) })
+  if (projectPath) {
+    const tokensFile = join(projectPath, '.pixelmind', 'tokens.json')
+    try {
+      const rawTokens = JSON.parse(await fs.readFile(tokensFile, 'utf8')) as DesignTokens
+      if (rawTokens && Array.isArray(rawTokens.colors)) {
+        local.push({ doc: 'designTokens', payload: buildTokensSnapshot(rawTokens) })
+      } else {
+        local.push({ doc: 'designTokens', payload: null })
+      }
+    } catch {
+      // Dự án mới chưa có tokens.json: truyền null để vẫn kéo được designTokens từ Cloud
+      local.push({ doc: 'designTokens', payload: null })
     }
-  } catch {
-    /* dự án chưa có tokens: không đồng bộ tài liệu này */
   }
 
   const syncFile = join(app.getPath('userData'), 'cloud-sync.json')
-  const lastSynced = await fs.readFile(syncFile, 'utf8').then((t) => JSON.parse(t)).catch(() => ({}))
+  const syncState = (await fs.readFile(syncFile, 'utf8').then((t) => JSON.parse(t)).catch(() => ({}))) as {
+    scoped?: Record<string, string>
+    docs?: Record<string, string>
+  }
+  const scopedMap: Record<string, string> = { ...(syncState.scoped ?? {}) }
+  const settingsKey = cloudSyncStateKey(workspaceId, 'settings')
+  const tokensKey = cloudSyncStateKey(workspaceId, 'designTokens', projectPath)
+  const legacyDocs = !syncState.scoped && syncState.docs ? syncState.docs : {}
+  const resolvedLastSynced: Record<string, string> = {}
+  if (scopedMap[settingsKey] || legacyDocs.settings) {
+    resolvedLastSynced.settings = scopedMap[settingsKey] ?? legacyDocs.settings
+  }
+  if (scopedMap[tokensKey] || legacyDocs.designTokens) {
+    resolvedLastSynced.designTokens = scopedMap[tokensKey] ?? legacyDocs.designTokens
+  }
+
   const adapter = {
     pull: (doc: CloudDoc) => client.pull(workspaceId, doc),
     push: async (doc: CloudDoc, payload: unknown) => {
@@ -6036,7 +6064,7 @@ ipcMain.handle('cloud:sync', async (_e, projectPath: string): Promise<CloudSyncR
   }
 
   const hooks = {
-    lastSynced: lastSynced.docs ?? {},
+    lastSynced: resolvedLastSynced,
     onPull: async (doc: CloudDoc, payload: unknown) => {
       if (doc === 'settings') {
         const incoming = readSettingsPayload(payload)
@@ -6046,13 +6074,14 @@ ipcMain.handle('cloud:sync', async (_e, projectPath: string): Promise<CloudSyncR
         const incoming = readTokensPayload(payload)
         if (!incoming) throw new Error('Payload Design Tokens không hợp lệ hoặc sai phiên bản schema.')
         if (projectPath) {
+          // Sinh CSS trước khi ghi đĩa để nếu payload có lỗi vẫn không làm hỏng tokens.json
+          const cssContent = generateVariablesCss(incoming)
           const dir = join(projectPath, '.pixelmind')
           await fs.mkdir(dir, { recursive: true })
           await fs.copyFile(join(dir, 'tokens.json'), join(dir, `tokens.backup-${Date.now()}.json`)).catch(() => undefined)
           await fs.writeFile(join(dir, 'tokens.json'), JSON.stringify(incoming, null, 2), 'utf8')
           const cssDir = await findProjectCssDir(projectPath)
           await fs.mkdir(cssDir, { recursive: true })
-          const cssContent = generateVariablesCss(incoming)
           await fs.writeFile(join(cssDir, 'variables.css'), cssContent, 'utf8')
           if (cssDir !== projectPath) {
             await fs.writeFile(join(projectPath, 'variables.css'), cssContent, 'utf8').catch(() => undefined)
@@ -6061,8 +6090,17 @@ ipcMain.handle('cloud:sync', async (_e, projectPath: string): Promise<CloudSyncR
       }
     },
     onPush: async (doc: CloudDoc, hash: string) => {
-      lastSynced.docs = { ...(lastSynced.docs ?? {}), [doc]: hash }
-      await fs.writeFile(syncFile, JSON.stringify(lastSynced, null, 2), 'utf8')
+      const key = doc === 'settings' ? settingsKey : tokensKey
+      scopedMap[key] = hash
+      const payloadText = JSON.stringify({ scoped: scopedMap }, null, 2)
+      const tmp = `${syncFile}.${process.pid}.${Date.now()}.tmp`
+      try {
+        await fs.writeFile(tmp, payloadText, 'utf8')
+        await fs.rename(tmp, syncFile)
+      } catch {
+        await fs.writeFile(syncFile, payloadText, 'utf8')
+        await fs.unlink(tmp).catch(() => {})
+      }
     },
     onConflict: async (doc: CloudDoc, localPayload: unknown) => {
       const dir = join(app.getPath('userData'), 'cloud-conflicts')
@@ -6102,6 +6140,8 @@ ipcMain.handle('cloud:members', async () => {
 })
 
 ipcMain.handle('cloud:invite', async (_e, email: string, role: CloudRole) => {
+  if (!isValidCloudEmail(email)) return { success: false, error: 'Email thành viên không hợp lệ.' }
+  if (!isCloudRole(role)) return { success: false, error: 'Vai trò thành viên không hợp lệ.' }
   const a = await initSupabaseAuth()
   if (!supabaseConfig) return { success: false, error: 'Chưa cấu hình Supabase.' }
   if (!a.accessToken()) {
@@ -6111,6 +6151,8 @@ ipcMain.handle('cloud:invite', async (_e, email: string, role: CloudRole) => {
   const store = await readStore()
   const workspaceId = (store.settings.cloudWorkspaceId || '').trim()
   if (!workspaceId) return { success: false, error: 'Chưa nhập Workspace ID.' }
+  const myEmail = a.userEmail()
+  if (!myEmail) return { success: false, error: 'Không xác định được email phiên đăng nhập.' }
   try {
     const client = createCloudClient({
       baseUrl: supabaseConfig.url,
@@ -6118,14 +6160,19 @@ ipcMain.handle('cloud:invite', async (_e, email: string, role: CloudRole) => {
       accessToken: () => a.accessToken(),
       fetchImpl: fetch,
     })
-    const myEmail = a.userEmail()
-    if (myEmail) {
-      const myRole = await client.role(workspaceId, myEmail)
-      if (myRole !== 'owner') {
-        return { success: false, error: 'Chỉ Owner mới được chia sẻ workspace.' }
+    const myRole = await client.role(workspaceId, myEmail)
+    if (myRole !== 'owner') {
+      return { success: false, error: 'Chỉ Owner mới được chia sẻ workspace.' }
+    }
+    const targetEmail = email.trim().toLowerCase()
+    if (role !== 'owner') {
+      const members = await client.members(workspaceId)
+      const owners = members.filter((m) => m.role === 'owner')
+      if (owners.length <= 1 && owners.some((m) => m.email.toLowerCase() === targetEmail)) {
+        return { success: false, error: 'Không thể hạ quyền Owner cuối cùng của workspace.' }
       }
     }
-    await client.invite(workspaceId, email, role)
+    await client.invite(workspaceId, targetEmail, role)
     return { success: true }
   } catch (err: any) {
     return { success: false, error: err?.message || String(err) }
@@ -6133,6 +6180,8 @@ ipcMain.handle('cloud:invite', async (_e, email: string, role: CloudRole) => {
 })
 
 ipcMain.handle('cloud:set-role', async (_e, email: string, role: CloudRole) => {
+  if (!isValidCloudEmail(email)) return { success: false, error: 'Email thành viên không hợp lệ.' }
+  if (!isCloudRole(role)) return { success: false, error: 'Vai trò thành viên không hợp lệ.' }
   const a = await initSupabaseAuth()
   if (!supabaseConfig) return { success: false, error: 'Chưa cấu hình Supabase.' }
   if (!a.accessToken()) {
@@ -6142,6 +6191,8 @@ ipcMain.handle('cloud:set-role', async (_e, email: string, role: CloudRole) => {
   const store = await readStore()
   const workspaceId = (store.settings.cloudWorkspaceId || '').trim()
   if (!workspaceId) return { success: false, error: 'Chưa nhập Workspace ID.' }
+  const myEmail = a.userEmail()
+  if (!myEmail) return { success: false, error: 'Không xác định được email phiên đăng nhập.' }
   try {
     const client = createCloudClient({
       baseUrl: supabaseConfig.url,
@@ -6149,14 +6200,19 @@ ipcMain.handle('cloud:set-role', async (_e, email: string, role: CloudRole) => {
       accessToken: () => a.accessToken(),
       fetchImpl: fetch,
     })
-    const myEmail = a.userEmail()
-    if (myEmail) {
-      const myRole = await client.role(workspaceId, myEmail)
-      if (myRole !== 'owner') {
-        return { success: false, error: 'Chỉ Owner mới được chia sẻ workspace.' }
+    const myRole = await client.role(workspaceId, myEmail)
+    if (myRole !== 'owner') {
+      return { success: false, error: 'Chỉ Owner mới được chia sẻ workspace.' }
+    }
+    const targetEmail = email.trim().toLowerCase()
+    if (role !== 'owner') {
+      const members = await client.members(workspaceId)
+      const owners = members.filter((m) => m.role === 'owner')
+      if (owners.length <= 1 && owners.some((m) => m.email.toLowerCase() === targetEmail)) {
+        return { success: false, error: 'Không thể hạ quyền Owner cuối cùng của workspace.' }
       }
     }
-    await client.setRole(workspaceId, email, role)
+    await client.setRole(workspaceId, targetEmail, role)
     return { success: true }
   } catch (err: any) {
     return { success: false, error: err?.message || String(err) }
