@@ -3,7 +3,8 @@ import https from 'node:https'
 import os from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { promises as fs } from 'node:fs'
-import { join, extname, normalize } from 'node:path'
+import { join, extname } from 'node:path'
+import { assertPathInsideRoots } from './ipcGuard.ts'
 
 export interface SharedComment {
   id: string
@@ -75,8 +76,83 @@ async function saveProjectComments(projectPath: string, list: SharedComment[]): 
   } catch { }
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function serializeForScript(value: string): string {
+  return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, (ch) => {
+    if (ch === '<') return '\\u003c'
+    if (ch === '>') return '\\u003e'
+    if (ch === '&') return '\\u0026'
+    if (ch === '\u2028') return '\\u2028'
+    return '\\u2029'
+  })
+}
+
+const SENSITIVE_STATIC_FILE_RE =
+  /^(?:appsettings(?:\.[^/\\]+)?\.json|web\.config|secrets\.json|pixelmind\.env|id_rsa|id_ed25519)$|\.(?:pem|key|pfx|p12|keystore|jks|snk|sqlite|sqlite3|db|db3|bak|mdf|ldf)$/i
+
+function isBlockedStaticSharePath(decodedPath: string): boolean {
+  if (!decodedPath || decodedPath.includes('\0') || decodedPath.includes(':')) return true
+  const segments = decodedPath.split(/[\\/]+/).filter(Boolean)
+  for (const seg of segments) {
+    const cleaned = seg.replace(/[.\s]+$/, '')
+    if (!cleaned || seg === '..' || seg.startsWith('.') || cleaned.startsWith('.')) return true
+    if (SENSITIVE_STATIC_FILE_RE.test(cleaned)) return true
+  }
+  return false
+}
+
+/** Chỉ cho phép proxy tới đúng origin của targetBaseUrl với đường dẫn tương đối bắt đầu bằng đúng 1 dấu '/'. */
+export function resolveSafeProxyTarget(reqUrl: string, targetBaseUrl: string): URL | null {
+  if (!reqUrl || !targetBaseUrl) return null
+  if (/[\r\n\0]/.test(reqUrl)) return null
+  if (!reqUrl.startsWith('/') || reqUrl.startsWith('//') || reqUrl.startsWith('/\\')) return null
+  const pathPart = reqUrl.split(/[?#]/, 1)[0]
+  if (pathPart.includes('\\')) return null
+
+  let base: URL
+  try {
+    base = new URL(targetBaseUrl)
+  } catch {
+    return null
+  }
+  if (base.protocol !== 'http:' && base.protocol !== 'https:') return null
+
+  let target: URL
+  try {
+    target = new URL(reqUrl, base.origin)
+  } catch {
+    return null
+  }
+  if (target.protocol !== base.protocol) return null
+  if (target.origin !== base.origin) return null
+  if (target.username || target.password) return null
+  return target
+}
+
+function normalizeLocalTargetUrl(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return ''
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+    const host = parsed.hostname.toLowerCase()
+    const allowedHosts = new Set(['localhost', '127.0.0.1', '::1', '[::1]', ...getLanAddresses()])
+    if (!allowedHosts.has(host)) return ''
+    return parsed.origin
+  } catch {
+    return ''
+  }
+}
+
 function buildInjectedShareScript(projectName: string): string {
-  const safeName = JSON.stringify(projectName || 'Dự án')
+  const safeName = serializeForScript(projectName || 'Dự án')
   return `
 <script data-pm-share-client>
 (function() {
@@ -360,7 +436,7 @@ function buildInjectedShareScript(projectName: string): string {
 function injectShareScriptIntoHtml(html: string, projectName: string): string {
   const script = buildInjectedShareScript(projectName)
   if (/<\/body>/i.test(html)) {
-    return html.replace(/<\/body>/i, `${script}\n</body>`)
+    return html.replace(/<\/body>/i, () => `${script}\n</body>`)
   }
   return `${html}\n${script}`
 }
@@ -382,28 +458,53 @@ const MIME_BY_EXT: Record<string, string> = {
 }
 
 async function serveStaticOrFallback(reqPath: string, res: http.ServerResponse): Promise<void> {
-  const cleanRel = normalize(decodeURIComponent(reqPath.split('?')[0] || '/')).replace(/^(\.\.[\/\\])+/, '')
+  if (res.headersSent) return
+  const rawPathname = reqPath.split(/[?#]/, 1)[0] || '/'
+  let decodedPath: string
+  try {
+    decodedPath = decodeURIComponent(rawPathname)
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end('Bad Request')
+    return
+  }
+
+  if (isBlockedStaticSharePath(decodedPath)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end('Forbidden')
+    return
+  }
+
+  const trimmedRel = decodedPath.replace(/^[\\/]+/, '')
   const candidates =
-    cleanRel === '/' || cleanRel === '\\' || cleanRel === '.'
+    trimmedRel === '' || trimmedRel === '.'
       ? ['index.html', 'public/index.html', 'wwwroot/index.html']
-      : [cleanRel.replace(/^[\/\\]+/, ''), join('wwwroot', cleanRel.replace(/^[\/\\]+/, ''))]
+      : [trimmedRel, join('wwwroot', trimmedRel)]
 
   for (const rel of candidates) {
     if (!currentProjectPath) break
     const full = join(currentProjectPath, rel)
+    let safeFull: string
     try {
-      const stat = await fs.stat(full)
+      safeFull = await assertPathInsideRoots(full, [currentProjectPath], { allowRoot: false })
+    } catch {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Forbidden')
+      return
+    }
+    try {
+      const stat = await fs.stat(safeFull)
       if (stat.isFile()) {
-        const ext = extname(full).toLowerCase()
+        const ext = extname(safeFull).toLowerCase()
         const mime = MIME_BY_EXT[ext] || 'application/octet-stream'
         if (ext === '.html' || ext === '.htm') {
-          const raw = await fs.readFile(full, 'utf8')
+          const raw = await fs.readFile(safeFull, 'utf8')
           const body = injectShareScriptIntoHtml(raw, currentProjectName)
           res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-store' })
           res.end(body)
           return
         }
-        const buf = await fs.readFile(full)
+        const buf = await fs.readFile(safeFull)
         res.writeHead(200, { 'Content-Type': mime })
         res.end(buf)
         return
@@ -411,13 +512,15 @@ async function serveStaticOrFallback(reqPath: string, res: http.ServerResponse):
     } catch { }
   }
 
+  if (res.headersSent) return
+  const escapedName = escapeHtml(currentProjectName || 'PixelMind Project')
   const fallbackHtml = injectShareScriptIntoHtml(
     `<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${currentProjectName} — Xem & Ghi chú</title>
+  <title>${escapedName} — Xem & Ghi chú</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 48px 24px; background: #f8fafc; color: #0f172a; text-align: center; }
     .card { max-width: 540px; margin: 40px auto; padding: 28px; border-radius: 16px; background: #ffffff; border: 1px solid #e2e8f0; box-shadow: 0 8px 24px rgba(15,23,42,0.06); }
@@ -427,7 +530,7 @@ async function serveStaticOrFallback(reqPath: string, res: http.ServerResponse):
 </head>
 <body>
   <div class="card">
-    <h1>${currentProjectName}</h1>
+    <h1>${escapedName}</h1>
     <p>Dự án đang ở chế độ chia sẻ <b>Chỉ xem & Ghi chú</b> trên trình duyệt. Hãy bật <b>Chạy dự án</b> trong PixelMind Desktop để xem giao diện trực tiếp, hoặc bấm <b>📌 Ghim ghi chú</b> ở góc dưới để để lại nhận xét trên trang này.</p>
   </div>
 </body>
@@ -512,11 +615,10 @@ function handleShareRequest(req: http.IncomingMessage, res: http.ServerResponse)
     return
   }
 
-  let target: URL
-  try {
-    target = new URL(urlStr, currentTargetUrl)
-  } catch {
-    void serveStaticOrFallback(urlStr, res)
+  const target = resolveSafeProxyTarget(urlStr, currentTargetUrl)
+  if (!target) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end('Bad Request')
     return
   }
 
@@ -563,7 +665,11 @@ function handleShareRequest(req: http.IncomingMessage, res: http.ServerResponse)
   )
 
   proxyReq.on('error', () => {
-    void serveStaticOrFallback(urlStr, res)
+    if (!res.headersSent) {
+      void serveStaticOrFallback(urlStr, res)
+    } else {
+      res.destroy()
+    }
   })
 
   req.pipe(proxyReq)
@@ -604,7 +710,7 @@ export async function startShareServer(options: {
   }
 
   if (options.projectName) currentProjectName = options.projectName
-  if (options.targetUrl !== undefined) currentTargetUrl = options.targetUrl || ''
+  if (options.targetUrl !== undefined) currentTargetUrl = normalizeLocalTargetUrl(options.targetUrl)
 
   if (server && activePort > 0) {
     return getShareStatus()
@@ -639,6 +745,7 @@ export async function stopShareServer(): Promise<ShareServerStatus> {
     const srv = server
     server = null
     activePort = 0
+    srv.closeAllConnections?.()
     await new Promise<void>((resolve) => srv.close(() => resolve()))
   }
   return getShareStatus()
@@ -651,7 +758,10 @@ export async function syncShareComments(options: {
   comments?: SharedComment[]
 }): Promise<ShareServerStatus> {
   if (options.projectName) currentProjectName = options.projectName
-  if (options.targetUrl !== undefined && options.targetUrl) currentTargetUrl = options.targetUrl
+  if (options.targetUrl !== undefined && options.targetUrl) {
+    const safeTarget = normalizeLocalTargetUrl(options.targetUrl)
+    if (safeTarget) currentTargetUrl = safeTarget
+  }
   if (options.projectPath && options.projectPath !== currentProjectPath) {
     currentProjectPath = options.projectPath
     commentsCache = await loadProjectComments(options.projectPath)

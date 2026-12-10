@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
+import http from 'node:http'
+import net from 'node:net'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -23,6 +25,7 @@ import {
 } from '../src/lib/aiElementAttach.ts'
 import {
   getShareStatus,
+  resolveSafeProxyTarget,
   startShareServer,
   stopShareServer,
 } from '../electron/main/shareServer.ts'
@@ -163,6 +166,149 @@ describe('06. Bảo mật AI (Guardrails, Safe Pathing), Đính kèm phần tử
       } finally {
         const stopped = await stopShareServer()
         assert.equal(stopped.active, false)
+      }
+    })
+  })
+
+  it('shareServer (PM-QA-002): chặn SSRF / Open Proxy (//host, /\\host, http://host) qua raw HTTP và chỉ cho proxy cùng origin', async () => {
+    assert.equal(resolveSafeProxyTarget('/page?a=1', 'http://localhost:5173')?.href, 'http://localhost:5173/page?a=1')
+    assert.equal(resolveSafeProxyTarget('//127.0.0.1:9999/secret', 'http://localhost:5173'), null)
+    assert.equal(resolveSafeProxyTarget('/\\127.0.0.1:9999/secret', 'http://localhost:5173'), null)
+    assert.equal(resolveSafeProxyTarget('http://169.254.169.254/latest/meta-data/', 'http://localhost:5173'), null)
+    assert.equal(resolveSafeProxyTarget('/foo\\bar', 'http://localhost:5173'), null)
+
+    const sendRawHttp = (port, requestLine) =>
+      new Promise((resolve, reject) => {
+        const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+          sock.write(`${requestLine} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`)
+        })
+        let raw = ''
+        sock.on('data', (chunk) => { raw += chunk.toString('utf8') })
+        sock.on('end', () => resolve(raw))
+        sock.on('error', reject)
+      })
+
+    let secretHits = 0
+    const secretSrv = http.createServer((_req, res) => {
+      secretHits += 1
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('TOP_SECRET_INTERNAL')
+    })
+    const upstreamSrv = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><html><body><p>Upstream:${req.url}</p></body></html>`)
+    })
+
+    await new Promise((r) => secretSrv.listen(0, '127.0.0.1', r))
+    await new Promise((r) => upstreamSrv.listen(0, '127.0.0.1', r))
+    const secretPort = secretSrv.address().port
+    const upstreamPort = upstreamSrv.address().port
+
+    await withTempDir('pm-share-ssrf-', async (dir) => {
+      try {
+        const status = await startShareServer({
+          projectPath: dir,
+          projectName: 'ProxyTest',
+          targetUrl: `http://127.0.0.1:${upstreamPort}`,
+        })
+
+        // Các biến thể SSRF / Open Proxy phải bị chặn 400 và không chạm tới secretSrv
+        for (const badLine of [
+          `GET //127.0.0.1:${secretPort}/secret`,
+          `GET /\\127.0.0.1:${secretPort}/secret`,
+          `GET http://127.0.0.1:${secretPort}/secret`,
+        ]) {
+          const resp = await sendRawHttp(status.port, badLine)
+          assert.match(resp, /^HTTP\/1\.1 400\b/, `Kỳ vọng 400 cho "${badLine}", nhận: ${resp.split('\r\n')[0]}`)
+          assert.equal(resp.includes('TOP_SECRET_INTERNAL'), false)
+        }
+        assert.equal(secretHits, 0, `internalSecretServer bị chạm ${secretHits} lần!`)
+
+        // Request hợp lệ cùng origin vẫn proxy bình thường và có thanh ghi chú
+        const okRes = await fetch(`${status.localUrl}/hello?x=1`)
+        assert.equal(okRes.status, 200)
+        const html = await okRes.text()
+        assert.match(html, /Upstream:\/hello\?x=1/)
+        assert.match(html, /data-pm-share-client/)
+      } finally {
+        await stopShareServer()
+        secretSrv.closeAllConnections?.()
+        upstreamSrv.closeAllConnections?.()
+        await new Promise((r) => secretSrv.close(r))
+        await new Promise((r) => upstreamSrv.close(r))
+      }
+    })
+  })
+
+  it('shareServer (PM-QA-013): chặn lộ .env/.git/appsettings/symlink, không crash GET /%, escape XSS và $& trong tên dự án', async () => {
+    await withTempDir('pm-share-static-', async (base) => {
+      const projDir = join(base, 'proj')
+      const outsideDir = join(base, 'outside')
+      await fs.mkdir(join(projDir, '.git'), { recursive: true })
+      await fs.mkdir(outsideDir, { recursive: true })
+      await fs.writeFile(join(projDir, '.env'), 'DB_SECRET=super_secret_env\n', 'utf8')
+      await fs.writeFile(join(projDir, '.git', 'config'), '[core]\nsecret=gitcfg\n', 'utf8')
+      await fs.writeFile(join(projDir, 'appsettings.Development.json'), '{"ConnectionStrings":{"Default":"pwd"}}', 'utf8')
+      await fs.writeFile(join(projDir, 'web.config'), '<configuration><connectionStrings>secret</connectionStrings></configuration>', 'utf8')
+      await fs.writeFile(join(projDir, 'backup.sqlite3'), 'SQLITE_SECRET_DATA', 'utf8')
+      await fs.writeFile(join(outsideDir, 'outside.txt'), 'OUTSIDE_SECRET_DATA', 'utf8')
+
+      const linkDir = join(projDir, 'linked')
+      let symlinkCreated = false
+      try {
+        await fs.symlink(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+        symlinkCreated = true
+      } catch (err) {
+        if (!['EPERM', 'EACCES'].includes(err?.code)) throw err
+      }
+
+      const xssName = '</script><img src=x onerror=alert(1)> $&'
+      try {
+        const status = await startShareServer({
+          projectPath: projDir,
+          projectName: xssName,
+          targetUrl: null,
+        })
+
+        // Chặn tệp nhạy cảm
+        for (const sensitivePath of ['/.env', '/.git/config', '/appsettings.Development.json', '/web.config', '/backup.sqlite3']) {
+          const r = await fetch(`${status.localUrl}${sensitivePath}`)
+          const body = await r.text()
+          assert.equal(r.status, 403, `Kỳ vọng 403 cho ${sensitivePath}, nhận ${r.status}`)
+          assert.equal(
+            body.includes('super_secret_env') ||
+              body.includes('gitcfg') ||
+              body.includes('ConnectionStrings') ||
+              body.includes('connectionStrings') ||
+              body.includes('SQLITE_SECRET_DATA'),
+            false,
+          )
+        }
+
+        // Chặn symlink thoát khỏi dự án
+        if (symlinkCreated) {
+          const rLink = await fetch(`${status.localUrl}/linked/outside.txt`)
+          const linkBody = await rLink.text()
+          assert.equal(rLink.status, 403, `Kỳ vọng 403 cho symlink thoát dự án, nhận ${rLink.status}`)
+          assert.equal(linkBody.includes('OUTSIDE_SECRET_DATA'), false)
+        }
+
+        // GET /% không ném URIError unhandled rejection mà trả 400
+        const badUriRes = await fetch(`${status.localUrl}/%`)
+        assert.equal(badUriRes.status, 400)
+
+        // Trang fallback & script tiêm vào phải escape HTML + </script> + không vỡ vì $&
+        const pageRes = await fetch(`${status.localUrl}/`)
+        assert.equal(pageRes.status, 200)
+        const html = await pageRes.text()
+        assert.equal(html.includes('<img src=x onerror=alert(1)>'), false, 'HTML chứa thẻ XSS chưa escape')
+        assert.equal(html.includes('var PROJECT_NAME = "</script>'), false, 'Script chưa escape </script>')
+        assert.ok(html.includes('&lt;/script&gt;&lt;img'), 'Thiếu HTML-escape cho tên dự án')
+        assert.ok(html.includes('\\u003c/script\\u003e'), 'Thiếu escape < trong JSON nhúng script')
+        // Nếu .replace() diễn giải $& thì "</body>" sẽ bị nhân đôi bên trong thẻ script
+        assert.equal((html.match(/<\/body>/gi) || []).length, 1, 'Chuỗi $& làm nhân đôi thẻ </body>')
+      } finally {
+        await stopShareServer()
       }
     })
   })
