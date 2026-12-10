@@ -163,10 +163,6 @@ function detectFramework(pkg: RawPkg | null): string {
   return 'Node.js'
 }
 
-function hasScript(pkg: RawPkg | null, name: string): boolean {
-  return Boolean(pkg?.scripts && typeof pkg.scripts[name] === 'string')
-}
-
 /* ── Nhận diện dự án .NET / Visual Studio (sln, csproj) ───── */
 
 export interface DotnetProjectInfo {
@@ -2273,7 +2269,7 @@ async function detectOtherProject(dir: string): Promise<{
     return {
       framework: 'PHP App',
       packageManager: (await exists('composer.json')) ? 'composer' : 'none',
-      scripts: [{ name: 'dev', command: 'php -S localhost:8000', kind: 'dev' }],
+      scripts: [{ name: 'dev', command: 'php -S localhost:8000', kind: 'dev', direct: true }],
       hasIndexHtml: false,
     }
   }
@@ -2521,7 +2517,7 @@ export async function detectProject(folder: string): Promise<ProjectRecord> {
     name: projectName,
     path: dir,
     framework: detectFramework(pkg),
-    packageManager: manager === 'none' && hasScript(pkg, 'dev') ? 'npm' : manager,
+    packageManager: manager === 'none' && pkg ? 'npm' : manager,
     scripts,
     hasIndexHtml,
     previewDir: '',

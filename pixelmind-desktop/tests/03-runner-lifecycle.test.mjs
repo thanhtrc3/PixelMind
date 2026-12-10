@@ -1,16 +1,23 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import { createServer as createTcpServer } from 'node:net'
 import { get as httpGet } from 'node:http'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { detectProject } from '../electron/main/projects.ts'
 import {
   RunnerManager,
   buildDotnetEnv,
   detectProjectExeNames,
+  isExecutableInsideProject,
+  killPort,
+  matchesDotnetProjectCommand,
   normalizeDotnetCommand,
   parseDirectSpawn,
+  parseListeningPidsFromNetstat,
+  resolveScriptCommand,
 } from '../electron/main/runner.ts'
 import {
   appliesToRun,
@@ -223,5 +230,335 @@ describe('03. Vòng đời Runner, dọn tiến trình .NET, lập kế hoạch 
     const tsErr = parseRunError(mk("src/App.tsx(22,5): error TS2322: Type 'string' is not assignable to type 'number'."))
     assert.ok(tsErr)
     assert.match(tsErr.file || '', /App\.tsx/)
+  })
+
+  it('PM-QA-003: startScript chạy qua npm/pnpm/yarn/bun run, nạp node_modules/.bin kèm cổng ưu tiên và giữ nguyên manager không phải Node', async () => {
+    await withTempDir('pm-qa-003-', async (dir) => {
+      // Dự án Node không có lockfile và CHỈ có script start (không có dev) phải nhận diện packageManager='npm'
+      await withTempDir('pm-qa-003-cra-', async (craDir) => {
+        await fs.writeFile(
+          join(craDir, 'package.json'),
+          JSON.stringify({ name: 'cra-only', scripts: { start: 'react-scripts start' } }),
+          'utf8',
+        )
+        const craProj = await detectProject(craDir)
+        assert.equal(craProj.packageManager, 'npm')
+        assert.deepEqual(resolveScriptCommand(craProj, 'start'), {
+          command: 'npm run start',
+          scriptCommand: 'react-scripts start',
+        })
+      })
+
+      // Kiểm tra resolveScriptCommand cho đủ các package manager
+      assert.deepEqual(
+        resolveScriptCommand(
+          { packageManager: 'npm', scripts: [{ name: 'dev', command: 'vite', kind: 'dev' }] },
+          'dev',
+        ),
+        { command: 'npm run dev', scriptCommand: 'vite' },
+      )
+      assert.deepEqual(
+        resolveScriptCommand(
+          { packageManager: 'pnpm', scripts: [{ name: 'dev', command: 'vite', kind: 'dev' }] },
+          'dev',
+        ),
+        { command: 'pnpm run dev', scriptCommand: 'vite' },
+      )
+      assert.deepEqual(
+        resolveScriptCommand(
+          { packageManager: 'yarn', scripts: [{ name: 'dev', command: 'next dev', kind: 'dev' }] },
+          'dev',
+        ),
+        { command: 'yarn dev', scriptCommand: 'next dev' },
+      )
+      assert.deepEqual(
+        resolveScriptCommand(
+          { packageManager: 'bun', scripts: [{ name: 'dev', command: 'vite', kind: 'dev' }] },
+          'dev',
+        ),
+        { command: 'bun run dev', scriptCommand: 'vite' },
+      )
+      // direct: true hoặc directCommand vẫn chạy trực tiếp
+      assert.deepEqual(
+        resolveScriptCommand(
+          { packageManager: 'npm', scripts: [{ name: 'custom', command: 'node tool.js', kind: 'other', direct: true }] },
+          'custom',
+        ),
+        { command: 'node tool.js', scriptCommand: 'node tool.js' },
+      )
+      // Các manager không phải Node giữ nguyên lệnh trực tiếp
+      assert.equal(
+        resolveScriptCommand(
+          { packageManager: 'composer', scripts: [{ name: 'serve', command: 'php artisan serve', kind: 'dev' }] },
+          'serve',
+        ).command,
+        'php artisan serve',
+      )
+      assert.equal(
+        resolveScriptCommand(
+          { packageManager: 'mvn', scripts: [{ name: 'run', command: 'mvnw.cmd spring-boot:run', kind: 'dev' }] },
+          'run',
+        ).command,
+        'mvnw.cmd spring-boot:run',
+      )
+      assert.equal(
+        resolveScriptCommand(
+          { packageManager: 'gradle', scripts: [{ name: 'run', command: 'gradlew.bat bootRun', kind: 'dev' }] },
+          'run',
+        ).command,
+        'gradlew.bat bootRun',
+      )
+      assert.equal(
+        resolveScriptCommand(
+          { packageManager: 'bundle', scripts: [{ name: 'run', command: 'bundle exec rails server', kind: 'dev' }] },
+          'run',
+        ).command,
+        'bundle exec rails server',
+      )
+
+      // Dự án PHP thuần không composer.json phải gắn direct: true và vẫn tương thích bản lưu cũ (không có direct)
+      await withTempDir('pm-qa-003-php-', async (phpDir) => {
+        await fs.writeFile(join(phpDir, 'index.php'), '<?php echo "ok"; ?>', 'utf8')
+        const phpProj = await detectProject(phpDir)
+        assert.equal(phpProj.scripts[0]?.command, 'php -S localhost:8000')
+        assert.equal(phpProj.scripts[0]?.direct, true)
+        assert.equal(resolveScriptCommand(phpProj, 'dev').command, 'php -S localhost:8000')
+        // Tương thích bản lưu cũ trong store.json chưa có direct: true
+        assert.equal(
+          resolveScriptCommand(
+            { path: phpDir, packageManager: 'none', scripts: [{ name: 'dev', command: 'php -S localhost:8000', kind: 'dev' }] },
+            'dev',
+          ).command,
+          'php -S localhost:8000',
+        )
+      })
+
+      // Chạy thật startScript với CLI chỉ tồn tại trong node_modules/.bin (không nằm trong PATH toàn cục)
+      await fs.writeFile(
+        join(dir, 'package.json'),
+        JSON.stringify({ name: 'vite-local-demo', scripts: { dev: 'vite' } }),
+        'utf8',
+      )
+      const detected = await detectProject(dir)
+      assert.equal(detected.packageManager, 'npm')
+
+      const binDir = join(dir, 'node_modules', '.bin')
+      await fs.mkdir(binDir, { recursive: true })
+      if (process.platform === 'win32') {
+        await fs.writeFile(join(binDir, 'vite.cmd'), '@echo off\r\necho PM_LOCAL_VITE %*\r\n', 'utf8')
+      } else {
+        const shPath = join(binDir, 'vite')
+        await fs.writeFile(shPath, '#!/bin/sh\necho "PM_LOCAL_VITE $*"\n', 'utf8')
+        await fs.chmod(shPath, 0o755)
+      }
+
+      const probe = createTcpServer()
+      await new Promise((res) => probe.listen(0, '127.0.0.1', res))
+      const freePort = probe.address().port
+      await new Promise((res) => probe.close(res))
+
+      const logs = []
+      let resolveExit
+      const exited = new Promise((res) => {
+        resolveExit = res
+      })
+      const runner = new RunnerManager(
+        (log) => logs.push(log.text),
+        (state) => {
+          if (state.status === 'exited' || state.status === 'error') resolveExit(state)
+        },
+      )
+
+      try {
+        const state = await runner.startScript(detected, 'dev', undefined, { preferredPort: freePort })
+        assert.equal(state.command, `npm run dev -- --port ${freePort}`)
+        let timer
+        const finalState = await Promise.race([
+          exited,
+          new Promise((_, rej) => {
+            timer = setTimeout(() => rej(new Error('timeout waiting npm run dev')), 15000)
+            timer.unref()
+          }),
+        ])
+        clearTimeout(timer)
+        assert.equal(finalState.exitCode, 0)
+        assert.match(logs.join(''), new RegExp(`PM_LOCAL_VITE\\s+--port\\s+${freePort}`))
+      } finally {
+        runner.stopAll()
+      }
+    })
+  })
+
+  it('PM-QA-009: không đưa tên thư mục vào detectProjectExeNames, khớp đường dẫn chặt, không giết ứng dụng lạ và hỗ trợ IPv6', async () => {
+    // 0. Kiểm tra bộ lọc đường dẫn tránh App/App2 và wildcard [ ]
+    assert.equal(isExecutableInsideProject('D:\\App\\bin\\Web.exe', 'D:\\App'), true)
+    assert.equal(isExecutableInsideProject('D:\\App2\\bin\\Web.exe', 'D:\\App'), false)
+    assert.equal(isExecutableInsideProject('D:\\Work\\[test]\\bin\\Web.exe', 'D:\\Work\\[test]'), true)
+    assert.equal(isExecutableInsideProject('D:\\Work\\t\\bin\\Web.exe', 'D:\\Work\\[test]'), false)
+
+    assert.equal(matchesDotnetProjectCommand('dotnet watch --project "D:\\App\\Web.csproj"', 'D:\\App'), true)
+    assert.equal(matchesDotnetProjectCommand('dotnet watch --project "D:\\App2\\Web.csproj"', 'D:\\App'), false)
+    assert.equal(matchesDotnetProjectCommand('dotnet watch --project "D:\\Work\\[test]\\Web.csproj"', 'D:\\Work\\[test]'), true)
+    assert.equal(matchesDotnetProjectCommand('dotnet watch --project "D:\\Work\\t\\Web.csproj"', 'D:\\Work\\[test]'), false)
+
+    // Kiểm tra parseListeningPidsFromNetstat với cả IPv4, IPv6 [::1]/[::], tránh khớp nhầm tiền tố cổng và loại trừ process.pid
+    const sampleNetstat = [
+      '  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       1111',
+      '  TCP    [::1]:5173             [::]:0                 LISTENING       2222',
+      '  TCP    [::]:5173              [::]:0                 LISTENING       3333',
+      '  TCP    127.0.0.1:15173        0.0.0.0:0              LISTENING       4444',
+      '  TCP    127.0.0.1:51730        0.0.0.0:0              LISTENING       5555',
+      '  TCP    127.0.0.1:5173         127.0.0.1:60000        ESTABLISHED     6666',
+      `  TCP    127.0.0.1:5173         0.0.0.0:0              LISTENING       ${process.pid}`,
+    ].join('\r\n')
+    assert.deepEqual([...parseListeningPidsFromNetstat(sampleNetstat, 5173)].sort((a, b) => a - b), [1111, 2222, 3333])
+
+    await withTempDir('pm-qa-009-', async (baseDir) => {
+      // 1. Thư mục không phải .NET mang tên ứng dụng hệ thống (vd "code") phải trả mảng rỗng
+      const fakeCodeDir = join(baseDir, 'code')
+      await fs.mkdir(fakeCodeDir, { recursive: true })
+      await fs.writeFile(join(fakeCodeDir, 'index.html'), '<h1>hi</h1>', 'utf8')
+      assert.deepEqual(detectProjectExeNames(fakeCodeDir), [])
+
+      // 2. Chạy phiên 1 lắng nghe IPv6 [::1] rồi stop(); xác nhận killPort tắt được IPv6 và launch() KHÔNG giết bystander
+      const safeRunDir = join(baseDir, 'pm-qa-009-safe-run')
+      await fs.mkdir(safeRunDir, { recursive: true })
+      let bystander = null
+      let directV6Child = null
+      const v6Logs = []
+      let resolveV6Url
+      const v6Ready = new Promise((res) => {
+        resolveV6Url = res
+      })
+      const v6Runner = new RunnerManager(
+        (log) => v6Logs.push(log.text),
+        (st) => {
+          if (st.url) resolveV6Url(st.url)
+        },
+      )
+      try {
+        const serverScript = join(safeRunDir, 'srv.mjs')
+        await fs.writeFile(
+          serverScript,
+          [
+            "import { createServer } from 'node:net'",
+            'const host = process.argv[2] || "127.0.0.1"',
+            'const port = Number(process.argv[3] || 0)',
+            'const s = createServer()',
+            's.listen(port, host, () => {',
+            '  const p = s.address().port',
+            '  const shown = host.includes(":") ? `[${host}]` : host',
+            '  console.log(`READY http://${shown}:${p}`)',
+            '})',
+          ].join('\n'),
+          'utf8',
+        )
+
+        // Kiểm tra trực tiếp killPort() với tiến trình thật lắng nghe trên IPv6 [::1]
+        directV6Child = spawn(process.execPath, [serverScript, '::1', '0'], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        })
+        const directV6Port = await new Promise((res, rej) => {
+          const timer = setTimeout(() => rej(new Error('timeout directV6Child start')), 8000)
+          timer.unref()
+          directV6Child.stdout.on('data', (chunk) => {
+            const m = chunk.toString('utf8').match(/READY\s+http:\/\/\[::1\]:(\d+)/)
+            if (m) {
+              clearTimeout(timer)
+              res(Number(m[1]))
+            }
+          })
+          directV6Child.once('exit', (code) => {
+            clearTimeout(timer)
+            rej(new Error(`directV6Child exited early with ${code}`))
+          })
+        })
+        // allowedPids khác không được giết directV6Child
+        killPort(directV6Port, { allowedPids: new Set([999999]) })
+        await new Promise((r) => setTimeout(r, 250))
+        assert.equal(directV6Child.exitCode, null)
+        // allowedPids chứa đúng directV6Child.pid phải giết sạch listener IPv6
+        const v6Exited = new Promise((res) => directV6Child.once('exit', () => res(true)))
+        killPort(directV6Port, { allowedPids: new Set([directV6Child.pid]) })
+        let v6Timer
+        await Promise.race([
+          v6Exited,
+          new Promise((_, rej) => {
+            v6Timer = setTimeout(() => rej(new Error('killPort failed to terminate IPv6 listener')), 5000)
+            v6Timer.unref()
+          }),
+        ])
+        clearTimeout(v6Timer)
+
+        // Khởi chạy phiên 1 trên IPv6 [::1] qua RunnerManager rồi stop()
+        const v6State = await v6Runner.startCommand(
+          { id: 'p-v6', path: safeRunDir, packageManager: 'npm' },
+          `"${process.execPath}" "${serverScript}" ::1 0`,
+        )
+        let readyTimer
+        const v6Url = await Promise.race([
+          v6Ready,
+          new Promise((_, rej) => {
+            readyTimer = setTimeout(() => rej(new Error(`timeout IPv6 ready: ${v6Logs.join('')}`)), 10000)
+            readyTimer.unref()
+          }),
+        ])
+        clearTimeout(readyTimer)
+        const v6Port = Number(new URL(v6Url).port)
+        assert.equal(await isPortAvailable(v6Port), false)
+        v6Runner.stop(v6State.id)
+        let freed = false
+        for (let i = 0; i < 20; i++) {
+          if (await isPortAvailable(v6Port)) {
+            freed = true
+            break
+          }
+          await new Promise((r) => setTimeout(r, 100))
+        }
+        assert.equal(freed, true, 'cổng IPv6 phải được giải phóng sau khi stop()')
+
+        // Khởi chạy tiến trình "người lạ" chiếm đúng cổng v6Port vừa dừng trên cùng dự án p-v6
+        bystander = spawn(process.execPath, [serverScript, '127.0.0.1', String(v6Port)], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        })
+        await new Promise((res, rej) => {
+          const timer = setTimeout(() => rej(new Error('timeout bystander start')), 8000)
+          timer.unref()
+          bystander.stdout.on('data', (chunk) => {
+            if (chunk.toString('utf8').includes('READY')) {
+              clearTimeout(timer)
+              res()
+            }
+          })
+          bystander.once('exit', (code) => {
+            clearTimeout(timer)
+            rej(new Error(`bystander exited early with ${code}`))
+          })
+        })
+
+        // Chạy lượt mới trên cùng projectId 'p-v6' — KHÔNG được giết bystander chiếm cổng cũ
+        const run2 = await v6Runner.startCommand(
+          { id: 'p-v6', path: safeRunDir, packageManager: 'npm' },
+          `"${process.execPath}" -e "console.log('run2 ok')"`,
+        )
+        await new Promise((r) => setTimeout(r, 500))
+        assert.equal(bystander.exitCode, null, 'tiến trình lạ đang dùng cổng của phiên cũ đã dừng không được bị giết')
+        assert.equal(await isPortAvailable(v6Port), false, 'tiến trình lạ vẫn phải đang lắng nghe cổng')
+
+        v6Runner.stop(run2.id)
+        v6Runner.stopAll()
+      } finally {
+        v6Runner.stopAll()
+        for (const proc of [bystander, directV6Child]) {
+          if (proc && proc.exitCode === null) {
+            try {
+              proc.kill('SIGKILL')
+            } catch {}
+          }
+        }
+      }
+    })
   })
 })

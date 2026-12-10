@@ -1,10 +1,10 @@
-import { execFileSync, execSync, spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
-import { promises as fs, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, promises as fs, readdirSync, readFileSync } from 'node:fs'
 import { Socket } from 'node:net'
-import { extname, isAbsolute, join, normalize, resolve, sep, basename } from 'node:path'
+import { extname, isAbsolute, join, normalize, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { PackageManager, RunLog, RunState } from '../../shared/types'
 import { isPortAvailable, normalizePreferredPort, planPort } from './runnerPorts.ts'
@@ -37,40 +37,65 @@ const MIME: Record<string, string> = {
   map: 'application/json; charset=utf-8',
 }
 
-/** Quét netstat và cưỡng chế tắt bất kỳ tiến trình nào đang chiếm cổng mạng (ngăn lỗi EADDRINUSE) */
-export function killPort(port: number): void {
+/** Trích danh sách PID đang LISTENING đúng cổng từ đầu ra `netstat -ano` (hỗ trợ cả IPv4 và IPv6 `[::1]`/`[::]`). */
+export function parseListeningPidsFromNetstat(output: string, port: number, excludePid = process.pid): Set<number> {
+  const pids = new Set<number>()
+  if (!port || port <= 0) return pids
+  const portStr = String(Math.trunc(port))
+  for (const line of output.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/)
+    if (parts.length < 5 || parts[0].toUpperCase() !== 'TCP') continue
+    if (parts[3].toUpperCase() !== 'LISTENING') continue
+    const addr = parts[1]
+    const colonIdx = addr.lastIndexOf(':')
+    if (colonIdx === -1 || addr.slice(colonIdx + 1) !== portStr) continue
+    const pid = Number(parts[4])
+    if (Number.isInteger(pid) && pid > 0 && pid !== excludePid) {
+      pids.add(pid)
+    }
+  }
+  return pids
+}
+
+/** Quét netstat/lsof và chỉ tắt tiến trình lắng nghe đúng cổng (hỗ trợ IPv4 + IPv6, lọc theo `allowedPids` nếu có). */
+export function killPort(port: number, options?: { allowedPids?: ReadonlySet<number> }): void {
   if (!port || port <= 0) return
+  const allowed = options?.allowedPids
+  if (allowed && allowed.size === 0) return
   try {
     if (process.platform === 'win32') {
-      const out = execSync(`netstat -ano -p tcp`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
-      const pids = new Set<string>()
-      for (const line of out.split('\n')) {
-        const parts = line.trim().split(/\s+/)
-        if (parts.length >= 5 && parts[0] === 'TCP') {
-          const addr = parts[1]
-          const state = parts[3]
-          const pid = parts[4]
-          if (state === 'LISTENING' && addr.endsWith(':' + port)) {
-            if (pid && pid !== '0' && pid !== String(process.pid)) {
-              pids.add(pid)
-            }
-          }
-        }
-      }
+      const out = execFileSync('netstat', ['-ano'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      })
+      const pids = parseListeningPidsFromNetstat(out, port, process.pid)
       for (const pid of pids) {
+        if (allowed && !allowed.has(pid)) continue
         try {
-          execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore', windowsHide: true })
+          execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
         } catch {}
       }
     } else {
-      try {
-        execSync(`lsof -ti:${port} | xargs kill -9`, { stdio: 'ignore' })
-      } catch {}
+      const out = execFileSync('lsof', ['-nP', `-iTCP:${Math.trunc(port)}`, '-sTCP:LISTEN', '-t'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+      for (const line of out.split(/\r?\n/)) {
+        const pid = Number(line.trim())
+        if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue
+        if (allowed && !allowed.has(pid)) continue
+        try {
+          process.kill(pid, 'SIGKILL')
+        } catch {}
+      }
     }
   } catch {}
 }
 
 const DOTNET_PROJECT_FILE_RE = /\.(csproj|fsproj|vbproj)$/i
+const DOTNET_PROJECT_OR_SLN_RE = /\.(csproj|fsproj|vbproj|sln)$/i
+const DOTNET_SCAN_SKIP = new Set(['node_modules', 'bin', 'obj', 'dist', 'out'])
 const SHELL_META_RE = /[|&;<>^%$`\r\n]/
 
 function detectDotnetProjectFiles(cwd: string): string[] {
@@ -83,7 +108,55 @@ function detectDotnetProjectFiles(cwd: string): string[] {
   }
 }
 
-/** Danh sách tên tiến trình .exe có thể sinh ra từ thư mục dự án (.csproj / AssemblyName / tên thư mục). */
+function isDotnetProjectDir(cwd: string): boolean {
+  try {
+    const entries = readdirSync(cwd, { withFileTypes: true })
+    if (entries.some((e) => e.isFile() && DOTNET_PROJECT_OR_SLN_RE.test(e.name))) return true
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.') || DOTNET_SCAN_SKIP.has(e.name.toLowerCase())) continue
+      try {
+        if (readdirSync(join(cwd, e.name)).some((f) => DOTNET_PROJECT_OR_SLN_RE.test(f))) return true
+      } catch {}
+    }
+  } catch {}
+  return false
+}
+
+function isDotnetContext(command?: string, cwd?: string): boolean {
+  return Boolean((command && /\bdotnet\b/i.test(command)) || (cwd && isDotnetProjectDir(cwd)))
+}
+
+/** Kiểm tra đường dẫn `.exe` có nằm chặt bên trong thư mục dự án (tránh trùng tiền tố `App`/`App2` và ký tự wildcard `[ ]`). */
+export function isExecutableInsideProject(executablePath: string, projectPath: string): boolean {
+  if (!executablePath || !projectPath) return false
+  const dir = resolve(projectPath)
+  const prefix = dir.endsWith(sep) ? dir : `${dir}${sep}`
+  if (process.platform === 'win32') {
+    return executablePath.toLowerCase().startsWith(prefix.toLowerCase())
+  }
+  return executablePath.startsWith(prefix)
+}
+
+/** Kiểm tra `CommandLine` của `dotnet.exe` có chứa đúng đường dẫn dự án với ranh giới ký tự hợp lệ. */
+export function matchesDotnetProjectCommand(commandLine: string, projectPath: string): boolean {
+  if (!commandLine || !projectPath) return false
+  const dir = resolve(projectPath)
+  const needle = dir.toLowerCase()
+  const hay = commandLine.toLowerCase()
+  let from = 0
+  while (from <= hay.length - needle.length) {
+    const idx = hay.indexOf(needle, from)
+    if (idx === -1) return false
+    const beforeOk = idx === 0 || ' \t"\'='.includes(hay[idx - 1])
+    const end = idx + needle.length
+    const afterOk = needle.endsWith('\\') || needle.endsWith('/') || end >= hay.length || '\\/"\' \t'.includes(hay[end])
+    if (beforeOk && afterOk) return true
+    from = idx + 1
+  }
+  return false
+}
+
+/** Danh sách tên tiến trình .exe của dự án .NET (chỉ đọc từ `.csproj`/`.fsproj`/`.vbproj` và `<AssemblyName>`, không lấy tên thư mục). */
 export function detectProjectExeNames(projectPath: string): string[] {
   const dir = resolve(projectPath)
   const seen = new Set<string>()
@@ -97,7 +170,6 @@ export function detectProjectExeNames(projectPath: string): string[] {
     names.push(clean)
   }
 
-  add(basename(dir))
   for (const file of detectDotnetProjectFiles(dir)) {
     add(file.replace(DOTNET_PROJECT_FILE_RE, ''))
     try {
@@ -110,19 +182,23 @@ export function detectProjectExeNames(projectPath: string): string[] {
 }
 
 /**
- * Quét Win32_Process một lượt để tắt triệt để:
+ * Quét Win32_Process một lượt để thu thập & tắt:
  * - Cây con của `pid` (kể cả khi `pid` cha như cmd.exe đã thoát sớm và để lại con mồ côi)
- * - Tiến trình .exe chạy từ thư mục dự án và mọi `dotnet.exe` (dotnet watch / dotnet-watch.dll) gắn với dự án.
+ * - (Chỉ khi `includeProjectBinaries` cho dự án .NET) tiến trình `.exe` chạy trong `projDir\` và `dotnet.exe` gắn đúng `projDir`.
+ * Luôn loại trừ cây tiến trình của chính ứng dụng Electron (`process.pid` và tiến trình con).
  */
-function killWindowsProcesses(options: { pid?: number; projectPath?: string }): void {
-  if (process.platform !== 'win32') return
+function killWindowsProcesses(options: { pid?: number; projectPath?: string; includeProjectBinaries?: boolean }): Set<number> {
+  const matched = new Set<number>()
+  if (process.platform !== 'win32') return matched
   const rootPid = options.pid && options.pid > 0 ? Math.trunc(options.pid) : 0
-  const projDir = options.projectPath ? resolve(options.projectPath) : ''
-  if (!rootPid && !projDir) return
+  const projDir = options.includeProjectBinaries && options.projectPath ? resolve(options.projectPath) : ''
+  if (rootPid) matched.add(rootPid)
+  if (!rootPid && !projDir) return matched
+  if (projDir && /[\r\n\0]/.test(projDir)) return matched
 
+  const projPrefix = projDir ? (projDir.endsWith('\\') ? projDir : `${projDir}\\`) : ''
   const escapedDir = projDir.replace(/'/g, "''")
-  const exeNames = projDir ? detectProjectExeNames(projDir) : []
-  const nameLiterals = exeNames.map((n) => `'${n.replace(/'/g, "''")}'`).join(', ')
+  const escapedPrefix = projPrefix.replace(/'/g, "''")
 
   const seedLines: string[] = []
   if (rootPid) {
@@ -130,60 +206,127 @@ function killWindowsProcesses(options: { pid?: number; projectPath?: string }): 
   }
   if (projDir) {
     seedLines.push(
+      `$projDir = '${escapedDir}'`,
+      `$projPrefix = '${escapedPrefix}'`,
       `foreach ($p in $all) {`,
-      `  if ($p.ProcessId -eq ${process.pid} -or $p.ProcessId -eq $PID) { continue }`,
+      `  $id = [int]$p.ProcessId`,
+      `  if ($selfTree.Contains($id)) { continue }`,
       `  $exe = [string]$p.ExecutablePath`,
       `  $cmd = [string]$p.CommandLine`,
-      `  $hit = ($exe -and $exe -like '${escapedDir}*')`,
+      `  $hit = ($exe -and $exe.StartsWith($projPrefix, $cmp))`,
       `  if (-not $hit -and $p.Name -eq 'dotnet.exe' -and $cmd) {`,
-      `    if ($cmd -like '*${escapedDir}*') { $hit = $true }`,
-      nameLiterals
-        ? `    elseif ($cmd -like '*watch*') { foreach ($n in @(${nameLiterals})) { if ($cmd -like ('*' + $n + '*')) { $hit = $true; break } } }`
-        : '',
+      `    $from = 0`,
+      `    while ($from -le ($cmd.Length - $projDir.Length)) {`,
+      `      $idx = $cmd.IndexOf($projDir, $from, $cmp)`,
+      `      if ($idx -lt 0) { break }`,
+      `      $bOk = ($idx -eq 0) -or (' ' + [char]9 + '"' + '''' + '=').Contains($cmd[$idx - 1])`,
+      `      $end = $idx + $projDir.Length`,
+      `      $aOk = $projDir.EndsWith('\\') -or ($end -ge $cmd.Length) -or ('\\/"' + '''' + ' ' + [char]9).Contains($cmd[$end])`,
+      `      if ($bOk -and $aOk) { $hit = $true; break }`,
+      `      $from = $idx + 1`,
+      `    }`,
       `  }`,
-      `  if ($hit) { $null = $seeds.Add([int]$p.ProcessId) }`,
+      `  if ($hit) { $null = $seeds.Add($id) }`,
       `}`,
     )
   }
 
   const psCmd = [
     `$all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)`,
+    `$cmp = [System.StringComparison]::OrdinalIgnoreCase`,
+    `$selfExe = [string]($all | Where-Object { [int]$_.ProcessId -eq ${process.pid} } | Select-Object -First 1 -ExpandProperty ExecutablePath)`,
+    `$selfTree = New-Object 'System.Collections.Generic.HashSet[int]'`,
+    `$null = $selfTree.Add(${process.pid})`,
+    `$null = $selfTree.Add($PID)`,
+    `if ($selfExe) {`,
+    `  $sq = New-Object 'System.Collections.Generic.Queue[int]'`,
+    `  $sq.Enqueue(${process.pid})`,
+    `  while ($sq.Count -gt 0) {`,
+    `    $c = $sq.Dequeue()`,
+    `    foreach ($p in $all) {`,
+    `      $pidNum = [int]$p.ProcessId`,
+    `      if ([int]$p.ParentProcessId -eq $c -and $pidNum -ne ${rootPid} -and -not $selfTree.Contains($pidNum)) {`,
+    `        if ([string]$p.ExecutablePath -and ([string]$p.ExecutablePath).Equals($selfExe, $cmp)) {`,
+    `          $null = $selfTree.Add($pidNum)`,
+    `          $sq.Enqueue($pidNum)`,
+    `        }`,
+    `      }`,
+    `    }`,
+    `  }`,
+    `}`,
     `$seeds = New-Object 'System.Collections.Generic.HashSet[int]'`,
-    ...seedLines.filter(Boolean),
+    ...seedLines,
     `$toKill = New-Object 'System.Collections.Generic.HashSet[int]'`,
     `$queue = New-Object 'System.Collections.Generic.Queue[int]'`,
     `foreach ($s in $seeds) { $queue.Enqueue($s) }`,
     `while ($queue.Count -gt 0) {`,
     `  $cur = $queue.Dequeue()`,
-    `  if ($cur -eq ${process.pid} -or $cur -eq $PID) { continue }`,
+    `  if ($selfTree.Contains($cur)) { continue }`,
     `  if (-not $toKill.Add($cur)) { continue }`,
     `  foreach ($p in $all) {`,
-    `    if ([int]$p.ParentProcessId -eq $cur -and -not $toKill.Contains([int]$p.ProcessId)) {`,
-    `      $queue.Enqueue([int]$p.ProcessId)`,
+    `    $cid = [int]$p.ProcessId`,
+    `    if ([int]$p.ParentProcessId -eq $cur -and -not $toKill.Contains($cid) -and -not $selfTree.Contains($cid)) {`,
+    `      $queue.Enqueue($cid)`,
     `    }`,
     `  }`,
     `}`,
-    `foreach ($id in $toKill) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }`,
+    `foreach ($id in $toKill) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Write-Output $id }`,
   ].join('; ')
 
   try {
-    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
-      stdio: 'ignore',
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 5000,
       windowsHide: true,
     })
+    for (const line of out.split(/\r?\n/)) {
+      const id = Number(line.trim())
+      if (Number.isInteger(id) && id > 0 && id !== process.pid) matched.add(id)
+    }
   } catch {}
+  return matched
 }
 
-/** Quét và cưỡng chế tắt bất kỳ tiến trình binary nào (.exe trong bin/obj của dự án hoặc dotnet watch rò rỉ cùng dự án) đang bị kẹt gây khoá file / xung đột build. */
+function collectUnixDescendantPids(rootPid: number): Set<number> {
+  const result = new Set<number>()
+  if (!rootPid || rootPid <= 0 || rootPid === process.pid) return result
+  result.add(rootPid)
+  try {
+    const out = execFileSync('ps', ['-eo', 'pid=,ppid='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    const childrenByParent = new Map<number, number[]>()
+    for (const line of out.split(/\r?\n/)) {
+      const parts = line.trim().split(/\s+/)
+      if (parts.length < 2) continue
+      const pid = Number(parts[0])
+      const ppid = Number(parts[1])
+      if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue
+      const list = childrenByParent.get(ppid)
+      if (list) list.push(pid)
+      else childrenByParent.set(ppid, [pid])
+    }
+    const queue = [rootPid]
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      for (const child of childrenByParent.get(cur) ?? []) {
+        if (child !== process.pid && !result.has(child)) {
+          result.add(child)
+          queue.push(child)
+        }
+      }
+    }
+  } catch {}
+  return result
+}
+
+/** Chỉ dọn tiến trình binary chạy từ thư mục dự án .NET (không bao giờ dùng `taskkill /IM`). */
 export function killProjectBinaries(projectPath: string): void {
   if (!projectPath || process.platform !== 'win32') return
-  killWindowsProcesses({ projectPath })
-  for (const exeName of detectProjectExeNames(projectPath)) {
-    try {
-      execSync(`taskkill /IM "${exeName}.exe" /T /F`, { stdio: 'ignore', windowsHide: true })
-    } catch {}
-  }
+  if (!isDotnetProjectDir(projectPath)) return
+  killWindowsProcesses({ projectPath, includeProjectBinaries: true })
 }
 
 /**
@@ -279,6 +422,74 @@ export function buildDotnetEnv(command: string): Record<string, string> {
     DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER: '1',
     UseSharedCompilation: 'false',
     DOTNET_CLI_TELEMETRY_OPTOUT: '1',
+  }
+}
+
+const NODE_PACKAGE_MANAGERS = new Set<PackageManager>(['npm', 'pnpm', 'yarn', 'bun'])
+
+function buildScriptCommand(manager: PackageManager, script: string, matchedCommand?: string, cwd?: string): string {
+  if (matchedCommand) {
+    if (manager === 'dotnet' || /\bdotnet\b/i.test(matchedCommand)) {
+      return normalizeDotnetCommand(matchedCommand, cwd)
+    }
+    return matchedCommand
+  }
+  if (manager === 'dotnet') {
+    if (script === 'watch' || script === 'dev') return normalizeDotnetCommand('dotnet watch --non-interactive run', cwd)
+    if (script === 'run' || script === 'start') return normalizeDotnetCommand('dotnet run', cwd)
+    if (script === 'build') return 'dotnet build'
+    if (script === 'test') return 'dotnet test'
+    if (script.startsWith('dotnet ')) {
+      return normalizeDotnetCommand(script, cwd)
+    }
+    return normalizeDotnetCommand(`dotnet ${script}`, cwd)
+  }
+  if (manager === 'flutter') {
+    if (script === 'dev' || script === 'watch') return 'flutter run -d chrome'
+    if (script === 'run' || script === 'start') return 'flutter run'
+    if (script === 'build') return 'flutter build web'
+    if (script === 'test') return 'flutter test'
+    if (script === 'pub-get') return 'flutter pub get'
+    return script.startsWith('flutter ') ? script : `flutter ${script}`
+  }
+  if (manager === 'python' || manager === 'pip') return script
+  if (manager === 'composer') return `composer ${script}`
+  if (manager === 'cargo') return `cargo ${script}`
+  if (manager === 'go') return `go ${script}`
+  const bin = manager === 'none' ? 'npm' : manager
+  if (bin === 'bun') return `bun run ${script}`
+  if (bin === 'yarn') return `yarn ${script}`
+  return `${bin} run ${script}`
+}
+
+/** Xác định lệnh thực thi và chuỗi script gốc (để runnerPorts nhận diện framework). */
+export function resolveScriptCommand(
+  project: { path?: string; packageManager: PackageManager; scripts?: import('../../shared/types').ScriptEntry[] },
+  script: string,
+  directCommand?: string,
+): { command: string; scriptCommand?: string } {
+  const entry = project.scripts?.find((s) => s.name === script)
+  const explicitDirect = directCommand?.trim()
+  const scriptCommand = explicitDirect || entry?.command
+
+  let directExec: string | undefined
+  if (explicitDirect) {
+    directExec = explicitDirect
+  } else if (entry?.direct && entry.command) {
+    directExec = entry.command
+  } else if (NODE_PACKAGE_MANAGERS.has(project.packageManager)) {
+    directExec = undefined
+  } else if (project.packageManager === 'none') {
+    // Tương thích dự án PHP thuần cũ lưu với manager='none' (không có package.json trên đĩa)
+    const hasDirWithoutPkg = Boolean(project.path && existsSync(project.path) && !existsSync(join(project.path, 'package.json')))
+    directExec = hasDirWithoutPkg ? entry?.command : undefined
+  } else {
+    directExec = entry?.command
+  }
+
+  return {
+    command: buildScriptCommand(project.packageManager, script, directExec, project.path),
+    scriptCommand,
   }
 }
 
@@ -398,41 +609,6 @@ export class RunnerManager {
     }
   }
 
-  private buildCommand(manager: PackageManager, script: string, matchedCommand?: string, cwd?: string): string {
-    if (matchedCommand) {
-      if (manager === 'dotnet' || /\bdotnet\b/i.test(matchedCommand)) {
-        return normalizeDotnetCommand(matchedCommand, cwd)
-      }
-      return matchedCommand
-    }
-    if (manager === 'dotnet') {
-      if (script === 'watch' || script === 'dev') return normalizeDotnetCommand('dotnet watch --non-interactive run', cwd)
-      if (script === 'run' || script === 'start') return normalizeDotnetCommand('dotnet run', cwd)
-      if (script === 'build') return 'dotnet build'
-      if (script === 'test') return 'dotnet test'
-      if (script.startsWith('dotnet ')) {
-        return normalizeDotnetCommand(script, cwd)
-      }
-      return normalizeDotnetCommand(`dotnet ${script}`, cwd)
-    }
-    if (manager === 'flutter') {
-      if (script === 'dev' || script === 'watch') return 'flutter run -d chrome'
-      if (script === 'run' || script === 'start') return 'flutter run'
-      if (script === 'build') return 'flutter build web'
-      if (script === 'test') return 'flutter test'
-      if (script === 'pub-get') return 'flutter pub get'
-      return script.startsWith('flutter ') ? script : `flutter ${script}`
-    }
-    if (manager === 'python' || manager === 'pip') return matchedCommand || script
-    if (manager === 'composer') return matchedCommand || `composer ${script}`
-    if (manager === 'cargo') return matchedCommand || `cargo ${script}`
-    if (manager === 'go') return matchedCommand || `go ${script}`
-    const bin = manager === 'none' ? 'npm' : manager
-    if (bin === 'bun') return `bun run ${script}`
-    if (bin === 'yarn') return `yarn ${script}`
-    return `${bin} run ${script}`
-  }
-
   startScript(
     project: { id: string; path: string; packageManager: PackageManager; scripts?: import('../../shared/types').ScriptEntry[] },
     script: string,
@@ -442,15 +618,15 @@ export class RunnerManager {
     const running = this.runningOf(project.id)
     if (running) return Promise.resolve(running)
 
-    const matchedCommand = directCommand?.trim() || project.scripts?.find((s) => s.name === script)?.command
+    const { command, scriptCommand } = resolveScriptCommand(project, script, directCommand)
     return this.launch(project, {
       script,
-      command: this.buildCommand(project.packageManager, script, matchedCommand, project.path),
+      command,
       kind: 'script',
       port: {
         preferredPort: options?.preferredPort,
         manager: project.packageManager,
-        scriptCommand: matchedCommand,
+        scriptCommand,
       },
     })
   }
@@ -539,16 +715,11 @@ export class RunnerManager {
       port?: { preferredPort?: number | null; manager: PackageManager; scriptCommand?: string }
     },
   ): Promise<RunState> {
-    // Dọn dẹp dứt điểm toàn bộ tiến trình cũ đang chạy của dự án này (nếu có)
-    const previousEntries = Array.from(this.entries.values()).filter((e) => e.state.projectId === project.id)
-    for (const prev of previousEntries) {
-      if (prev.state.url) {
-        const m = prev.state.url.match(/:(\d{2,5})/)
-        if (m) killPort(parseInt(m[1], 10))
-      }
-    }
+    // Dọn dẹp các phiên đang chạy / chưa dọn của đúng dự án này (không đụng cổng từ phiên cũ đã dừng)
     this.stopOfProject(project.id)
-    killProjectBinaries(project.path)
+    if (process.platform === 'win32' && isDotnetContext(options.command, project.path)) {
+      killWindowsProcesses({ projectPath: project.path, includeProjectBinaries: true })
+    }
 
     const plan = options.port
       ? await planPort({
@@ -592,18 +763,6 @@ export class RunnerManager {
     this.emitLog(id, `$ ${command}  (${entry.state.cwd})\n`, 'system')
     if (options.note) this.emitLog(id, options.note, 'system')
     for (const message of plan.messages) this.emitLog(id, message, 'system')
-
-    // .NET: dừng bản app cũ còn sót lại để tránh lỗi khoá file .exe khi build lại
-    if (process.platform === 'win32' && /\bdotnet\b/i.test(command)) {
-      for (const exeName of detectProjectExeNames(entry.state.cwd)) {
-        try {
-          execSync(`taskkill /IM "${exeName}.exe" /T /F`, { stdio: 'ignore', windowsHide: true })
-          this.emitLog(id, `[system] Đã dừng tiến trình ${exeName}.exe cũ (nếu có) để tránh khoá tệp build.\n`, 'system')
-        } catch {
-          // Không có tiến trình cũ — bỏ qua
-        }
-      }
-    }
 
     const spawnEnv = {
       ...process.env,
@@ -819,40 +978,49 @@ export class RunnerManager {
     }
 
     const pid = entry.child?.pid ?? entry.pid
+    const isDotnet = isDotnetContext(entry.state.command, entry.state.cwd)
+    let allowedPids = new Set<number>()
     if (process.platform === 'win32') {
+      // Thu thập & dừng cây tiến trình trước khi taskkill cắt liên kết cha-con
+      allowedPids = killWindowsProcesses({
+        pid,
+        projectPath: isDotnet ? entry.state.cwd : undefined,
+        includeProjectBinaries: isDotnet,
+      })
       if (pid) {
+        allowedPids.add(pid)
         try {
-          execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore', windowsHide: true })
+          execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
         } catch {}
-      }
-      // Quét một lượt cả cây con còn sót theo ParentProcessId lẫn tiến trình dotnet/exe của dự án
-      killWindowsProcesses({ pid, projectPath: entry.state.cwd })
-      if (entry.state.cwd) {
-        for (const exeName of detectProjectExeNames(entry.state.cwd)) {
-          try {
-            execSync(`taskkill /IM "${exeName}.exe" /T /F`, { stdio: 'ignore', windowsHide: true })
-          } catch {}
-        }
       }
       try {
         entry.child?.kill('SIGKILL')
       } catch {}
     } else if (pid) {
+      allowedPids = collectUnixDescendantPids(pid)
       try {
         process.kill(-pid, 'SIGKILL')
       } catch {
+        for (const p of allowedPids) {
+          try {
+            process.kill(p, 'SIGKILL')
+          } catch {}
+        }
         try {
           entry.child?.kill('SIGKILL')
         } catch {}
       }
     }
 
-    // Giải phóng triệt để cổng mạng đang được dev server lắng nghe (ngăn lỗi chiếm cổng khi mở lại)
+    // Chỉ giải phóng cổng nếu PID đang nghe thuộc đúng cây tiến trình của phiên này (hỗ trợ cả IPv4 & IPv6)
     let portToKill: number | null = null
     if (entry.state.url) {
-      const match = entry.state.url.match(/:(\d{2,5})/)
-      if (match) {
-        portToKill = parseInt(match[1], 10)
+      try {
+        const parsedPort = Number(new URL(entry.state.url).port)
+        if (parsedPort > 0) portToKill = parsedPort
+      } catch {
+        const match = entry.state.url.match(/:(\d{2,5})$/)
+        if (match) portToKill = parseInt(match[1], 10)
       }
     } else if (entry.buffer) {
       const match = entry.buffer.match(URL_RE)
@@ -860,7 +1028,7 @@ export class RunnerManager {
         portToKill = parseInt(match[3], 10)
       }
     }
-    if (portToKill) killPort(portToKill)
+    if (portToKill && allowedPids.size > 0) killPort(portToKill, { allowedPids })
 
     entry.child = undefined
     entry.cleaned = true
@@ -883,7 +1051,12 @@ export class RunnerManager {
           this.stop(entry.state.id)
           if (entry.state.cwd) cleanedCwds.add(entry.state.cwd.toLowerCase())
         } catch {}
-      } else if (process.platform === 'win32' && entry.state.cwd && !cleanedCwds.has(entry.state.cwd.toLowerCase())) {
+      } else if (
+        process.platform === 'win32' &&
+        entry.state.cwd &&
+        isDotnetContext(entry.state.command, entry.state.cwd) &&
+        !cleanedCwds.has(entry.state.cwd.toLowerCase())
+      ) {
         cleanedCwds.add(entry.state.cwd.toLowerCase())
         killProjectBinaries(entry.state.cwd)
       }
