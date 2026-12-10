@@ -4,7 +4,7 @@
    Dùng userData + dự án tạm, không đụng dữ liệu thật của người dùng. */
 import { _electron as electron } from 'playwright'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync, symlinkSync, existsSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -170,6 +170,50 @@ await check('S10 popup localhost không kế thừa preload', async () => {
   await popup.close().catch(() => {})
   assert(apiType === 'undefined', `popup vẫn có window.pixelmind (typeof = ${apiType})`)
   return 'window.pixelmind = undefined'
+})
+
+await check('S11 PM-QA-006: toolbox:write-file qua IPC thật bắt buộc projectPath & chặn ghi ngoài dự án', async () => {
+  const outsideFile = join(tmpdir(), `pm-qa006-outside-${Date.now()}.txt`)
+  const noProj = await win.evaluate(
+    (fullPath) => window.pixelmind.toolbox.writeFile({ fullPath, text: 'pwn' }),
+    outsideFile,
+  )
+  assert(noProj.success === false && /thiếu đường dẫn dự án/i.test(String(noProj.error || '')), `thiếu projectPath phải bị chặn rõ ràng: ${JSON.stringify(noProj)}`)
+  assert(!existsSync(outsideFile), 'không được tạo file ngoài dự án')
+
+  const validFile = join(proj, 'tb-ipc-ok.html')
+  const okRes = await win.evaluate(
+    ({ projectPath, fullPath }) => window.pixelmind.toolbox.writeFile({ projectPath, fullPath, text: '<p>ok</p>', backup: false }),
+    { projectPath: proj, fullPath: validFile },
+  )
+  assert(okRes.success === true, `ghi trong dự án phải thành công: ${JSON.stringify(okRes)}`)
+  return `blocked="${noProj.error}", valid=true`
+})
+
+await check('S12 PM-QA-006: toolbox:mutate qua IPC thật chặn traversal currentPath ra file thật ngoài dự án', async () => {
+  const outsideSlug = `pm-qa006-trav-${Date.now()}`
+  const outsideHtml = join(tmpdir(), `${outsideSlug}.html`)
+  const original = '<html><body><h1>Untouched</h1></body></html>\n'
+  writeFileSync(outsideHtml, original)
+  try {
+    const res = await win.evaluate(
+      ({ projectPath, slug }) =>
+        window.pixelmind.toolbox.mutate({
+          kind: 'insert',
+          projectPath,
+          target: { uid: 'pm_body', placement: 'inside', currentPath: `/../${slug}` },
+          html: '<p>PWNED</p>',
+          dryRun: false,
+        }),
+      { projectPath: proj, slug: outsideSlug },
+    )
+    assert(res.success === false, `traversal currentPath phải bị chặn: ${JSON.stringify(res)}`)
+    const after = readFileSync(outsideHtml, 'utf8')
+    assert(after === original, `file thật ngoài dự án đã bị thay đổi: ${after}`)
+    return `blocked, external file untouched`
+  } finally {
+    rmSync(outsideHtml, { force: true })
+  }
 })
 
 log('\n== Phần 2: tương tác Canvas qua cầu postMessage (inspector thật) ==')

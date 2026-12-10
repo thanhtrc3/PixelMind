@@ -250,7 +250,7 @@ export interface ToolboxMutationPayload {
 }
 
 export interface ToolboxWritePayload {
-  projectPath?: string
+  projectPath: string
   fullPath: string
   text: string
   backup?: boolean

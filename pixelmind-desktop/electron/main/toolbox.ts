@@ -7,7 +7,7 @@
    ══════════════════════════════════════════════════════════════ */
 
 import { promises as fs } from 'node:fs'
-import { basename, extname, join, relative, resolve, sep } from 'node:path'
+import { basename, extname, join, relative } from 'node:path'
 import type {
   ElementMutationTarget,
   ElementRangeInfo,
@@ -20,6 +20,7 @@ import type {
   ToolboxWriteResult,
 } from '../../shared/toolbox'
 import { detectFramework, escapeRazor, htmlToJsx } from '../../shared/toolbox.ts'
+import { assertPathInsideRoots, resolveRealPathWithAncestors } from './ipcGuard.ts'
 
 const VOID_TAGS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
@@ -105,6 +106,30 @@ function lineEndAt(content: string, offset: number): number {
   return idx === -1 ? content.length : idx
 }
 
+/** Tìm vị trí '<' kế tiếp ngoài comment HTML (<!-- -->) và comment Razor (@* *@). */
+function nextTagIndex(content: string, from: number): number {
+  let i = from
+  while (i < content.length) {
+    const lt = content.indexOf('<', i)
+    if (lt === -1) return -1
+    const razor = content.indexOf('@*', i)
+    if (razor !== -1 && razor < lt) {
+      const end = content.indexOf('*@', razor + 2)
+      if (end === -1) return -1
+      i = end + 2
+      continue
+    }
+    if (content.startsWith('<!--', lt)) {
+      const end = content.indexOf('-->', lt + 4)
+      if (end === -1) return -1
+      i = end + 3
+      continue
+    }
+    return lt
+  }
+  return -1
+}
+
 function findElementRange(content: string, tag: OpenTag): ElementRangeInfo {
   const lower = tag.name.toLowerCase()
   let end = tag.openEnd
@@ -115,13 +140,8 @@ function findElementRange(content: string, tag: OpenTag): ElementRangeInfo {
     let depth = 1
     let i = tag.openEnd
     while (i < content.length) {
-      const lt = content.indexOf('<', i)
+      const lt = nextTagIndex(content, i)
       if (lt === -1) break
-      if (content.startsWith('<!--', lt)) {
-        const c = content.indexOf('-->', lt + 4)
-        i = c === -1 ? content.length : c + 3
-        continue
-      }
       if (content.startsWith('</', lt)) {
         const m = /^<\/\s*([A-Za-z][\w:.-]*)\s*>/.exec(content.slice(lt, lt + 120))
         if (m && m[1].toLowerCase() === lower) {
@@ -175,13 +195,8 @@ function collectCandidates(content: string): Candidate[] {
   const out: Candidate[] = []
   let i = 0
   while (i < content.length) {
-    const lt = content.indexOf('<', i)
+    const lt = nextTagIndex(content, i)
     if (lt === -1) break
-    if (content.startsWith('<!--', lt)) {
-      const c = content.indexOf('-->', lt + 4)
-      i = c === -1 ? content.length : c + 3
-      continue
-    }
     if (content.startsWith('<!', lt) || content.startsWith('<?', lt)) {
       i = lt + 2
       continue
@@ -202,16 +217,36 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-const LAYOUT_OUTLET_RE = /@RenderBody\s*\(\s*\)|<router-view\b|<NuxtPage\b|<router-outlet\b|@yield\s*\(/i
+const EXPLICIT_LAYOUT_OUTLET_RE =
+  /@RenderBody\s*\(\s*\)|<router-view\b|<NuxtPage\b|<router-outlet\b|@yield\s*\(/i
+const SCOPED_LAYOUT_OUTLET_RE =
+  /(?:^|>)\s*(?:\{\s*(?:props\.)?children\s*\}|@Body\b|<slot\b[^>]*\/?>)\s*(?:<|$)/i
 const OUTLET_LANDMARK_RE = /^(?:main|body|section)$/i
+const LAYOUT_FILE_RE = /^(?:_?layout|[\w-]*layout|\+layout)\.[^.]+$/i
 
-function isLayoutOutletRange(content: string, range: ElementRangeInfo): boolean {
-  return !range.selfClosing && LAYOUT_OUTLET_RE.test(content.slice(range.contentStart, range.contentEnd))
+function isLayoutFilePath(fullPath?: string): boolean {
+  if (!fullPath) return false
+  return LAYOUT_FILE_RE.test(basename(fullPath)) || /(?:^|[/\\])layouts?[/\\]/i.test(fullPath)
+}
+
+function stripTemplateComments(markup: string): string {
+  return markup.replace(/<!--[\s\S]*?-->|@\*[\s\S]*?\*@/g, '')
+}
+
+function hasLayoutOutletMarkup(markup: string, fullPath?: string): boolean {
+  const clean = stripTemplateComments(markup)
+  if (EXPLICIT_LAYOUT_OUTLET_RE.test(clean)) return true
+  if (isLayoutFilePath(fullPath) && SCOPED_LAYOUT_OUTLET_RE.test(clean)) return true
+  return false
+}
+
+function isLayoutOutletRange(content: string, range: ElementRangeInfo, fullPath?: string): boolean {
+  return !range.selfClosing && hasLayoutOutletMarkup(content.slice(range.contentStart, range.contentEnd), fullPath)
 }
 
 function layoutOutletError(verb: string, tagName?: string): string {
   const tag = tagName ? `thẻ <${tagName.toLowerCase()}>` : 'khung chứa nội dung chính'
-  return `Không thể ${verb} ${tag} vì đang chứa @RenderBody() / router-view của Layout dùng chung.`
+  return `Không thể ${verb} ${tag} vì đang chứa @RenderBody() / {children} / <slot> / router-view của Layout dùng chung.`
 }
 
 function scoreCandidate(
@@ -219,13 +254,14 @@ function scoreCandidate(
   candidate: Candidate,
   target: ElementMutationTarget,
   allowLayoutOutlet = false,
+  fullPath?: string,
 ): number {
   const { tag } = candidate
   const tagName = (target.tagName || '').toLowerCase()
   if (tagName && tag.name.toLowerCase() !== tagName) return -1
 
   // Mặc định tránh khớp khung chứa @RenderBody() / <router-view> để không bắt nhầm phần tử trang con.
-  if (!allowLayoutOutlet && isLayoutOutletRange(content, candidate.range)) {
+  if (!allowLayoutOutlet && isLayoutOutletRange(content, candidate.range, fullPath)) {
     return -1
   }
 
@@ -282,11 +318,12 @@ function findBestCandidate(
   content: string,
   target: ElementMutationTarget,
   allowLayoutOutlet = false,
+  fullPath?: string,
 ): { candidate: Candidate; score: number } | null {
   const candidates = collectCandidates(content)
   let best: { candidate: Candidate; score: number } | null = null
   for (const candidate of candidates) {
-    const score = scoreCandidate(content, candidate, target, false)
+    const score = scoreCandidate(content, candidate, target, false, fullPath)
     if (score < 0) continue
     if (!best || score > best.score) best = { candidate, score }
   }
@@ -301,8 +338,8 @@ function findBestCandidate(
   // để sửa thuộc tính (id/class) hoặc báo rõ lý do bảo vệ thay vì báo "không dò được phần tử".
   let outletBest: { candidate: Candidate; score: number } | null = null
   for (const candidate of candidates) {
-    if (!isLayoutOutletRange(content, candidate.range)) continue
-    const score = scoreCandidate(content, candidate, target, true)
+    if (!isLayoutOutletRange(content, candidate.range, fullPath)) continue
+    const score = scoreCandidate(content, candidate, target, true, fullPath)
     if (score < 0) continue
     const strongMatch = OUTLET_LANDMARK_RE.test(candidate.tag.name) || score > 8
     if (!strongMatch) continue
@@ -356,14 +393,45 @@ function buildPreview(
 
 /* ─────────────────────── Tiện ích tệp ─────────────────────── */
 
-function isInsideProject(projectPath: string, fullPath: string): boolean {
-  const root = resolve(projectPath).toLowerCase()
-  const file = resolve(fullPath).toLowerCase()
-  return file === root || file.startsWith(root + sep)
+async function assertSafeProjectFile(projectPath: string, fullPath: string): Promise<string> {
+  if (!projectPath || typeof projectPath !== 'string' || !projectPath.trim()) {
+    throw new Error('Thiếu đường dẫn dự án.')
+  }
+  return assertPathInsideRoots(fullPath, [projectPath], { allowRoot: false })
 }
 
-async function backupFile(_projectPath: string, _fullPath: string): Promise<string> {
-  return ''
+async function resolveSafeProjectFile(projectPath: string, fullPath: string): Promise<string | null> {
+  try {
+    return await assertSafeProjectFile(projectPath, fullPath)
+  } catch {
+    return null
+  }
+}
+
+const MAX_TOOLBOX_BACKUPS = 30
+
+async function backupFile(projectPath: string, fullPath: string): Promise<string> {
+  if (!projectPath || !fullPath) return ''
+  try {
+    const safeTarget = await assertSafeProjectFile(projectPath, fullPath)
+    const content = await fs.readFile(safeTarget, 'utf8')
+    const safeBackupsDir = await assertPathInsideRoots(join(projectPath, '.pixelmind', 'backups'), [projectPath], { allowRoot: false })
+    await fs.mkdir(safeBackupsDir, { recursive: true })
+    const rel = relative(projectPath, safeTarget).replace(/[/\\:]+/g, '__').replace(/^\.+/, '_')
+    const stamp = `${String(Date.now()).padStart(14, '0')}-${Math.random().toString(36).slice(2, 6)}`
+    const safeDest = await assertSafeProjectFile(projectPath, join(safeBackupsDir, `${stamp}__${rel}.bak`))
+    await fs.writeFile(safeDest, content, 'utf8')
+    const entries = await fs.readdir(safeBackupsDir).catch(() => [])
+    const baks = entries.filter((name) => name.endsWith('.bak')).sort()
+    if (baks.length > MAX_TOOLBOX_BACKUPS) {
+      for (const old of baks.slice(0, baks.length - MAX_TOOLBOX_BACKUPS)) {
+        await fs.unlink(join(safeBackupsDir, old)).catch(() => {})
+      }
+    }
+    return safeDest
+  } catch {
+    return ''
+  }
 }
 
 async function walkFiles(root: string, limit = 1500): Promise<string[]> {
@@ -423,8 +491,15 @@ function isIgnoredTemplateFile(fullPath: string): boolean {
 
 function getRouteCandidates(currentPath?: string): string[] {
   if (!currentPath) return []
-  const clean = currentPath.split(/[?#]/)[0].replace(/^\/+|\/+$/g, '')
-  if (!clean || clean.toLowerCase() === 'home') {
+  let raw = currentPath.split(/[?#]/)[0]
+  try {
+    raw = decodeURIComponent(raw)
+  } catch {
+    return []
+  }
+  if (/[\x00-\x1f:]/.test(raw)) return []
+  const normalized = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  if (!normalized || normalized.toLowerCase() === 'home') {
     return [
       'Views/Home/Index.cshtml',
       'Pages/Index.cshtml',
@@ -437,7 +512,11 @@ function getRouteCandidates(currentPath?: string): string[] {
       'src/App.svelte',
     ]
   }
-  const parts = clean.split('/')
+  const parts = normalized.split('/').filter(Boolean)
+  if (parts.some((seg) => seg === '.' || seg === '..')) {
+    return []
+  }
+  const clean = parts.join('/')
   const list: string[] = []
   if (parts.length === 1) {
     const name = parts[0]
@@ -527,27 +606,28 @@ async function resolveSourceFile(
   target: ElementMutationTarget,
   kind: string,
 ): Promise<{ fullPath: string; content: string; range: ElementRangeInfo | null } | null> {
-  const isSharedTarget = Boolean(target.fullPath && basename(target.fullPath).startsWith('_'))
+  const safeTargetPath = target.fullPath ? await resolveSafeProjectFile(projectPath, target.fullPath) : null
+  if (target.fullPath && !safeTargetPath) return null
+  const isSharedTarget = Boolean(safeTargetPath && basename(safeTargetPath).startsWith('_'))
   const skipStaleRootHtml = Boolean(
-    kind === 'insert' && target.fullPath && (await isStaleRootHtmlInAspNet(projectPath, target.fullPath)),
+    kind === 'insert' && safeTargetPath && (await isStaleRootHtmlInAspNet(projectPath, safeTargetPath)),
   )
   // Khi chèn (insert), KHÔNG bao giờ chèn vào layout/partial dùng chung (_Layout.cshtml)
   // hay tệp `index.html` tĩnh sót ở gốc dự án ASP.NET Core: bỏ qua để dò đúng view theo route.
   if (
-    target.fullPath &&
-    isInsideProject(projectPath, target.fullPath) &&
-    !isIgnoredTemplateFile(target.fullPath) &&
+    safeTargetPath &&
+    !isIgnoredTemplateFile(safeTargetPath) &&
     !(kind === 'insert' && isSharedTarget) &&
     !skipStaleRootHtml
   ) {
     try {
-      const content = await fs.readFile(target.fullPath, 'utf8')
-      const best = findBestCandidate(content, target, kind !== 'insert')
+      const content = await fs.readFile(safeTargetPath, 'utf8')
+      const best = findBestCandidate(content, target, kind !== 'insert', safeTargetPath)
       if (best) {
-        return { fullPath: target.fullPath, content, range: best.candidate.range }
+        return { fullPath: safeTargetPath, content, range: best.candidate.range }
       }
       if (kind === 'insert') {
-        return { fullPath: target.fullPath, content, range: null }
+        return { fullPath: safeTargetPath, content, range: null }
       }
       // Không thấy trong tệp đã dò — tiếp tục quét các tệp khác bên dưới.
     } catch {
@@ -559,12 +639,13 @@ async function resolveSourceFile(
   const routeCandidates = getRouteCandidates(target.currentPath)
   let firstExistingRouteFile: { fullPath: string; content: string } | null = null
   for (const rel of routeCandidates) {
-    const fullPath = join(projectPath, rel)
+    const safePath = await resolveSafeProjectFile(projectPath, join(projectPath, rel))
+    if (!safePath) continue
     try {
-      const content = await fs.readFile(fullPath, 'utf8')
-      if (!firstExistingRouteFile) firstExistingRouteFile = { fullPath, content }
-      const best = findBestCandidate(content, target)
-      if (best) return { fullPath, content, range: best.candidate.range }
+      const content = await fs.readFile(safePath, 'utf8')
+      if (!firstExistingRouteFile) firstExistingRouteFile = { fullPath: safePath, content }
+      const best = findBestCandidate(content, target, false, safePath)
+      if (best) return { fullPath: safePath, content, range: best.candidate.range }
     } catch {}
   }
 
@@ -592,11 +673,13 @@ async function resolveSourceFile(
           (entry.relLower === needle || entry.relLower.endsWith(`/${needle}`)),
       )
       if (!hit) continue
+      const safeHit = await resolveSafeProjectFile(projectPath, hit.fullPath)
+      if (!safeHit) continue
       try {
-        const content = await fs.readFile(hit.fullPath, 'utf8')
-        if (!firstExistingRouteFile) firstExistingRouteFile = { fullPath: hit.fullPath, content }
-        const best = findBestCandidate(content, target)
-        if (best) return { fullPath: hit.fullPath, content, range: best.candidate.range }
+        const content = await fs.readFile(safeHit, 'utf8')
+        if (!firstExistingRouteFile) firstExistingRouteFile = { fullPath: safeHit, content }
+        const best = findBestCandidate(content, target, false, safeHit)
+        if (best) return { fullPath: safeHit, content, range: best.candidate.range }
       } catch {}
     }
   }
@@ -610,7 +693,7 @@ async function resolveSourceFile(
 
   // Đã biết rõ route (vd: /tests hoặc /Account) nhưng không có tệp tương ứng cho route đó:
   // TUYỆT ĐỐI không rơi sang trang chủ (Views/Home/Index.cshtml) hay _Layout.cshtml rồi báo "Đã lưu"!
-  if (kind === 'insert' && routeCandidates.length > 0) {
+  if (kind === 'insert' && (routeCandidates.length > 0 || (target.currentPath && target.currentPath.trim() && target.currentPath.trim() !== '/'))) {
     return null
   }
 
@@ -637,12 +720,13 @@ async function resolveSourceFile(
   } catch { }
 
   for (const rel of orderedEntries) {
-    const fullPath = join(projectPath, rel)
+    const safePath = await resolveSafeProjectFile(projectPath, join(projectPath, rel))
+    if (!safePath) continue
     try {
-      const content = await fs.readFile(fullPath, 'utf8')
-      const best = findBestCandidate(content, target)
-      if (best) return { fullPath, content, range: best.candidate.range }
-      if (kind === 'insert' && !target.tagName && routeCandidates.length === 0) return { fullPath, content, range: null }
+      const content = await fs.readFile(safePath, 'utf8')
+      const best = findBestCandidate(content, target, false, safePath)
+      if (best) return { fullPath: safePath, content, range: best.candidate.range }
+      if (kind === 'insert' && !target.tagName && routeCandidates.length === 0) return { fullPath: safePath, content, range: null }
     } catch {
       // thử tệp tiếp theo
     }
@@ -660,7 +744,7 @@ async function resolveSourceFile(
     } catch {
       continue
     }
-    const best = findBestCandidate(content, target)
+    const best = findBestCandidate(content, target, false, fullPath)
     if (best && (!bestFile || best.score > bestFile.score)) {
       bestFile = { fullPath, content, range: best.candidate.range, score: best.score }
     }
@@ -681,8 +765,8 @@ async function resolveSourceFile(
       } catch {
         continue
       }
-      if (!LAYOUT_OUTLET_RE.test(content)) continue
-      const best = findBestCandidate(content, target, true)
+      if (!hasLayoutOutletMarkup(content, fullPath)) continue
+      const best = findBestCandidate(content, target, true, fullPath)
       if (best && (!outletFile || best.score > outletFile.score)) {
         outletFile = { fullPath, content, range: best.candidate.range, score: best.score }
       }
@@ -695,7 +779,10 @@ async function resolveSourceFile(
   if (kind === 'insert' && routeCandidates.length === 0) {
     const htmlFile = codeFiles.find((file) => /\.(html?|php|cshtml|razor)$/i.test(file) && !basename(file).startsWith('_'))
     if (htmlFile) {
-      return { fullPath: htmlFile, content: await fs.readFile(htmlFile, 'utf8'), range: null }
+      const safeHtml = await resolveSafeProjectFile(projectPath, htmlFile)
+      if (safeHtml) {
+        return { fullPath: safeHtml, content: await fs.readFile(safeHtml, 'utf8'), range: null }
+      }
     }
   }
   return null
@@ -772,13 +859,8 @@ function findFallbackRange(content: string, framework: FrameworkKind): ElementRa
 
   let i = from
   while (i < content.length) {
-    const lt = content.indexOf('<', i)
+    const lt = nextTagIndex(content, i)
     if (lt === -1) return null
-    if (content.startsWith('<!--', lt)) {
-      const c = content.indexOf('-->', lt + 4)
-      i = c === -1 ? content.length : c + 3
-      continue
-    }
     const tag = scanOpenTag(content, lt)
     if (tag && !tag.selfClosing && !VOID_TAGS.has(tag.name.toLowerCase())) {
       return findElementRange(content, tag)
@@ -844,6 +926,11 @@ function mutateInsert(
   }
 
   if (placement === 'before') {
+    if (!isStandaloneOnLine(content, range.startOffset, range.endOffset)) {
+      const at = range.startOffset
+      const text = content.slice(0, at) + block + content.slice(at)
+      return buildPreview(fullPath, projectPath, content, text, at, at, at + block.length, range)
+    }
     const at = lineStartAt(content, range.startOffset)
     const inserted = indentBlock(block, range.indent)
     const text = content.slice(0, at) + range.indent + inserted + '\n' + content.slice(at)
@@ -853,6 +940,11 @@ function mutateInsert(
   }
 
   // Mặc định: chèn ngay sau phần tử đích
+  if (!isStandaloneOnLine(content, range.startOffset, range.endOffset)) {
+    const at = range.endOffset
+    const text = content.slice(0, at) + block + content.slice(at)
+    return buildPreview(fullPath, projectPath, content, text, at, at, at + block.length, range)
+  }
   const at = Math.min(content.length, lineEndAt(content, Math.max(range.startOffset, range.endOffset - 1)) + 1)
   const inserted = indentBlock(block, range.indent)
   const needsLeadingNewline = at === content.length && content.length > 0 && !content.endsWith('\n')
@@ -864,21 +956,37 @@ function mutateInsert(
   )
 }
 
+function isStandaloneOnLine(content: string, startOffset: number, endOffset: number): boolean {
+  const lineStart = lineStartAt(content, startOffset)
+  const lineEnd = lineEndAt(content, Math.max(startOffset, endOffset - 1))
+  const beforeOnLine = content.slice(lineStart, startOffset)
+  const afterOnLine = content.slice(endOffset, lineEnd)
+  return /^[ \t]*$/.test(beforeOnLine) && /^[ \t\r]*$/.test(afterOnLine)
+}
+
+/** Chỉ mở rộng biên xoá ra trọn dòng khi không có nội dung nào khác cùng dòng. */
+function deleteRangeBounds(content: string, startOffset: number, endOffset: number): { start: number; end: number } {
+  if (isStandaloneOnLine(content, startOffset, endOffset)) {
+    const lineStart = lineStartAt(content, startOffset)
+    const lineEnd = lineEndAt(content, Math.max(startOffset, endOffset - 1))
+    return { start: lineStart, end: lineEnd < content.length ? lineEnd + 1 : lineEnd }
+  }
+  return { start: startOffset, end: endOffset }
+}
+
 function mutateDelete(
   fullPath: string,
   projectPath: string,
   content: string,
   range: ElementRangeInfo,
 ): MutationPreview {
-  if (isLayoutOutletRange(content, range)) {
+  if (isLayoutOutletRange(content, range, fullPath)) {
     return {
       success: false,
       error: layoutOutletError('xoá', range.tagName),
     }
   }
-  const start = lineStartAt(content, range.startOffset)
-  const endLine = lineEndAt(content, Math.max(range.startOffset, range.endOffset - 1))
-  const end = endLine < content.length ? endLine + 1 : endLine
+  const { start, end } = deleteRangeBounds(content, range.startOffset, range.endOffset)
   const text = content.slice(0, start) + content.slice(end)
   return buildPreview(fullPath, projectPath, content, text, start, end, start, range)
 }
@@ -889,13 +997,18 @@ function mutateDuplicate(
   content: string,
   range: ElementRangeInfo,
 ): MutationPreview {
-  if (isLayoutOutletRange(content, range)) {
+  if (isLayoutOutletRange(content, range, fullPath)) {
     return {
       success: false,
       error: layoutOutletError('nhân bản', range.tagName),
     }
   }
   const block = content.slice(range.startOffset, range.endOffset)
+  if (!isStandaloneOnLine(content, range.startOffset, range.endOffset)) {
+    const at = range.endOffset
+    const text = content.slice(0, at) + block + content.slice(at)
+    return buildPreview(fullPath, projectPath, content, text, at, at, at + block.length, range)
+  }
   const at = Math.min(content.length, lineEndAt(content, Math.max(range.startOffset, range.endOffset - 1)) + 1)
   const needsLeadingNewline = at === content.length && content.length > 0 && !content.endsWith('\n')
   const prefix = needsLeadingNewline ? '\n' : ''
@@ -906,6 +1019,95 @@ function mutateDuplicate(
     fullPath, projectPath, content, text, at, at,
     at + prefix.length + range.indent.length + block.length + 1, range,
   )
+}
+
+interface AttributeSpan {
+  prefixStart: number
+  valueStart: number
+  valueEnd: number
+  hasValue: boolean
+}
+
+/** Quét thuộc tính trong thẻ mở có cân bằng ngoặc `{}` (JSX style={{ ... }}) và chuỗi nháy. */
+function findAttributeSpan(openTag: string, targetName: string): AttributeSpan | null {
+  const lowerTarget = targetName.toLowerCase()
+  let i = 1
+  while (i < openTag.length && /[A-Za-z0-9:._-]/.test(openTag[i])) i++
+
+  while (i < openTag.length) {
+    const wsStart = i
+    while (i < openTag.length && /\s/.test(openTag[i])) i++
+    if (i >= openTag.length || openTag[i] === '>' || (openTag[i] === '/' && openTag[i + 1] === '>')) {
+      break
+    }
+    // Bỏ qua JSX spread attribute `{...props}`
+    if (openTag[i] === '{') {
+      i = skipBalancedBraces(openTag, i)
+      continue
+    }
+    const nameStart = i
+    while (i < openTag.length && /[^\s=/>"'`{]/.test(openTag[i])) i++
+    if (i === nameStart) {
+      i++
+      continue
+    }
+    const name = openTag.slice(nameStart, i)
+    let j = i
+    while (j < openTag.length && /\s/.test(openTag[j])) j++
+
+    if (openTag[j] === '=') {
+      j++
+      while (j < openTag.length && /\s/.test(openTag[j])) j++
+      const valueStart = j
+      if (j < openTag.length && (openTag[j] === '"' || openTag[j] === "'" || openTag[j] === '`')) {
+        const quote = openTag[j]
+        j++
+        while (j < openTag.length) {
+          if (openTag[j] === '\\') { j += 2; continue }
+          if (openTag[j] === quote) { j++; break }
+          j++
+        }
+      } else if (openTag[j] === '{') {
+        j = skipBalancedBraces(openTag, j)
+      } else {
+        while (j < openTag.length && !/[\s>]/.test(openTag[j])) {
+          if (openTag[j] === '/' && openTag[j + 1] === '>') break
+          j++
+        }
+      }
+      if (name.toLowerCase() === lowerTarget) {
+        return { prefixStart: wsStart, valueStart, valueEnd: j, hasValue: true }
+      }
+      i = j
+    } else {
+      if (name.toLowerCase() === lowerTarget) {
+        return { prefixStart: wsStart, valueStart: i, valueEnd: i, hasValue: false }
+      }
+      i = j
+    }
+  }
+  return null
+}
+
+function skipBalancedBraces(text: string, openIndex: number): number {
+  let i = openIndex + 1
+  let depth = 1
+  let quote: string | null = null
+  while (i < text.length && depth > 0) {
+    const ch = text[i]
+    if (quote) {
+      if (ch === '\\') { i += 2; continue }
+      if (ch === quote) quote = null
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch
+    } else if (ch === '{') {
+      depth++
+    } else if (ch === '}') {
+      depth--
+    }
+    i++
+  }
+  return i
 }
 
 function mutateAttributes(
@@ -923,19 +1125,22 @@ function mutateAttributes(
   for (const [key, value] of Object.entries(payload.attributes || {})) {
     // JSX dùng className thay cho class.
     const sourceKey = isJsx && key === 'class' ? 'className' : key
-    const safeKey = escapeRegExp(sourceKey)
-    const valuePattern = `("[^"]*"|'[^']*'|\\{[^}]*\\}|[^\\s>]+)`
+    const span = findAttributeSpan(nextOpen, sourceKey)
     if (value === null) {
-      nextOpen = nextOpen.replace(new RegExp(`\\s${safeKey}\\s*=\\s*${valuePattern}`, 'i'), '')
-      nextOpen = nextOpen.replace(new RegExp(`\\s${safeKey}(?=\\s|/?>)`, 'i'), '')
+      if (span) {
+        nextOpen = nextOpen.slice(0, span.prefixStart) + nextOpen.slice(span.valueEnd)
+      }
     } else {
       const formatted =
         isJsx && value.trim().startsWith('{')
           ? value.trim()
           : `"${value.replace(/"/g, '&quot;')}"`
-      const re = new RegExp(`(\\s${safeKey}\\s*=\\s*)${valuePattern}`, 'i')
-      if (re.test(nextOpen)) {
-        nextOpen = nextOpen.replace(re, `$1${formatted}`)
+      if (span) {
+        if (span.hasValue) {
+          nextOpen = nextOpen.slice(0, span.valueStart) + formatted + nextOpen.slice(span.valueEnd)
+        } else {
+          nextOpen = nextOpen.slice(0, span.prefixStart) + ` ${sourceKey}=${formatted}` + nextOpen.slice(span.valueEnd)
+        }
       } else {
         const insertAt = nextOpen.search(/\s*\/?>$/)
         if (insertAt >= 0) {
@@ -951,7 +1156,7 @@ function mutateAttributes(
   let newChangeEnd = range.openTagStart + nextOpen.length
 
   if (typeof payload.text === 'string' && !range.selfClosing) {
-    if (isLayoutOutletRange(content, range)) {
+    if (isLayoutOutletRange(content, range, fullPath)) {
       return {
         success: false,
         error: layoutOutletError('ghi đè nội dung chữ của', range.tagName),
@@ -1001,35 +1206,47 @@ function mutateReparent(
   sourceRange: ElementRangeInfo,
   payload: ToolboxMutationPayload,
 ): MutationPreview {
-  if (isLayoutOutletRange(content, sourceRange)) {
+  if (isLayoutOutletRange(content, sourceRange, fullPath)) {
     return {
       success: false,
       error: layoutOutletError('di chuyển', sourceRange.tagName),
     }
   }
-  const sourceLineStart = lineStartAt(content, sourceRange.startOffset)
-  const sourceLineEnd = lineEndAt(content, Math.max(sourceRange.startOffset, sourceRange.endOffset - 1))
-  const sourceEndWithNewline = sourceLineEnd < content.length ? sourceLineEnd + 1 : sourceLineEnd
-  const rawSourceBlock = content.slice(sourceLineStart, sourceLineEnd)
+  const sourceStandalone = isStandaloneOnLine(content, sourceRange.startOffset, sourceRange.endOffset)
+  const { start: cutStart, end: cutEnd } = deleteRangeBounds(content, sourceRange.startOffset, sourceRange.endOffset)
+  const rawSourceBlock = sourceStandalone
+    ? content.slice(cutStart, lineEndAt(content, Math.max(sourceRange.startOffset, sourceRange.endOffset - 1)))
+    : content.slice(sourceRange.startOffset, sourceRange.endOffset)
 
   let destRange: ElementRangeInfo | null = null
   let placement = payload.placement || 'inside'
+  let blockedSelfOrChild = false
+  const isInsideSource = (candRange: ElementRangeInfo) =>
+    candRange.startOffset >= sourceRange.startOffset && candRange.endOffset <= sourceRange.endOffset
 
   // 1. Thử tìm thẻ anh em đích (targetSibling) nếu có
   if (payload.targetSibling) {
-    const cand = findBestCandidate(content, payload.targetSibling)
-    if (cand && cand.candidate.range.startOffset !== sourceRange.startOffset) {
-      destRange = cand.candidate.range
-      placement = payload.placement || 'before'
+    const cand = findBestCandidate(content, payload.targetSibling, false, fullPath)
+    if (cand) {
+      if (isInsideSource(cand.candidate.range)) {
+        blockedSelfOrChild = true
+      } else {
+        destRange = cand.candidate.range
+        placement = payload.placement || 'before'
+      }
     }
   }
 
   // 2. Thử tìm thẻ cha đích (targetParent) nếu chưa tìm thấy sibling
   if (!destRange && payload.targetParent) {
-    const cand = findBestCandidate(content, payload.targetParent)
-    if (cand && cand.candidate.range.startOffset !== sourceRange.startOffset) {
-      destRange = cand.candidate.range
-      placement = 'inside'
+    const cand = findBestCandidate(content, payload.targetParent, false, fullPath)
+    if (cand) {
+      if (isInsideSource(cand.candidate.range)) {
+        blockedSelfOrChild = true
+      } else {
+        destRange = cand.candidate.range
+        placement = 'inside'
+      }
     }
   }
 
@@ -1037,23 +1254,42 @@ function mutateReparent(
   if (!destRange) {
     return {
       success: false,
-      error: 'Không xác định được vị trí khung chứa mới trong tệp mã nguồn.',
+      error: blockedSelfOrChild
+        ? 'Không thể di chuyển phần tử vào bên trong chính nó hoặc phần tử con của nó.'
+        : 'Không xác định được vị trí khung chứa mới trong tệp mã nguồn.',
     }
   }
 
-  // 3. Tính toán vị trí chèn và độ thụt lề đích
+  // 3. Tính toán vị trí chèn và chế độ inline vs dòng riêng
   let insertAt: number
-  let targetIndent: string
+  let insertInline = false
+  let targetIndent = ''
 
   if (placement === 'inside' && !destRange.selfClosing) {
-    insertAt = lineStartAt(content, destRange.closeTagStart)
-    targetIndent = destRange.indent + '  '
+    const closeLineStart = lineStartAt(content, destRange.closeTagStart)
+    if (closeLineStart > destRange.openTagStart) {
+      insertAt = closeLineStart
+      targetIndent = destRange.indent + '  '
+    } else {
+      insertAt = destRange.contentEnd
+      insertInline = true
+    }
   } else if (placement === 'before') {
-    insertAt = lineStartAt(content, destRange.startOffset)
-    targetIndent = destRange.indent
+    if (isStandaloneOnLine(content, destRange.startOffset, destRange.endOffset)) {
+      insertAt = lineStartAt(content, destRange.startOffset)
+      targetIndent = destRange.indent
+    } else {
+      insertAt = destRange.startOffset
+      insertInline = true
+    }
   } else {
-    insertAt = Math.min(content.length, lineEndAt(content, Math.max(destRange.startOffset, destRange.endOffset - 1)) + 1)
-    targetIndent = destRange.indent
+    if (isStandaloneOnLine(content, destRange.startOffset, destRange.endOffset)) {
+      insertAt = Math.min(content.length, lineEndAt(content, Math.max(destRange.startOffset, destRange.endOffset - 1)) + 1)
+      targetIndent = destRange.indent
+    } else {
+      insertAt = destRange.endOffset
+      insertInline = true
+    }
   }
 
   // Khi đổi khung cha, gỡ các thuộc tính tọa độ kéo tự do (position: relative, top/left/right/bottom)
@@ -1076,7 +1312,10 @@ function mutateReparent(
     },
   )
 
-  const reindentedBlock = reindentBlock(cleanedSourceBlock, sourceRange.indent, targetIndent)
+  const needsLeadingNewline = !insertInline && insertAt === content.length && content.length > 0 && !content.endsWith('\n')
+  const insertedText = insertInline
+    ? cleanedSourceBlock.trim()
+    : (needsLeadingNewline ? '\n' : '') + reindentBlock(cleanedSourceBlock, sourceRange.indent, targetIndent) + '\n'
 
   // 4. Ghép nối nội dung tệp mới
   let newText: string
@@ -1084,26 +1323,24 @@ function mutateReparent(
   let oldChangeEnd: number
   let newChangeEnd: number
 
-  if (sourceLineStart < insertAt) {
+  if (cutStart < insertAt) {
     newText =
-      content.slice(0, sourceLineStart) +
-      content.slice(sourceEndWithNewline, insertAt) +
-      reindentedBlock +
-      '\n' +
+      content.slice(0, cutStart) +
+      content.slice(cutEnd, insertAt) +
+      insertedText +
       content.slice(insertAt)
-    changeStart = sourceLineStart
+    changeStart = cutStart
     oldChangeEnd = insertAt
-    newChangeEnd = insertAt - (sourceEndWithNewline - sourceLineStart) + reindentedBlock.length + 1
+    newChangeEnd = insertAt - (cutEnd - cutStart) + insertedText.length
   } else {
     newText =
       content.slice(0, insertAt) +
-      reindentedBlock +
-      '\n' +
-      content.slice(insertAt, sourceLineStart) +
-      content.slice(sourceEndWithNewline)
+      insertedText +
+      content.slice(insertAt, cutStart) +
+      content.slice(cutEnd)
     changeStart = insertAt
-    oldChangeEnd = sourceEndWithNewline
-    newChangeEnd = sourceEndWithNewline + reindentedBlock.length + 1 - (sourceEndWithNewline - sourceLineStart)
+    oldChangeEnd = cutEnd
+    newChangeEnd = cutEnd + insertedText.length - (cutEnd - cutStart)
   }
 
   return buildPreview(
@@ -1129,7 +1366,7 @@ function mutateReparent(
  * xoá được dò trên cùng một snapshot nội dung rồi splice từ cuối lên đầu.
  */
 async function runToolboxDeleteBatch(payload: ToolboxMutationPayload): Promise<MutationPreview> {
-  const projectPath = payload.projectPath
+  const projectPath = await resolveRealPathWithAncestors(payload.projectPath)
   const targets = (payload.targets || []).filter(
     (target) =>
       target &&
@@ -1143,11 +1380,16 @@ async function runToolboxDeleteBatch(payload: ToolboxMutationPayload): Promise<M
   // tệp này, không được quét sang tệp khác vì có thể xoá nhầm phần tử tương tự.
   const preferredPath = targets[0].fullPath
   let resolved: { fullPath: string; content: string } | null = null
-  if (preferredPath && isInsideProject(projectPath, preferredPath) && !isIgnoredTemplateFile(preferredPath)) {
-    try {
-      resolved = { fullPath: preferredPath, content: await fs.readFile(preferredPath, 'utf8') }
-    } catch {
-      // Tệp đã dò không đọc được — thử dò lại bên dưới.
+  if (preferredPath) {
+    const safePreferred = await resolveSafeProjectFile(projectPath, preferredPath)
+    if (safePreferred && !isIgnoredTemplateFile(safePreferred)) {
+      try {
+        resolved = { fullPath: safePreferred, content: await fs.readFile(safePreferred, 'utf8') }
+      } catch {
+        // Tệp đã dò không đọc được — thử dò lại bên dưới.
+      }
+    } else if (!safePreferred) {
+      return { success: false, error: 'Tệp nằm ngoài thư mục dự án.' }
     }
   }
   if (!resolved) {
@@ -1167,19 +1409,19 @@ async function runToolboxDeleteBatch(payload: ToolboxMutationPayload): Promise<M
     let best: { range: ElementRangeInfo; score: number } | null = null
     for (const candidate of candidates) {
       if (usedOffsets.has(candidate.range.startOffset)) continue
-      const score = scoreCandidate(content, candidate, target, false)
+      const score = scoreCandidate(content, candidate, target, false, fullPath)
       if (score < 0) continue
       if (!best || score > best.score) best = { range: candidate.range, score }
     }
     const minScore = target.tagName ? 8 : 1
     if (!best || best.score < minScore) {
-      const outletHit = findBestCandidate(content, target, true)
-      if (outletHit && isLayoutOutletRange(content, outletHit.candidate.range)) {
+      const outletHit = findBestCandidate(content, target, true, fullPath)
+      if (outletHit && isLayoutOutletRange(content, outletHit.candidate.range, fullPath)) {
         blockedOutletTag = blockedOutletTag || outletHit.candidate.range.tagName
       }
       continue
     }
-    if (isLayoutOutletRange(content, best.range)) {
+    if (isLayoutOutletRange(content, best.range, fullPath)) {
       blockedOutletTag = blockedOutletTag || best.range.tagName
       continue
     }
@@ -1213,9 +1455,7 @@ async function runToolboxDeleteBatch(payload: ToolboxMutationPayload): Promise<M
   const ordered = ranges.slice().sort((a, b) => b.startOffset - a.startOffset)
   let text = content
   for (const range of ordered) {
-    const start = lineStartAt(text, range.startOffset)
-    const endLine = lineEndAt(text, Math.max(0, Math.min(text.length, range.endOffset - 1)))
-    const end = endLine < text.length ? endLine + 1 : endLine
+    const { start, end } = deleteRangeBounds(text, range.startOffset, Math.min(text.length, range.endOffset))
     text = text.slice(0, start) + text.slice(end)
   }
 
@@ -1230,8 +1470,9 @@ async function runToolboxDeleteBatch(payload: ToolboxMutationPayload): Promise<M
   }
 
   try {
-    await backupFile(projectPath, fullPath)
-    await fs.writeFile(fullPath, text, 'utf8')
+    const safeWritePath = await assertSafeProjectFile(projectPath, fullPath)
+    await backupFile(projectPath, safeWritePath)
+    await fs.writeFile(safeWritePath, text, 'utf8')
   } catch (error) {
     return {
       success: false,
@@ -1244,13 +1485,14 @@ async function runToolboxDeleteBatch(payload: ToolboxMutationPayload): Promise<M
 
 export async function runToolboxMutation(payload: ToolboxMutationPayload): Promise<MutationPreview> {
   if (!payload.projectPath) return { success: false, error: 'Thiếu đường dẫn dự án.' }
+  const projectPath = await resolveRealPathWithAncestors(payload.projectPath)
   // Xoá gộp: dò toàn bộ phần tử trên cùng một nội dung tệp rồi chỉ ghi tệp một lần.
   // Nhờ vậy iframe không bị hot-reload giữa chừng và các vị trí dò không bị lệch.
   if (payload.kind === 'delete-batch') {
-    return runToolboxDeleteBatch(payload)
+    return runToolboxDeleteBatch({ ...payload, projectPath })
   }
   const target = payload.target || {}
-  const resolved = await resolveSourceFile(payload.projectPath, target, payload.kind)
+  const resolved = await resolveSourceFile(projectPath, target, payload.kind)
   if (!resolved) {
     return {
       success: false,
@@ -1271,19 +1513,19 @@ export async function runToolboxMutation(payload: ToolboxMutationPayload): Promi
   let preview: MutationPreview
   switch (payload.kind) {
     case 'insert':
-      preview = mutateInsert(fullPath, payload.projectPath, content, range, target, payload, framework)
+      preview = mutateInsert(fullPath, projectPath, content, range, target, payload, framework)
       break
     case 'delete':
-      preview = mutateDelete(fullPath, payload.projectPath, content, range as ElementRangeInfo)
+      preview = mutateDelete(fullPath, projectPath, content, range as ElementRangeInfo)
       break
     case 'duplicate':
-      preview = mutateDuplicate(fullPath, payload.projectPath, content, range as ElementRangeInfo)
+      preview = mutateDuplicate(fullPath, projectPath, content, range as ElementRangeInfo)
       break
     case 'attributes':
-      preview = mutateAttributes(fullPath, payload.projectPath, content, range as ElementRangeInfo, payload, framework)
+      preview = mutateAttributes(fullPath, projectPath, content, range as ElementRangeInfo, payload, framework)
       break
     case 'reparent':
-      preview = mutateReparent(fullPath, payload.projectPath, content, range as ElementRangeInfo, payload)
+      preview = mutateReparent(fullPath, projectPath, content, range as ElementRangeInfo, payload)
       break
     default:
       return { success: false, error: 'Thao tác không hợp lệ.' }
@@ -1297,8 +1539,9 @@ export async function runToolboxMutation(payload: ToolboxMutationPayload): Promi
   }
 
   try {
-    await backupFile(payload.projectPath, fullPath)
-    await fs.writeFile(fullPath, preview.newText, 'utf8')
+    const safeWritePath = await assertSafeProjectFile(projectPath, fullPath)
+    await backupFile(projectPath, safeWritePath)
+    await fs.writeFile(safeWritePath, preview.newText, 'utf8')
   } catch (error) {
     return {
       success: false,
@@ -1311,14 +1554,16 @@ export async function runToolboxMutation(payload: ToolboxMutationPayload): Promi
 
 export async function writeToolboxFile(payload: ToolboxWritePayload): Promise<ToolboxWriteResult> {
   try {
-    if (payload.projectPath && !isInsideProject(payload.projectPath, payload.fullPath)) {
-      return { success: false, error: 'Tệp nằm ngoài thư mục dự án.' }
+    if (!payload?.projectPath || !payload?.fullPath) {
+      return { success: false, error: 'Thiếu đường dẫn dự án hoặc tệp.' }
     }
+    const safeWritePath = await assertSafeProjectFile(payload.projectPath, payload.fullPath)
     let backupPath: string | undefined
-    if (payload.backup && payload.projectPath) {
-      backupPath = await backupFile(payload.projectPath, payload.fullPath)
+    if (payload.backup) {
+      const created = await backupFile(payload.projectPath, safeWritePath)
+      if (created) backupPath = created
     }
-    await fs.writeFile(payload.fullPath, payload.text, 'utf8')
+    await fs.writeFile(safeWritePath, payload.text, 'utf8')
     return { success: true, backupPath }
   } catch (error) {
     return { success: false, error: (error as Error).message }

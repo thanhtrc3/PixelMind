@@ -212,6 +212,9 @@ async function assertPathInOpenedProjects(
 }
 
 async function assertOpenedProjectDir(projectPath: string): Promise<string> {
+  if (!projectPath || typeof projectPath !== 'string' || !projectPath.trim()) {
+    throw new Error('Thiếu đường dẫn dự án.')
+  }
   const project = await requireOpenedProject(projectPath)
   return assertPathInsideRoots(projectPath, [project.path], { allowRoot: true })
 }
@@ -5720,14 +5723,8 @@ ipcMain.handle('toolbox:mutate', async (e, payload: ToolboxMutationPayload) => {
 ipcMain.handle('toolbox:write-file', async (e, payload: ToolboxWritePayload) => {
   try {
     assertTrustedIpcSender(e)
-    let safeFullPath: string
-    let safeProjectPath = payload?.projectPath
-    if (safeProjectPath) {
-      safeProjectPath = await assertOpenedProjectDir(safeProjectPath)
-      safeFullPath = await assertPathInsideRoots(payload.fullPath, [safeProjectPath], { allowRoot: false })
-    } else {
-      safeFullPath = await assertPathInOpenedProjects(payload.fullPath, { allowRoot: false })
-    }
+    const safeProjectPath = await assertOpenedProjectDir(payload?.projectPath)
+    const safeFullPath = await assertPathInsideRoots(payload.fullPath, [safeProjectPath], { allowRoot: false })
     return await writeToolboxFile({ ...payload, projectPath: safeProjectPath, fullPath: safeFullPath })
   } catch (error) {
     return { success: false, error: (error as Error).message }

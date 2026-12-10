@@ -5709,6 +5709,7 @@ const CanvasArea = ({
         if (fileRes && typeof fileRes.text === 'string' && fileRes.text.includes(preview.oldBlock)) {
           const updatedFullText = fileRes.text.replace(preview.oldBlock, customBlock)
           const writeRes = await api.toolbox.writeFile({
+            projectPath: payload.projectPath,
             fullPath: preview.fullPath,
             text: updatedFullText,
             backup: true,

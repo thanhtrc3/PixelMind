@@ -220,6 +220,359 @@ describe('02. Biến đổi mã nguồn Hộp công cụ (insert, delete, duplic
       assert.equal(finalText.includes('id="p2"'), false)
     })
   })
+
+  it('PM-QA-006: writeToolboxFile bắt buộc projectPath + realpath, chặn traversal qua target.currentPath và symlink/junction thoát dự án', async () => {
+    await withTempDir('pm-tb-sec-', async (outerDir) => {
+      const projDir = join(outerDir, 'project')
+      const outsideDir = join(outerDir, 'outside')
+      await fs.mkdir(projDir, { recursive: true })
+      await fs.mkdir(outsideDir, { recursive: true })
+
+      const outsideHtml = join(outsideDir, 'index.html')
+      const outsideSib = join(outerDir, 'outside.html')
+      await fs.writeFile(outsideHtml, '<html><body><h1>Outside</h1></body></html>\n', 'utf8')
+      await fs.writeFile(outsideSib, '<html><body><h1>OutsideSib</h1></body></html>\n', 'utf8')
+      await fs.writeFile(join(projDir, 'index.html'), '<html><body><h1>Inside</h1></body></html>\n', 'utf8')
+
+      // 1. writeToolboxFile thiếu hoặc rỗng projectPath phải bị từ chối tuyệt đối
+      const noProjTarget = join(outsideDir, 'pwn-no-proj.txt')
+      const noProjRes = await writeToolboxFile({ fullPath: noProjTarget, text: 'pwned' })
+      assert.equal(noProjRes.success, false)
+      await assert.rejects(() => fs.access(noProjTarget))
+
+      const emptyProjRes = await writeToolboxFile({ projectPath: '', fullPath: noProjTarget, text: 'pwned' })
+      assert.equal(emptyProjRes.success, false)
+      await assert.rejects(() => fs.access(noProjTarget))
+
+      // 2. writeToolboxFile chặn NTFS ADS và ghi trực tiếp lên root
+      const adsRes = await writeToolboxFile({ projectPath: projDir, fullPath: join(projDir, 'index.html:evil'), text: 'x' })
+      assert.equal(adsRes.success, false)
+      const rootRes = await writeToolboxFile({ projectPath: projDir, fullPath: projDir, text: 'x' })
+      assert.equal(rootRes.success, false)
+
+      // 3. toolbox:mutate với target.currentPath='/../outside' không được đọc/ghi ra ngoài projectPath
+      const routeTravRes = await runToolboxMutation({
+        kind: 'insert',
+        projectPath: projDir,
+        target: { uid: 'pm_body', placement: 'inside', currentPath: '/../outside' },
+        html: '<div class="pwn">PWN</div>',
+        dryRun: false,
+      })
+      assert.equal(routeTravRes.success, false)
+      assert.equal((await fs.readFile(outsideHtml, 'utf8')).includes('PWN'), false)
+      assert.equal((await fs.readFile(outsideSib, 'utf8')).includes('PWN'), false)
+
+      const winSlashTrav = await runToolboxMutation({
+        kind: 'insert',
+        projectPath: projDir,
+        target: { uid: 'pm_body', placement: 'inside', currentPath: '\\..\\outside' },
+        html: '<div class="pwn">PWN</div>',
+        dryRun: false,
+      })
+      assert.equal(winSlashTrav.success, false)
+      assert.equal((await fs.readFile(outsideHtml, 'utf8')).includes('PWN'), false)
+
+      // 4. Junction / symlink bên trong dự án trỏ ra ngoài dự án phải bị chặn ở cả writeToolboxFile lẫn runToolboxMutation
+      const linkDir = join(projDir, 'linked-out')
+      await fs.symlink(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+      const linkedFile = join(linkDir, 'index.html')
+
+      const symWriteRes = await writeToolboxFile({
+        projectPath: projDir,
+        fullPath: linkedFile,
+        text: '<html><body>HACKED</body></html>',
+      })
+      assert.equal(symWriteRes.success, false)
+      assert.equal((await fs.readFile(outsideHtml, 'utf8')).includes('HACKED'), false)
+
+      const symMutateRes = await runToolboxMutation({
+        kind: 'insert',
+        projectPath: projDir,
+        target: { uid: 'pm_body', placement: 'inside', fullPath: linkedFile, currentPath: '/linked-out' },
+        html: '<div class="sym-pwn">PWN</div>',
+        dryRun: false,
+      })
+      assert.equal(symMutateRes.success, false)
+      assert.equal((await fs.readFile(outsideHtml, 'utf8')).includes('sym-pwn'), false)
+
+      const symBatchRes = await runToolboxMutation({
+        kind: 'delete-batch',
+        projectPath: projDir,
+        targets: [{ tagName: 'h1', textSnippet: 'Outside', fullPath: linkedFile }],
+        dryRun: false,
+      })
+      assert.equal(symBatchRes.success, false)
+      assert.match(await fs.readFile(outsideHtml, 'utf8'), /Outside/)
+
+      // 5. Nếu .pixelmind là symlink/junction trỏ ra ngoài dự án, backupFile không được mkdir ngoài dự án và backupPath phải là undefined
+      const symMetaProj = join(outerDir, 'sym-meta-proj')
+      const symMetaOutside = join(outerDir, 'sym-meta-outside')
+      await fs.mkdir(symMetaProj, { recursive: true })
+      await fs.mkdir(symMetaOutside, { recursive: true })
+      await fs.symlink(symMetaOutside, join(symMetaProj, '.pixelmind'), process.platform === 'win32' ? 'junction' : 'dir')
+      const symMetaPage = join(symMetaProj, 'index.html')
+      await fs.writeFile(symMetaPage, '<p>V1</p>\n', 'utf8')
+      const symMetaRes = await writeToolboxFile({
+        projectPath: symMetaProj,
+        fullPath: symMetaPage,
+        text: '<p>V2</p>\n',
+        backup: true,
+      })
+      assert.equal(symMetaRes.success, true)
+      assert.equal(symMetaRes.backupPath, undefined, 'khi backup bị chặn phải trả undefined thay vì chuỗi rỗng')
+      await assert.rejects(() => fs.access(join(symMetaOutside, 'backups')), 'không được mkdir backups ngoài dự án qua symlink .pixelmind')
+    })
+  })
+
+  it('PM-QA-025: sửa xoá thẻ inline, giá trị $1, JSX style={{}}, reparent vào con, comment Razor @* *@ và outlet {children}/@Body/<slot>', async () => {
+    await withTempDir('pm-tb-mut-', async (dir) => {
+      // 1. Xoá thẻ inline không xoá trọn dòng chứa thẻ khác
+      const inlineHtml = join(dir, 'inline.html')
+      await fs.writeFile(inlineHtml, '<article><h3>Title</h3><p>Body</p></article>\n', 'utf8')
+      const delInline = await runToolboxMutation({
+        kind: 'delete',
+        projectPath: dir,
+        target: { tagName: 'h3', textSnippet: 'Title', fullPath: inlineHtml },
+        dryRun: false,
+      })
+      assert.equal(delInline.success, true)
+      assert.equal(await fs.readFile(inlineHtml, 'utf8'), '<article><p>Body</p></article>\n')
+
+      // delete-batch trên nhiều thẻ cùng dòng chỉ xoá đúng các thẻ được chọn
+      const batchInline = join(dir, 'batch-inline.html')
+      await fs.writeFile(batchInline, '<div><span id="s1">A</span><span id="s2">B</span><span id="s3">C</span></div>\n', 'utf8')
+      const delBatchInline = await runToolboxMutation({
+        kind: 'delete-batch',
+        projectPath: dir,
+        targets: [
+          { tagName: 'span', id: 's1', fullPath: batchInline },
+          { tagName: 'span', id: 's2', fullPath: batchInline },
+        ],
+        dryRun: false,
+      })
+      assert.equal(delBatchInline.success, true)
+      assert.equal(await fs.readFile(batchInline, 'utf8'), '<div><span id="s3">C</span></div>\n')
+
+      // 2. Giá trị thuộc tính chứa $1 / $& không bị diễn giải nhầm bởi String.prototype.replace
+      const formHtml = join(dir, 'form.html')
+      await fs.writeFile(formHtml, '<input id="price" placeholder="old" />\n', 'utf8')
+      const dollarAttr = await runToolboxMutation({
+        kind: 'attributes',
+        projectPath: dir,
+        target: { tagName: 'input', id: 'price', fullPath: formHtml },
+        attributes: { placeholder: '$100 & $& price' },
+        dryRun: false,
+      })
+      assert.equal(dollarAttr.success, true)
+      assert.equal(await fs.readFile(formHtml, 'utf8'), '<input id="price" placeholder="$100 & $& price" />\n')
+
+      // 3. Sửa và xoá JSX style={{ ... }} có ngoặc lồng nhau không để thừa dấu }
+      const jsxFile = join(dir, 'Card.tsx')
+      await fs.writeFile(
+        jsxFile,
+        'export function Card() {\n  return <div id="box" className="p-2" style={{ color: "red", padding: 8 }}>Hi</div>\n}\n',
+        'utf8',
+      )
+      const updateStyle = await runToolboxMutation({
+        kind: 'attributes',
+        projectPath: dir,
+        target: { tagName: 'div', id: 'box', fullPath: jsxFile },
+        attributes: { style: '{{ color: "blue", margin: 4 }}' },
+        dryRun: false,
+      })
+      assert.equal(updateStyle.success, true)
+      assert.equal(
+        await fs.readFile(jsxFile, 'utf8'),
+        'export function Card() {\n  return <div id="box" className="p-2" style={{ color: "blue", margin: 4 }}>Hi</div>\n}\n',
+      )
+
+      const removeStyle = await runToolboxMutation({
+        kind: 'attributes',
+        projectPath: dir,
+        target: { tagName: 'div', id: 'box', fullPath: jsxFile },
+        attributes: { style: null },
+        dryRun: false,
+      })
+      assert.equal(removeStyle.success, true)
+      assert.equal(
+        await fs.readFile(jsxFile, 'utf8'),
+        'export function Card() {\n  return <div id="box" className="p-2">Hi</div>\n}\n',
+      )
+
+      // 4. Chặn reparent phần tử cha vào chính phần tử con của nó
+      const nestedHtml = join(dir, 'nested.html')
+      const nestedBefore = '<html><body>\n  <section id="outer">\n    <div id="inner"><p>Hi</p></div>\n  </section>\n</body></html>\n'
+      await fs.writeFile(nestedHtml, nestedBefore, 'utf8')
+      const badReparent = await runToolboxMutation({
+        kind: 'reparent',
+        projectPath: dir,
+        target: { tagName: 'section', id: 'outer', fullPath: nestedHtml },
+        targetParent: { tagName: 'div', id: 'inner', fullPath: nestedHtml },
+        dryRun: false,
+      })
+      assert.equal(badReparent.success, false)
+      assert.equal(await fs.readFile(nestedHtml, 'utf8'), nestedBefore)
+
+      // 5. Comment Razor @* </main> *@ trước @RenderBody() không được làm vượt bảo vệ Layout Outlet
+      await fs.mkdir(join(dir, 'Views', 'Shared'), { recursive: true })
+      const razorLayout = join(dir, 'Views', 'Shared', '_Layout.cshtml')
+      await fs.writeFile(
+        razorLayout,
+        '<html><body>\n  <main class="shell">\n    @* </main> *@\n    @RenderBody()\n  </main>\n</body></html>\n',
+        'utf8',
+      )
+      const delRazorOutlet = await runToolboxMutation({
+        kind: 'delete',
+        projectPath: dir,
+        target: { tagName: 'main', className: 'shell', fullPath: razorLayout },
+        dryRun: false,
+      })
+      assert.equal(delRazorOutlet.success, false)
+
+      // 6. Bảo vệ layout outlet cho Next.js {children}, Blazor @Body và Vue/Astro <slot>
+      for (const [name, markup] of [
+        ['layout.tsx', 'export default function Layout({ children }: any) { return <main className="app">{children}</main> }\n'],
+        ['MainLayout.razor', '<main class="blazor">@Body</main>\n'],
+        ['BaseLayout.astro', '<main class="astro"><slot /></main>\n'],
+      ]) {
+        const f = join(dir, name)
+        await fs.writeFile(f, markup, 'utf8')
+        const res = await runToolboxMutation({
+          kind: 'delete',
+          projectPath: dir,
+          target: { tagName: 'main', fullPath: f },
+          dryRun: false,
+        })
+        assert.equal(res.success, false, `phải chặn xoá thẻ chứa outlet trong ${name}`)
+      }
+
+      // 7. Inline insert (before/after), duplicate, reparent trên markup 1 dòng (pages.ts:541)
+      const oneLine = join(dir, 'one-line.html')
+      const oneLineInit = '<article><h3>Title</h3><p>Body text</p><button>OK</button></article>\n'
+      await fs.writeFile(oneLine, oneLineInit, 'utf8')
+
+      const dupInline = await runToolboxMutation({
+        kind: 'duplicate',
+        projectPath: dir,
+        target: { tagName: 'h3', textSnippet: 'Title', fullPath: oneLine },
+        dryRun: false,
+      })
+      assert.equal(dupInline.success, true)
+      assert.equal(
+        await fs.readFile(oneLine, 'utf8'),
+        '<article><h3>Title</h3><h3>Title</h3><p>Body text</p><button>OK</button></article>\n',
+      )
+
+      await fs.writeFile(oneLine, oneLineInit, 'utf8')
+      const insBefore = await runToolboxMutation({
+        kind: 'insert',
+        projectPath: dir,
+        target: { tagName: 'h3', textSnippet: 'Title', placement: 'before', fullPath: oneLine },
+        html: '<p>NEW</p>',
+        dryRun: false,
+      })
+      assert.equal(insBefore.success, true)
+      assert.equal(
+        await fs.readFile(oneLine, 'utf8'),
+        '<article><p>NEW</p><h3>Title</h3><p>Body text</p><button>OK</button></article>\n',
+      )
+
+      await fs.writeFile(oneLine, oneLineInit, 'utf8')
+      const insAfter = await runToolboxMutation({
+        kind: 'insert',
+        projectPath: dir,
+        target: { tagName: 'h3', textSnippet: 'Title', placement: 'after', fullPath: oneLine },
+        html: '<p>AFTER</p>',
+        dryRun: false,
+      })
+      assert.equal(insAfter.success, true)
+      assert.equal(
+        await fs.readFile(oneLine, 'utf8'),
+        '<article><h3>Title</h3><p>AFTER</p><p>Body text</p><button>OK</button></article>\n',
+      )
+
+      await fs.writeFile(oneLine, oneLineInit, 'utf8')
+      const reparentInlineSib = await runToolboxMutation({
+        kind: 'reparent',
+        projectPath: dir,
+        target: { tagName: 'button', textSnippet: 'OK', fullPath: oneLine },
+        targetSibling: { tagName: 'h3', textSnippet: 'Title', fullPath: oneLine },
+        placement: 'before',
+        dryRun: false,
+      })
+      assert.equal(reparentInlineSib.success, true)
+      assert.equal(
+        await fs.readFile(oneLine, 'utf8'),
+        '<article><button>OK</button><h3>Title</h3><p>Body text</p></article>\n',
+      )
+
+      const inlineParentFile = join(dir, 'inline-parent.html')
+      await fs.writeFile(inlineParentFile, '<section><div id="box"></div><span id="s1">Hi</span></section>\n', 'utf8')
+      const reparentInlineParent = await runToolboxMutation({
+        kind: 'reparent',
+        projectPath: dir,
+        target: { tagName: 'span', id: 's1', fullPath: inlineParentFile },
+        targetParent: { tagName: 'div', id: 'box', fullPath: inlineParentFile },
+        dryRun: false,
+      })
+      assert.equal(reparentInlineParent.success, true)
+      assert.equal(
+        await fs.readFile(inlineParentFile, 'utf8'),
+        '<section><div id="box"><span id="s1">Hi</span></div></section>\n',
+      )
+
+      // 8. Không chặn nhầm {children} ở component thường (Card.tsx) hoặc text chứa @Body trong MainLayout.razor
+      const cardComp = join(dir, 'Card.tsx')
+      await fs.writeFile(cardComp, 'export function Card({ children }: any) {\n  return <div className="card">{children}</div>\n}\n', 'utf8')
+      const delCard = await runToolboxMutation({
+        kind: 'delete',
+        projectPath: dir,
+        target: { tagName: 'div', className: 'card', fullPath: cardComp },
+        dryRun: false,
+      })
+      assert.equal(delCard.success, true, 'component thường dùng {children} phải xoá được bình thường')
+
+      const docRazor = join(dir, 'MainLayout.razor')
+      await fs.writeFile(docRazor, '<section><p id="hint">Dùng @Body trong Blazor</p><main>@Body</main></section>\n', 'utf8')
+      const delProseBody = await runToolboxMutation({
+        kind: 'delete',
+        projectPath: dir,
+        target: { tagName: 'p', id: 'hint', fullPath: docRazor },
+        dryRun: false,
+      })
+      assert.equal(delProseBody.success, true, 'văn bản chứa chữ @Body không được bị chặn nhầm là outlet')
+
+      // 9. backup: true tạo bản sao thật trong .pixelmind/backups/ chứa nội dung gốc trước khi ghi
+      const backupTarget = join(dir, 'backup-demo.html')
+      await fs.writeFile(backupTarget, '<p>Original V1</p>\n', 'utf8')
+      const writeWithBackup = await writeToolboxFile({
+        projectPath: dir,
+        fullPath: backupTarget,
+        text: '<p>Updated V2</p>\n',
+        backup: true,
+      })
+      assert.equal(writeWithBackup.success, true)
+      assert.ok(writeWithBackup.backupPath, 'phải trả về backupPath thật khi backup=true')
+      assert.match(writeWithBackup.backupPath.replace(/\\/g, '/'), /\.pixelmind\/backups\//)
+      assert.equal(await fs.readFile(writeWithBackup.backupPath, 'utf8'), '<p>Original V1</p>\n')
+
+      // 10. findAttributeSpan hỗ trợ thuộc tính framework (@click, [disabled]) không chèn trùng
+      const vueFile = join(dir, 'Btn.vue')
+      await fs.writeFile(vueFile, '<template><button id="b1" @click="oldFn" [disabled]="false">Go</button></template>\n', 'utf8')
+      const updFrameworkAttrs = await runToolboxMutation({
+        kind: 'attributes',
+        projectPath: dir,
+        target: { tagName: 'button', id: 'b1', fullPath: vueFile },
+        attributes: { '@click': 'newFn', '[disabled]': 'true' },
+        dryRun: false,
+      })
+      assert.equal(updFrameworkAttrs.success, true)
+      assert.equal(
+        await fs.readFile(vueFile, 'utf8'),
+        '<template><button id="b1" @click="newFn" [disabled]="true">Go</button></template>\n',
+      )
+    })
+  })
 })
 
 describe('02b. Kho Part tự tạo, lọc liên kết điều hướng, biến thể & Live Preview Sandbox', () => {

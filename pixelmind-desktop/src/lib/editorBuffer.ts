@@ -116,8 +116,11 @@ class EditorBufferManager {
   private autoSaveTimer: number | null = null
   private savingNow = false
   private lastSavedAt: number | null = null
+  private currentProjectPath: string | null = null
 
-  setProjectPath(_projectPath: string | null) {}
+  setProjectPath(projectPath: string | null) {
+    this.currentProjectPath = projectPath
+  }
 
   setAutoSave(enabled: boolean, delayMs?: number) {
     this.autoSaveEnabled = enabled
@@ -289,21 +292,22 @@ class EditorBufferManager {
     this.savedActionIds.delete(action.id)
 
     // Ghi lại toàn bộ tệp trước thay đổi (thao tác Hộp công cụ)
-    if (action.dom && action.fileEdits && action.fileEdits.length > 0) {
+    const undoProjectPath = action.projectPath || this.currentProjectPath || ''
+    if (undoProjectPath && action.dom && action.fileEdits && action.fileEdits.length > 0) {
       for (const edit of action.fileEdits) {
         void api.toolbox
           .writeFile({
-            projectPath: action.projectPath,
+            projectPath: undoProjectPath,
             fullPath: edit.fullPath,
             text: edit.before,
             backup: true,
           })
           .catch(() => {})
       }
-    } else if (action.dom && action.sourceLoc && action.fileBefore !== undefined) {
+    } else if (undoProjectPath && action.dom && action.sourceLoc && action.fileBefore !== undefined) {
       void api.toolbox
         .writeFile({
-          projectPath: action.projectPath,
+          projectPath: undoProjectPath,
           fullPath: action.sourceLoc.fullPath,
           text: action.fileBefore,
           backup: true,
@@ -330,21 +334,22 @@ class EditorBufferManager {
     this.savedActionIds.delete(action.id)
 
     // Ghi lại toàn bộ tệp sau thay đổi (thao tác Hộp công cụ)
-    if (action.dom && action.fileEdits && action.fileEdits.length > 0) {
+    const redoProjectPath = action.projectPath || this.currentProjectPath || ''
+    if (redoProjectPath && action.dom && action.fileEdits && action.fileEdits.length > 0) {
       for (const edit of action.fileEdits) {
         void api.toolbox
           .writeFile({
-            projectPath: action.projectPath,
+            projectPath: redoProjectPath,
             fullPath: edit.fullPath,
             text: edit.after,
             backup: true,
           })
           .catch(() => {})
       }
-    } else if (action.dom && action.sourceLoc && action.fileAfter !== undefined) {
+    } else if (redoProjectPath && action.dom && action.sourceLoc && action.fileAfter !== undefined) {
       void api.toolbox
         .writeFile({
-          projectPath: action.projectPath,
+          projectPath: redoProjectPath,
           fullPath: action.sourceLoc.fullPath,
           text: action.fileAfter,
           backup: true,
