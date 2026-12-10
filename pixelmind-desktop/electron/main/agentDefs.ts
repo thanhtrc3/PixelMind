@@ -18,6 +18,8 @@ export interface AgentBuildOptions {
   imagePaths?: string[]
   extraDirs?: string[]
   cwd: string
+  /** Mặc định false — chỉ gắn cờ bypass permissions khi người dùng opt-in rõ ràng. */
+  allowUnsafePermissions?: boolean
 }
 
 export interface AgentDef {
@@ -56,11 +58,11 @@ export const AGENT_DEFS: AgentDef[] = [
     promptViaStdin: true,
     supportsImages: true,
     supportsRun: true,
-    buildArgs: ({ prompt: _prompt, model, sessionId, imagePaths }) => [
+    buildArgs: ({ prompt: _prompt, model, sessionId, imagePaths, allowUnsafePermissions }) => [
       'run',
       '--format',
       'json',
-      '--auto',
+      ...(allowUnsafePermissions ? ['--auto'] : []),
       ...stdinModel(model),
       ...(sessionId ? ['-s', sessionId] : []),
       ...(imagePaths?.length ? imagePaths.flatMap((file) => ['-f', file]) : []),
@@ -95,14 +97,13 @@ export const AGENT_DEFS: AgentDef[] = [
     supportsImages: true,
     supportsRun: true,
     fallbackModels: ['sonnet', 'opus', 'haiku'],
-    buildArgs: ({ prompt, model, sessionId }) => [
+    buildArgs: ({ prompt, model, sessionId, allowUnsafePermissions }) => [
       '-p',
       prompt,
       '--output-format',
       'stream-json',
       '--verbose',
-      '--permission-mode',
-      'bypassPermissions',
+      ...(allowUnsafePermissions ? ['--permission-mode', 'bypassPermissions'] : []),
       ...(model ? ['--model', model] : []),
       ...(sessionId ? ['--resume', sessionId] : []),
     ],
@@ -119,12 +120,12 @@ export const AGENT_DEFS: AgentDef[] = [
     promptViaStdin: true,
     supportsImages: true,
     supportsRun: true,
-    buildArgs: ({ model }) => [
+    buildArgs: ({ model, allowUnsafePermissions }) => [
       '--print',
       '--output-format',
       'stream-json',
       '--stream-partial-output',
-      '--force',
+      ...(allowUnsafePermissions ? ['--force'] : []),
       ...(model ? ['--model', model] : []),
     ],
   },
@@ -138,8 +139,8 @@ export const AGENT_DEFS: AgentDef[] = [
     promptViaStdin: true,
     supportsImages: false,
     supportsRun: true,
-    buildArgs: ({ model }) => [
-      '--allow-all-tools',
+    buildArgs: ({ model, allowUnsafePermissions }) => [
+      ...(allowUnsafePermissions ? ['--allow-all-tools'] : []),
       '--output-format',
       'json',
       ...(model ? ['--model', model] : []),
@@ -156,11 +157,11 @@ export const AGENT_DEFS: AgentDef[] = [
     promptViaStdin: true,
     supportsImages: false,
     supportsRun: true,
-    buildArgs: ({ model, cwd }) => [
+    buildArgs: ({ model, cwd, allowUnsafePermissions }) => [
       '-p',
       '--output-format',
       'stream-json',
-      '--yolo',
+      ...(allowUnsafePermissions ? ['--yolo'] : []),
       '-w',
       cwd,
       ...(model ? ['--model', model] : []),
@@ -177,11 +178,10 @@ export const AGENT_DEFS: AgentDef[] = [
     supportsImages: true,
     supportsRun: true,
     fallbackModels: ['gemini-3.5-flash-lite', 'gemini-2.5-pro', 'gemini-2.5-flash'],
-    buildArgs: ({ model }) => [
+    buildArgs: ({ model, allowUnsafePermissions }) => [
       '-p',
       ' ',
-      '-y',
-      '--skip-trust',
+      ...(allowUnsafePermissions ? ['-y', '--skip-trust'] : []),
       ...(model ? ['--model', model] : []),
     ],
   },
@@ -195,10 +195,10 @@ export const AGENT_DEFS: AgentDef[] = [
     promptViaStdin: false,
     supportsImages: false,
     supportsRun: true,
-    buildArgs: ({ prompt, model }) => [
+    buildArgs: ({ prompt, model, allowUnsafePermissions }) => [
       '--message',
       prompt,
-      '--yes',
+      ...(allowUnsafePermissions ? ['--yes'] : []),
       '--no-pretty',
       '--no-auto-commits',
       ...(model ? ['--model', model] : []),
@@ -214,10 +214,10 @@ export const AGENT_DEFS: AgentDef[] = [
     promptViaStdin: false,
     supportsImages: false,
     supportsRun: true,
-    buildArgs: ({ prompt, model }) => [
+    buildArgs: ({ prompt, model, allowUnsafePermissions }) => [
       '-p',
       prompt,
-      '-y',
+      ...(allowUnsafePermissions ? ['-y'] : []),
       ...(model ? ['--model', model] : []),
     ],
   },
@@ -226,16 +226,16 @@ export const AGENT_DEFS: AgentDef[] = [
     name: 'DeepSeek TUI',
     bin: 'deepseek',
     fallbackBins: ['codewhale'],
-    description: 'DeepSeek CLI (plain text, --auto)',
+    description: 'DeepSeek CLI (plain text)',
     versionArgs: ['--version'],
     streamFormat: 'plain',
     promptViaStdin: false,
     supportsImages: false,
     supportsRun: true,
     fallbackModels: ['deepseek-v4-pro', 'deepseek-v4-flash'],
-    buildArgs: ({ prompt, model }) => [
+    buildArgs: ({ prompt, model, allowUnsafePermissions }) => [
       'exec',
-      '--auto',
+      ...(allowUnsafePermissions ? ['--auto'] : []),
       ...(model ? ['--model', model] : []),
       prompt,
     ],
@@ -250,7 +250,11 @@ export const AGENT_DEFS: AgentDef[] = [
     promptViaStdin: false,
     supportsImages: false,
     supportsRun: true,
-    buildArgs: ({ prompt }) => ['-x', prompt, '--dangerously-allow-all'],
+    buildArgs: ({ prompt, allowUnsafePermissions }) => [
+      '-x',
+      prompt,
+      ...(allowUnsafePermissions ? ['--dangerously-allow-all'] : []),
+    ],
   },
   {
     id: 'antigravity',

@@ -6270,6 +6270,7 @@ ipcMain.handle('ai:test', async (_e, projectPath?: string) => {
 })
 
 ipcMain.handle('ai:chat:start', async (event, request: AiChatStartRequest) => {
+  assertTrustedIpcSender(event)
   if (!request.projectPath) throw new Error('Thiếu thư mục dự án để chạy AI.')
   await requireOpenedProject(request.projectPath)
   return startChat(request, (chatEvent) => {
@@ -6383,6 +6384,7 @@ ipcMain.handle('ai:cost:setBudget', async (_e, projectId: string, budgetTokens: 
 ipcMain.handle('ai:cost:reset', async (_e, projectId?: string) => resetCostStats(projectId))
 
 ipcMain.handle('ai:cli:run', async (event, request: AiCliRunRequest) => {
+  assertTrustedIpcSender(event)
   await requireOpenedProject(request.projectPath)
   return runCliAgent(request, (cliEvent) => {
     if (!event.sender.isDestroyed()) {
@@ -6391,7 +6393,10 @@ ipcMain.handle('ai:cli:run', async (event, request: AiCliRunRequest) => {
   })
 })
 
-ipcMain.handle('ai:cli:stop', async (_e, id: string) => stopCliAgent(id))
+ipcMain.handle('ai:cli:stop', async (event, id: string) => {
+  assertTrustedIpcSender(event)
+  return stopCliAgent(id)
+})
 
 ipcMain.handle('ai:cli:detect', async (_e, force?: boolean) => detectInstalledClis(force))
 
@@ -6401,7 +6406,8 @@ ipcMain.handle('ai:key:save', async (_e, key: string, provider?: string) =>
   saveApiKey(key, provider as never),
 )
 
-ipcMain.handle('ai:ws:send', async (_e, message: unknown) => {
+ipcMain.handle('ai:ws:send', async (event, message: unknown) => {
+  assertTrustedIpcSender(event)
   return ideWsBridge.send(message as never)
 })
 

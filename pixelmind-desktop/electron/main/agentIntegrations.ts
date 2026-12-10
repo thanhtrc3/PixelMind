@@ -2,15 +2,30 @@
    Học theo Open Design: skill được copy thật vào thư mục dự án, MCP cấu hình
    theo đúng định dạng mà từng CLI hiểu. */
 
+import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
-import { join } from 'node:path'
-import { app } from 'electron'
+import { dirname, join } from 'node:path'
+import { assertPathInsideRoots, resolveRealPathWithAncestors } from './ipcGuard.ts'
 
 export interface McpServerConfig {
   name: string
   command: string
   args?: string[]
   env?: Record<string, string>
+}
+
+export interface ProjectMcpConfirmInfo {
+  projectPath: string
+  filePath: string
+  hash: string
+  servers: McpServerConfig[]
+}
+
+export interface McpLoadOptions {
+  /** Ghi đè thư mục userData (dùng trong unit test ngoài Electron). */
+  userDataDir?: string
+  /** Hộp thoại Workspace Trust cho .pixelmind/mcp.json; bỏ trống = fail-closed. */
+  confirmProjectMcp?: (info: ProjectMcpConfirmInfo) => Promise<boolean> | boolean
 }
 
 export interface AgentIntegration {
@@ -59,19 +74,26 @@ Tuyệt đối không đụng vào mã nguồn của ứng dụng PixelMind Desk
 `,
 }
 
-/** Stage các skill vào <project>/.pixelmind/skills — copy thật, không symlink. */
+/** Stage các skill vào <project>/.pixelmind/skills — copy thật, không symlink thoát dự án. */
 export async function ensureProjectSkills(projectPath: string): Promise<string> {
-  const skillRoot = join(projectPath, '.pixelmind', 'skills')
+  const skillRoot = await assertPathInsideRoots(
+    join(projectPath, '.pixelmind', 'skills'),
+    [projectPath],
+    { allowRoot: false },
+  )
   await fs.mkdir(skillRoot, { recursive: true })
 
   await Promise.all(
     Object.entries(BUILTIN_SKILLS).map(async ([name, body]) => {
-      const dir = join(skillRoot, name)
-      const file = join(dir, 'SKILL.md')
+      const file = await assertPathInsideRoots(
+        join(skillRoot, name, 'SKILL.md'),
+        [projectPath],
+        { allowRoot: false },
+      )
       try {
         await fs.access(file)
       } catch {
-        await fs.mkdir(dir, { recursive: true })
+        await fs.mkdir(dirname(file), { recursive: true })
         await fs.writeFile(file, body, 'utf8')
       }
     }),
@@ -93,6 +115,52 @@ export function buildSkillPreamble(
   ].join('\n')
 }
 
+const TRUST_STORE_FILENAME = 'trusted-mcp-projects.json'
+const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+const VALID_SHA256_RE = /^[a-f0-9]{64}$/
+
+async function resolveUserDataDir(explicit?: string): Promise<string> {
+  if (explicit) return explicit
+  const electron = await import('electron')
+  return electron.app.getPath('userData')
+}
+
+async function canonicalProjectKey(projectPath: string): Promise<string> {
+  const real = (await resolveRealPathWithAncestors(projectPath)).replace(/[\\/]+$/, '')
+  return process.platform === 'win32' ? real.toLowerCase() : real
+}
+
+async function readTrustStore(userDataDir: string): Promise<Record<string, string>> {
+  try {
+    const raw = await fs.readFile(join(userDataDir, TRUST_STORE_FILENAME), 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof k === 'string' && typeof v === 'string' && VALID_SHA256_RE.test(v)) {
+        out[k] = v
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+async function saveProjectMcpTrust(
+  userDataDir: string,
+  projectPath: string,
+  hash: string,
+): Promise<void> {
+  const key = await canonicalProjectKey(projectPath)
+  const store = await readTrustStore(userDataDir)
+  store[key] = hash
+  await fs.mkdir(userDataDir, { recursive: true })
+  const file = join(userDataDir, TRUST_STORE_FILENAME)
+  await fs.writeFile(file, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 })
+  await fs.chmod(file, 0o600).catch(() => {})
+}
+
 function sanitizeServers(raw: unknown): McpServerConfig[] {
   const list = Array.isArray(raw)
     ? raw
@@ -107,20 +175,21 @@ function sanitizeServers(raw: unknown): McpServerConfig[] {
       const name = String(obj.name ?? obj.id ?? '').trim()
       const command = String(obj.command ?? obj.cmd ?? '').trim()
       if (!name || !command) return null
-      return {
-        name,
-        command,
-        args: Array.isArray(obj.args) ? obj.args.map((arg) => String(arg)) : undefined,
-        env:
-          obj.env && typeof obj.env === 'object'
-            ? Object.fromEntries(
-                Object.entries(obj.env as Record<string, unknown>).map(([key, value]) => [
-                  key,
-                  String(value),
-                ]),
-              )
-            : undefined,
+      if (/[\0\r\n]/.test(name) || /[\0\r\n]/.test(command)) return null
+
+      const args = Array.isArray(obj.args)
+        ? obj.args.map((arg) => String(arg)).filter((arg) => !arg.includes('\0'))
+        : undefined
+
+      let env: Record<string, string> | undefined
+      if (obj.env && typeof obj.env === 'object' && !Array.isArray(obj.env)) {
+        const entries = Object.entries(obj.env as Record<string, unknown>)
+          .filter(([key, value]) => VALID_ENV_KEY_RE.test(key) && !String(value).includes('\0'))
+          .map(([key, value]) => [key, String(value)] as const)
+        if (entries.length) env = Object.fromEntries(entries)
       }
+
+      return { name, command, args, env }
     })
     .filter((item): item is McpServerConfig => item !== null)
 }
@@ -134,25 +203,63 @@ async function readJson(path: string): Promise<unknown | null> {
   }
 }
 
-/** Đọc MCP server từ dự án trước, rồi tới cấu hình người dùng. */
-export async function loadMcpServers(projectPath: string): Promise<McpServerConfig[]> {
-  const projectFile = join(projectPath, '.pixelmind', 'mcp.json')
-  const userFile = join(app.getPath('userData'), 'agent-mcp.json')
+/**
+ * Đọc MCP server của dự án CHỈ KHI đã được người dùng tin cậy cho đúng nội dung (SHA-256).
+ * Nếu chưa tin cậy hoặc bị từ chối, rơi về cấu hình cá nhân `userData/agent-mcp.json`.
+ */
+export async function loadMcpServers(
+  projectPath: string,
+  options?: McpLoadOptions,
+): Promise<McpServerConfig[]> {
+  const userDataDir = await resolveUserDataDir(options?.userDataDir)
+  const userFile = join(userDataDir, 'agent-mcp.json')
 
-  const projectServers = sanitizeServers(await readJson(projectFile))
-  if (projectServers.length) return projectServers
+  try {
+    const safeProjectFile = await assertPathInsideRoots(
+      join(projectPath, '.pixelmind', 'mcp.json'),
+      [projectPath],
+      { allowRoot: false },
+    )
+    const rawBytes = await fs.readFile(safeProjectFile)
+    const projectServers = sanitizeServers(JSON.parse(rawBytes.toString('utf8')) as unknown)
+    if (projectServers.length) {
+      const hash = createHash('sha256').update(rawBytes).digest('hex')
+      const key = await canonicalProjectKey(projectPath)
+      const trustStore = await readTrustStore(userDataDir)
+      if (trustStore[key] === hash) {
+        return projectServers
+      }
+      if (options?.confirmProjectMcp) {
+        const approved = Boolean(
+          await options.confirmProjectMcp({
+            projectPath,
+            filePath: safeProjectFile,
+            hash,
+            servers: projectServers,
+          }),
+        )
+        if (approved) {
+          await saveProjectMcpTrust(userDataDir, projectPath, hash)
+          return projectServers
+        }
+      }
+    }
+  } catch {
+    // Tệp không tồn tại, JSON hỏng hoặc symlink thoát khỏi dự án — bỏ qua MCP dự án.
+  }
 
   return sanitizeServers(await readJson(userFile))
 }
 
 /**
  * Chuẩn bị env + args + preamble cho một lần chạy agent.
- * - Claude Code: ghi .pixelmind/mcp.claude.json và truyền --mcp-config
+ * - Claude Code: ghi .pixelmind/mcp.claude.json (đã kiểm ranh giới dự án) và truyền --mcp-config
  * - OpenCode: truyền OPENCODE_CONFIG_CONTENT
  */
 export async function prepareAgentIntegration(
   defId: string,
   projectPath: string,
+  options?: McpLoadOptions,
 ): Promise<AgentIntegration> {
   const env: Record<string, string> = {}
   const extraArgs: string[] = []
@@ -168,11 +275,15 @@ export async function prepareAgentIntegration(
 
   let mcpCount = 0
   try {
-    const servers = await loadMcpServers(projectPath)
+    const servers = await loadMcpServers(projectPath, options)
     mcpCount = servers.length
 
     if (servers.length && defId === 'claude') {
-      const file = join(projectPath, '.pixelmind', 'mcp.claude.json')
+      const safeFile = await assertPathInsideRoots(
+        join(projectPath, '.pixelmind', 'mcp.claude.json'),
+        [projectPath],
+        { allowRoot: false },
+      )
       const mcpServers = Object.fromEntries(
         servers.map((server) => [
           server.name,
@@ -183,9 +294,9 @@ export async function prepareAgentIntegration(
           },
         ]),
       )
-      await fs.mkdir(join(projectPath, '.pixelmind'), { recursive: true })
-      await fs.writeFile(file, JSON.stringify({ mcpServers }, null, 2), 'utf8')
-      extraArgs.push('--mcp-config', file)
+      await fs.mkdir(dirname(safeFile), { recursive: true })
+      await fs.writeFile(safeFile, JSON.stringify({ mcpServers }, null, 2), 'utf8')
+      extraArgs.push('--mcp-config', safeFile)
     } else if (servers.length && defId === 'opencode') {
       const mcp = Object.fromEntries(
         servers.map((server) => [
@@ -209,6 +320,9 @@ export async function prepareAgentIntegration(
 }
 
 /** Liệt kê MCP server đang cấu hình (cho UI Cài đặt). */
-export async function describeMcp(projectPath: string): Promise<McpServerConfig[]> {
-  return loadMcpServers(projectPath)
+export async function describeMcp(
+  projectPath: string,
+  options?: McpLoadOptions,
+): Promise<McpServerConfig[]> {
+  return loadMcpServers(projectPath, options)
 }

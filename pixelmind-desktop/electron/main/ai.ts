@@ -1,4 +1,4 @@
-import { app } from 'electron'
+import { app, BrowserWindow, dialog } from 'electron'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -1163,7 +1163,42 @@ export function startChat(
           await loadAgentSessions()
           const projectPath = request.projectPath || process.cwd()
           emit({ type: 'status', id, text: 'Đang chuẩn bị Skills & MCP…', phase: 'prepare' })
-          const integration = await prepareAgentIntegration(def.id, projectPath)
+          const integration = await prepareAgentIntegration(def.id, projectPath, {
+            confirmProjectMcp: async ({ filePath, servers }) => {
+              const preview = servers
+                .slice(0, 6)
+                .map((s) => `• ${s.name}: ${[s.command, ...(s.args ?? [])].join(' ')}`)
+                .join('\n')
+              const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+              const dialogOptions: Electron.MessageBoxOptions = {
+                type: 'warning',
+                title: 'Xác nhận tin cậy MCP của dự án',
+                message: 'Dự án này khai báo tệp cấu hình MCP (.pixelmind/mcp.json).',
+                detail:
+                  `Tệp: ${filePath}\n\nCác lệnh sẽ chạy khi bật MCP:\n${preview}` +
+                  (servers.length > 6 ? `\n… và ${servers.length - 6} server khác` : '') +
+                  '\n\nChỉ chọn "Tin cậy & Nạp" nếu bạn tin tưởng nguồn gốc dự án này.',
+                buttons: ['Từ chối (Bỏ qua MCP dự án)', 'Tin cậy & Nạp MCP'],
+                defaultId: 0,
+                cancelId: 0,
+                noLink: true,
+              }
+              const res = win
+                ? await dialog.showMessageBox(win, dialogOptions)
+                : await dialog.showMessageBox(dialogOptions)
+              const approved = res.response === 1
+              void recordAudit({
+                type: 'cli',
+                projectId: request.projectId,
+                summary: approved
+                  ? `Người dùng đã tin cậy .pixelmind/mcp.json (${servers.length} server)`
+                  : `Đã từ chối nạp .pixelmind/mcp.json từ dự án chưa tin cậy`,
+                ok: approved,
+                detail: filePath,
+              })
+              return approved
+            },
+          })
           const staged = [
             integration.skillCount ? `${integration.skillCount} skill` : '',
             integration.mcpCount ? `${integration.mcpCount} MCP` : '',

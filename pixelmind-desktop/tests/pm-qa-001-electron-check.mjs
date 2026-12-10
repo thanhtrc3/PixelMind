@@ -216,6 +216,41 @@ await check('S12 PM-QA-006: toolbox:mutate qua IPC thật chặn traversal curre
   }
 })
 
+await check('S13 PM-QA-008: ai:cli:run chặn NODE_OPTIONS/--yolo và ai:ws:send từ chối khi chưa xác thực', async () => {
+  const res = await win.evaluate(async (projectPath) => {
+    const captureCliError = (req) =>
+      new Promise((resolve) => {
+        let errorText = ''
+        const unsub = window.pixelmind.ai.cli.onEvent((ev) => {
+          if (ev.type === 'error' && ev.text) errorText = ev.text
+          if (ev.type === 'exit') {
+            unsub()
+            resolve({ code: ev.code, errorText })
+          }
+        })
+        void window.pixelmind.ai.cli.run(req)
+      })
+
+    const badEnv = await captureCliError({
+      binary: 'claude',
+      args: ['--version'],
+      projectPath,
+      env: { NODE_OPTIONS: '--require ./evil.js' },
+    })
+    const badArg = await captureCliError({
+      binary: 'claude',
+      args: ['--yolo'],
+      projectPath,
+    })
+    const wsSent = await window.pixelmind.ai.ws.send({ type: 'context', message: 'secret' })
+    return { badEnv, badArg, wsSent }
+  }, proj)
+  assert(res.badEnv.code === 1 && /môi trường|không được phép/i.test(res.badEnv.errorText), `env không bị chặn: ${JSON.stringify(res.badEnv)}`)
+  assert(res.badArg.code === 1 && /cờ|tham số|không được phép/i.test(res.badArg.errorText), `flag không bị chặn: ${JSON.stringify(res.badArg)}`)
+  assert(res.wsSent === false, `ai:ws:send không được gửi khi chưa xác thực: ${res.wsSent}`)
+  return 'env blocked, --yolo blocked, ws unauthenticated=false'
+})
+
 log('\n== Phần 2: tương tác Canvas qua cầu postMessage (inspector thật) ==')
 await win.locator('button[title*="chế độ Soi phần tử"]').first().click()
 await win.waitForTimeout(400)

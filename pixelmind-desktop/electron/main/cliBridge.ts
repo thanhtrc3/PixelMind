@@ -1,6 +1,5 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { promisify } from 'node:util'
 import type { AiCliEvent, AiCliRunRequest, DetectedCli } from '../../shared/ai'
 import {
   AGENT_DEFS,
@@ -10,46 +9,36 @@ import {
   type AgentStreamFormat,
 } from './agentDefs'
 import { recordAudit } from './aiAudit'
+import {
+  buildSafeSpawnCommand,
+  resolveBinaryFromPath,
+  validateCliRunArgs,
+  validateCliRunEnv,
+  validateSafeCliOptionValue,
+} from './cliSecurity'
 import { requireOpenedProject } from './store'
 
-const execFileAsync = promisify(execFile)
-
-const LOOKUP_CMD = process.platform === 'win32' ? 'where.exe' : 'which'
 const DEFAULT_AGENT_TIMEOUT_MS = 10 * 60_000
 
 const activeCliProcesses = new Map<string, { proc: ChildProcess; timer?: NodeJS.Timeout }>()
 
-/** Quote một tham số cho cmd.exe (dùng khi phải chạy shim .cmd/.bat trên Windows). */
-function quoteForCmd(value: string): string {
-  if (value === '') return '""'
-  const clean = value.replace(/\r?\n/g, ' ')
-  if (!/[\s"&|<>^()%!]/.test(clean)) return clean
-  return `"${clean.replace(/"/g, '""').replace(/%/g, '%%')}"`
-}
-
 /**
- * Trên Windows, các CLI cài qua npm là shim .cmd/.bat và KHÔNG thể spawn trực tiếp
- * bằng shell:false. Chạy qua cmd.exe với command line được quote thủ công.
+ * Spawn binary an toàn với `shell: false`.
+ * Trên Windows, shim `.cmd`/`.bat` của npm/pnpm/yarn được phân giải trực tiếp sang `node.exe <script.js>`
+ * hoặc `.exe` đích — tuyệt đối không đi qua `cmd.exe` để tránh bung `%VAR%`.
  */
 function spawnBinary(
   binaryPath: string,
   args: string[],
   options: Parameters<typeof spawn>[2],
+  excludedProjectPath?: string,
 ): ChildProcess {
-  const isShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binaryPath)
-  if (!isShim) return spawn(binaryPath, args, options)
-
-  const comspec = process.env.ComSpec || 'cmd.exe'
-  const inner = [binaryPath, ...args].map(quoteForCmd).join(' ')
-  if (inner.length > 7000) {
-    throw new Error(
-      `Lệnh quá dài cho shim .cmd trên Windows (${inner.length} ký tự, giới hạn ~8191). ` +
-        'Hãy giảm ngữ cảnh gửi kèm hoặc chọn CLI nhận prompt qua stdin (ví dụ OpenCode).',
-    )
-  }
-  return spawn(comspec, [`/d /s /c "${inner}"`], {
+  const spec = buildSafeSpawnCommand(binaryPath, args, {
+    excludedRoots: excludedProjectPath ? [excludedProjectPath] : [],
+  })
+  return spawn(spec.command, spec.args, {
     ...options,
-    windowsVerbatimArguments: true,
+    shell: false,
   })
 }
 
@@ -66,34 +55,11 @@ function firstLine(text: string): string {
   )
 }
 
-/** Trên Windows, ưu tiên .exe rồi .cmd/.bat — bỏ qua shim bash không có phần mở rộng. */
-function rankCandidate(candidate: string): number {
-  if (process.platform !== 'win32') return 0
-  const lower = candidate.toLowerCase()
-  if (lower.endsWith('.exe')) return 0
-  if (lower.endsWith('.cmd') || lower.endsWith('.bat')) return 1
-  return 2
-}
-
-/** Tìm đường dẫn thật của binary: ưu tiên bin chính, rồi tới fallbackBins. */
-async function resolveBinary(def: AgentDef): Promise<string | null> {
-  for (const bin of [def.bin, ...(def.fallbackBins ?? [])]) {
-    try {
-      const { stdout } = await execFileAsync(LOOKUP_CMD, [bin], {
-        timeout: 2500,
-        windowsHide: true,
-      })
-      const candidates = stdout
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .sort((a, b) => rankCandidate(a) - rankCandidate(b))
-      if (candidates.length) return candidates[0]
-    } catch {
-      // thử binary kế tiếp
-    }
-  }
-  return null
+/** Tìm đường dẫn thật của binary chỉ trong PATH hệ thống (không quét CWD / projectPath). */
+async function resolveBinary(def: AgentDef, excludedProjectPath?: string): Promise<string | null> {
+  return resolveBinaryFromPath([def.bin, ...(def.fallbackBins ?? [])], {
+    excludedRoots: excludedProjectPath ? [excludedProjectPath] : [],
+  })
 }
 
 /** Một dòng có giống số phiên bản không (tránh nhầm thông báo lỗi thành version). */
@@ -643,11 +609,25 @@ export function runAgent(
     return { id, done: Promise.resolve(1) }
   }
 
+  let safeModel: string | undefined
+  let safeSessionId: string | undefined
+  try {
+    safeModel = validateSafeCliOptionValue(options.model, 'model')
+    safeSessionId = validateSafeCliOptionValue(options.sessionId, 'sessionId')
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    setTimeout(() => {
+      onEvent({ id, type: 'error', text: message })
+      onEvent({ id, type: 'exit', code: 1 })
+    }, 10)
+    return { id, done: Promise.resolve(1) }
+  }
+
   const args = [
     ...def.buildArgs({
       prompt: options.prompt,
-      model: options.model,
-      sessionId: options.sessionId,
+      model: safeModel,
+      sessionId: safeSessionId,
       imagePaths: options.imagePaths,
       cwd: options.projectPath,
     }),
@@ -681,16 +661,27 @@ export function runAgent(
   }
 
   const done = (async (): Promise<number | null> => {
-    const binaryPath = (await resolveBinary(def)) ?? def.bin
+    const binaryPath = await resolveBinary(def, options.projectPath)
+    if (!binaryPath) {
+      const message = `Không tìm thấy "${def.bin}" trong PATH hệ thống (từ chối chạy lệnh trong thư mục dự án).`
+      onEvent({ id, type: 'error', text: message })
+      onEvent({ id, type: 'exit', code: 1 })
+      return 1
+    }
     let proc: ChildProcess
     try {
-      proc = spawnBinary(binaryPath, args, {
-        cwd: options.projectPath,
-        shell: false,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        env: { ...process.env, ...(options.extraEnv ?? {}) },
-      })
+      proc = spawnBinary(
+        binaryPath,
+        args,
+        {
+          cwd: options.projectPath,
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: { ...process.env, ...(options.extraEnv ?? {}) },
+        },
+        options.projectPath,
+      )
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       onEvent({ id, type: 'error', text: message })
@@ -836,8 +827,8 @@ export async function runCliAgent(
   }
 
   const def = findAgentDefByBinary(request.binary)
-  if (!def) {
-    const errorMsg = `Lệnh thực thi không hợp lệ: "${request.binary}". Hãy chọn một CLI agent đã đăng ký.`
+  if (!def || !def.supportsRun) {
+    const errorMsg = `Lệnh thực thi không hợp lệ hoặc chưa hỗ trợ chạy: "${request.binary}". Hãy chọn một CLI agent đã đăng ký.`
     void recordAudit({
       type: 'cli',
       summary: `CLI bị từ chối: ${request.binary}`,
@@ -851,18 +842,51 @@ export async function runCliAgent(
     return { id }
   }
 
-  const timeoutMs = request.timeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS
+  let safeArgs: string[]
+  let safeEnv: Record<string, string>
+  try {
+    safeArgs = validateCliRunArgs(request.args)
+    safeEnv = validateCliRunEnv(request.env)
+  } catch (error) {
+    const errorMsg = error instanceof Error ? error.message : 'Tham số hoặc môi trường CLI không hợp lệ.'
+    void recordAudit({
+      type: 'cli',
+      summary: `CLI bị từ chối tham số/môi trường: ${request.binary}`,
+      ok: false,
+      detail: errorMsg,
+    })
+    setTimeout(() => {
+      onEvent({ id, type: 'error', text: errorMsg })
+      onEvent({ id, type: 'exit', code: 1 })
+    }, 10)
+    return { id }
+  }
+
+  const rawTimeout = Number(request.timeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS)
+  const timeoutMs = Number.isFinite(rawTimeout)
+    ? Math.min(DEFAULT_AGENT_TIMEOUT_MS, Math.max(1000, Math.round(rawTimeout)))
+    : DEFAULT_AGENT_TIMEOUT_MS
   const startedAt = Date.now()
 
   try {
-    const binaryPath = (await resolveBinary(def)) ?? request.binary
-    const proc = spawnBinary(binaryPath, request.args, {
-      cwd: request.projectPath,
-      shell: false,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      env: { ...process.env, ...(request.env ?? {}) },
-    })
+    const binaryPath = await resolveBinary(def, request.projectPath)
+    if (!binaryPath) {
+      throw new Error(
+        `Không tìm thấy "${def.bin}" trong PATH hệ thống (từ chối fallback chạy lệnh trong thư mục dự án).`,
+      )
+    }
+    const proc = spawnBinary(
+      binaryPath,
+      safeArgs,
+      {
+        cwd: request.projectPath,
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: { ...process.env, ...safeEnv },
+      },
+      request.projectPath,
+    )
 
     const timer = setTimeout(() => {
       stopCliAgent(id)
@@ -877,7 +901,7 @@ export async function runCliAgent(
 
     void recordAudit({
       type: 'cli',
-      summary: `Chạy CLI Agent: ${request.binary} ${request.args.slice(0, 3).join(' ')}`,
+      summary: `Chạy CLI Agent: ${request.binary} ${safeArgs.slice(0, 3).join(' ')}`,
       ok: true,
       detail: `PID: ${proc.pid}, CWD: ${request.projectPath}`,
     })
