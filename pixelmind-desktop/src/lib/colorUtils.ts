@@ -65,6 +65,28 @@ export function rgbaToHex(rgbaStr: string): string {
   )
 }
 
+/** Chuẩn hoá giá trị CSS để so sánh bẩn/gốc (khớp `#rgb`/`#rrggbb` ↔ `rgb(r, g, b)` và `rgba(..., 1)`, giữ nguyên alpha < 1). */
+export function normalizeCssValueForCompare(raw: string): string {
+  const s = (raw ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+  if (!s) return ''
+  if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/.test(s)) {
+    const hex = normalizeHex(s)
+    const r = parseInt(hex.slice(1, 3), 16)
+    const g = parseInt(hex.slice(3, 5), 16)
+    const b = parseInt(hex.slice(5, 7), 16)
+    return `rgb(${r}, ${g}, ${b})`
+  }
+  const rgbMatch = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$/)
+  if (rgbMatch) {
+    const r = Number(rgbMatch[1])
+    const g = Number(rgbMatch[2])
+    const b = Number(rgbMatch[3])
+    const a = rgbMatch[4] === undefined ? 1 : Number(rgbMatch[4])
+    return a === 1 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${a})`
+  }
+  return s
+}
+
 /**
  * Gọi EyeDropper API để hút màu từ màn hình
  * @returns ColorPickResult nếu chọn thành công, null nếu người dùng nhấn Esc hủy, hoặc ném lỗi nếu không được cấp quyền / không hỗ trợ

@@ -1,6 +1,6 @@
 import { api } from '../lib/bridge'
 import { requestFromIframe, sendToIframe } from '../lib/iframeBridge'
-import { useEffect, useRef, useState, useCallback, useMemo } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom'
 import {
   clampFloatingRect,
@@ -87,6 +87,7 @@ import { SmartGuidesOverlay } from './canvas/SmartGuidesOverlay'
 import EyedropperResultModal from './canvas/EyedropperResultModal'
 import {
   pickColorWithEyeDropper,
+  normalizeCssValueForCompare,
   normalizeHex,
   hexToRgba,
   type ColorPickResult,
@@ -279,6 +280,17 @@ export interface RealElementInfo {
   domPath: string
   textSnippet: string
   siblingContainers?: Array<{ top: number; left: number; width: number; height: number }>
+}
+
+/** Khóa định danh ổn định của phần tử: uid → domPath → selector → tag#id. */
+function elementStateKey(el: {
+  uid?: string
+  domPath?: string
+  selector?: string
+  tagName?: string
+  id?: string
+}): string {
+  return el.uid || el.domPath || el.selector || `${el.tagName || ''}#${el.id || ''}`
 }
 
 interface CanvasAreaProps {
@@ -935,11 +947,47 @@ const CanvasArea = ({
   const [isLocatingSource, setIsLocatingSource] = useState(false)
   const [isSyncingCode, setIsSyncingCode] = useState(false)
 
-  // Lưu thuộc tính gốc ban đầu để phục vụ nút Khôi phục gốc
+  // Lưu thuộc tính gốc ban đầu để phục vụ nút Khôi phục gốc (cache theo khóa phần tử cho tới khi reload/lưu)
   const [originalStyles, setOriginalStyles] = useState<{
     text: string
     styles: Record<string, string>
   } | null>(null)
+  const originalStylesRef = useRef(originalStyles)
+  originalStylesRef.current = originalStyles
+  const selectedElRef = useRef<RealElementInfo | null>(null)
+  selectedElRef.current = selectedEl
+  const selectedElKey = selectedEl ? elementStateKey(selectedEl) : null
+  const selectedElKeyRef = useRef<string | null>(null)
+  selectedElKeyRef.current = selectedElKey
+  const baselineByKeyRef = useRef(new Map<string, { text: string; styles: Record<string, string> }>())
+  const modifiedByKeyRef = useRef(new Map<string, Record<string, string>>())
+
+  useEffect(() => {
+    baselineByKeyRef.current.clear()
+    modifiedByKeyRef.current.clear()
+  }, [projectPath, url, reloadToken])
+
+  const mergeModifiedStyles = useCallback(
+    (prev: Record<string, string>, patch: Record<string, string>, compareBaseline = true) => {
+      const next = { ...prev }
+      const orig = originalStylesRef.current?.styles
+      for (const [k, v] of Object.entries(patch)) {
+        const origVal = orig?.[k] ?? ''
+        if (compareBaseline && normalizeCssValueForCompare(v) === normalizeCssValueForCompare(origVal)) {
+          delete next[k]
+        } else {
+          next[k] = v
+        }
+      }
+      const key = selectedElKeyRef.current
+      if (key) {
+        if (Object.keys(next).length > 0) modifiedByKeyRef.current.set(key, next)
+        else modifiedByKeyRef.current.delete(key)
+      }
+      return next
+    },
+    [],
+  )
 
   // Toast thông báo nổi HUD cao cấp (Figma / Webflow style)
   interface CanvasToast {
@@ -1653,8 +1701,8 @@ const CanvasArea = ({
   // Đồng bộ phần tử đang chọn trên Canvas sang cây Layers khi bật syncCanvasToTree
   useEffect(() => {
     if (canvasSettings.syncCanvasToTree === false) return
-    window.dispatchEvent(new CustomEvent('pm:selected-element-changed', { detail: selectedEl }))
-  }, [selectedEl, canvasSettings.syncCanvasToTree])
+    window.dispatchEvent(new CustomEvent('pm:selected-element-changed', { detail: selectedElRef.current }))
+  }, [selectedElKey, selectedEl?.computedStyles, selectedEl?.textSnippet, canvasSettings.syncCanvasToTree])
 
   // Zoom to Fit (F) — tính theo đúng kích thước sân khấu để khung thiết bị vừa khít.
   const zoomToFit = useCallback(
@@ -2547,12 +2595,6 @@ const CanvasArea = ({
               }
             }
           }
-          if (!e.data.isReset && !originalStyles) {
-            setOriginalStyles({
-              text: payload.textSnippet,
-              styles: { ...payload.computedStyles },
-            })
-          }
           if (isSelectingForPartRef.current) {
             setIsSelectingForPart(false)
             showToast(`✨ Đã chọn phần tử ${payload.tagName.toUpperCase()} vào Part!`, 'ok')
@@ -2578,12 +2620,6 @@ const CanvasArea = ({
           if (primary.currentPath) {
             currentRouteRef.current = primary.currentPath
             setLivePathname(primary.currentPath)
-          }
-          if (!originalStyles) {
-            setOriginalStyles({
-              text: primary.textSnippet,
-              styles: { ...primary.computedStyles },
-            })
           }
         } else if (items.length === 0) {
           setSelectedEl(null)
@@ -2719,12 +2755,6 @@ const CanvasArea = ({
             setMultiSelection([])
           }
           setSelectedEl(payload.info)
-          if (!originalStyles) {
-            setOriginalStyles({
-              text: payload.info.textSnippet,
-              styles: { ...payload.info.computedStyles },
-            })
-          }
           setCanvasContextMenu({
             x: screenX,
             y: screenY,
@@ -2736,7 +2766,7 @@ const CanvasArea = ({
 
     window.addEventListener('message', handleWindowMessage)
     return () => window.removeEventListener('message', handleWindowMessage)
-  }, [isInspectMode, selectedEl, originalStyles, showToast, sourceLoc?.fullPath, projectPath])
+  }, [isInspectMode, selectedEl, showToast, sourceLoc?.fullPath, projectPath])
 
   const isAnyContextMenuOpen = Boolean(canvasContextMenu || commentContextMenu)
 
@@ -2817,14 +2847,27 @@ const CanvasArea = ({
     }
   }, [showToast])
 
-  // Reset modified styles khi chọn phần tử khác & phát sự kiện đồng bộ toàn ứng dụng
-  useEffect(() => {
-    setModifiedStyles({})
-    setOriginalStyles(null)
-    window.dispatchEvent(
-      new CustomEvent('pm:selected-element-changed', { detail: selectedEl })
-    )
-  }, [selectedEl])
+  // Đồng bộ modifiedStyles & mốc originalStyles trước khi paint khi thực sự đổi phần tử (theo selectedElKey)
+  useLayoutEffect(() => {
+    const cur = selectedElRef.current
+    if (!selectedElKey || !cur) {
+      setModifiedStyles({})
+      setOriginalStyles(null)
+      originalStylesRef.current = null
+      return
+    }
+    let baseline = baselineByKeyRef.current.get(selectedElKey)
+    if (!baseline) {
+      baseline = {
+        text: cur.textSnippet,
+        styles: { ...cur.computedStyles },
+      }
+      baselineByKeyRef.current.set(selectedElKey, baseline)
+    }
+    setOriginalStyles(baseline)
+    originalStylesRef.current = baseline
+    setModifiedStyles(modifiedByKeyRef.current.get(selectedElKey) ?? {})
+  }, [selectedElKey])
 
   // Lắng nghe thay đổi của EditorBuffer (Dirty flag cho RAM Designer)
   useEffect(() => {
@@ -2967,6 +3010,8 @@ const CanvasArea = ({
       }
 
       // 3. Cập nhật state selectedEl chuyển sang đúng phần tử mục tiêu
+      const targetKey = elementStateKey(action.target)
+      const targetBaseline = targetKey ? baselineByKeyRef.current.get(targetKey) : undefined
       setSelectedEl((prev) => {
         const isSame = prev && (
           (action.target.uid && prev.uid === action.target.uid) ||
@@ -2974,14 +3019,15 @@ const CanvasArea = ({
           (action.target.id && prev.id === action.target.id) ||
           (action.target.domPath && prev.domPath === action.target.domPath)
         )
+        const fallbackBaseline = targetBaseline ?? (isSame ? originalStylesRef.current : null)
 
         const baseStyles = isSame ? { ...prev.computedStyles } : { ...(action.before.styles || {}) }
         for (const k of deltaKeys) {
           if (isUndo) {
             if (action.before.styles[k]) {
               baseStyles[k] = action.before.styles[k]
-            } else if (originalStyles?.styles?.[k]) {
-              baseStyles[k] = originalStyles.styles[k]
+            } else if (fallbackBaseline?.styles?.[k]) {
+              baseStyles[k] = fallbackBaseline.styles[k]
             } else {
               delete (baseStyles as any)[k]
             }
@@ -3010,18 +3056,25 @@ const CanvasArea = ({
         }
       })
 
-      // 4. Cập nhật modifiedStyles
-      setModifiedStyles((prev) => {
-        const next = { ...prev }
-        for (const k of deltaKeys) {
-          if (isUndo) {
-            delete next[k]
-          } else {
-            next[k] = stylesToApply[k]
-          }
+      // 4. Cập nhật modifiedStyles đúng theo khóa của phần tử mục tiêu và so với mốc gốc của chính nó
+      const origTargetStyles =
+        targetBaseline?.styles ??
+        (targetKey && targetKey === selectedElKeyRef.current ? originalStylesRef.current?.styles : undefined)
+      const nextModified = { ...(targetKey ? (modifiedByKeyRef.current.get(targetKey) ?? {}) : {}) }
+      for (const k of deltaKeys) {
+        const nextVal = isUndo ? (action.before.styles[k] ?? '') : stylesToApply[k]
+        const origVal = origTargetStyles?.[k] ?? ''
+        if (normalizeCssValueForCompare(nextVal) === normalizeCssValueForCompare(origVal)) {
+          delete nextModified[k]
+        } else {
+          nextModified[k] = nextVal
         }
-        return next
-      })
+      }
+      if (targetKey) {
+        if (Object.keys(nextModified).length > 0) modifiedByKeyRef.current.set(targetKey, nextModified)
+        else modifiedByKeyRef.current.delete(targetKey)
+      }
+      setModifiedStyles(nextModified)
 
       showToast(isUndo ? `↶ Hoàn tác: ${action.description}` : `↷ Làm lại: ${action.description}`)
     })
@@ -3038,12 +3091,13 @@ const CanvasArea = ({
     ) => {
       if (!selectedEl) return
 
+      const multiTargets = multiSelectionRef.current
       if (styles) {
-        setModifiedStyles((prev) => ({ ...prev, ...styles }))
+        // Đa chọn: mỗi phần tử có mốc gốc riêng, không so với baseline của phần tử chính
+        setModifiedStyles((prev) => mergeModifiedStyles(prev, styles, multiTargets.length <= 1))
       }
 
       // ─── Đang chọn nhiều phần tử: áp dụng cùng một thay đổi style cho TẤT CẢ ───
-      const multiTargets = multiSelectionRef.current
       if (styles && multiTargets.length > 1) {
         const description = options?.description || `Chỉnh sửa ${multiTargets.length} phần tử`
         const win = iframeRef.current?.contentWindow
@@ -3471,8 +3525,6 @@ const CanvasArea = ({
   }, [resizingEl, zoom, handleApplyLiveChange, selectedEl, sourceLoc])
 
   // ─── KÉO DI CHUYỂN TRONG KHUNG CHA + TỰ ĐỘNG ĐỔI KHUNG KHI KÉO RA NGOÀI ───
-  const selectedElRef = useRef<RealElementInfo | null>(null)
-  selectedElRef.current = selectedEl
   const lastFreeMoveRef = useRef<{ left: number; top: number; position: string } | null>(null)
   const dragModeRef = useRef<'move' | 'reparent'>('move')
   const multiMoveStartRef = useRef<{
@@ -3787,7 +3839,7 @@ const CanvasArea = ({
         )
       }
 
-      setModifiedStyles((prev) => ({ ...prev, ...stylesPatch }))
+      setModifiedStyles((prev) => mergeModifiedStyles(prev, stylesPatch))
       setSelectedEl((prev) => {
         if (!prev) return null
         return {
@@ -4124,6 +4176,7 @@ const CanvasArea = ({
       if (isMultiSave) {
         let saved = 0
         let failed = 0
+        const savedItems: RealElementInfo[] = []
 
         for (const item of multiTargets) {
           const isPrimary = Boolean(item.uid && item.uid === selectedEl?.uid)
@@ -4164,8 +4217,10 @@ const CanvasArea = ({
               projectPath: projectPath || undefined,
               styleMode: canvasSettings.styleSync,
             })
-            if (res?.success) saved += 1
-            else failed += 1
+            if (res?.success) {
+              saved += 1
+              savedItems.push(item)
+            } else failed += 1
           } catch {
             failed += 1
           }
@@ -4173,6 +4228,16 @@ const CanvasArea = ({
 
         if (saved > 0) {
           setModifiedStyles({})
+          for (const item of savedItems) {
+            const itemKey = elementStateKey(item)
+            baselineByKeyRef.current.set(itemKey, { text: item.textSnippet, styles: { ...item.computedStyles } })
+            modifiedByKeyRef.current.delete(itemKey)
+          }
+          if (selectedEl && savedItems.some((it) => it.uid === selectedEl.uid)) {
+            const savedBaseline = { text: selectedEl.textSnippet, styles: { ...selectedEl.computedStyles } }
+            setOriginalStyles(savedBaseline)
+            originalStylesRef.current = savedBaseline
+          }
           showToast(
             failed > 0
               ? `Đã lưu ${saved}/${multiTargets.length} phần tử, ${failed} phần tử không tìm thấy mã nguồn.`
@@ -4204,6 +4269,15 @@ const CanvasArea = ({
           showToast(`Đã lưu inline vào ${sourceLoc!.filePath} (không chuyển được sang Tailwind).`)
         }
         setModifiedStyles({})
+        if (selectedEl) {
+          const savedBaseline = { text: selectedEl.textSnippet, styles: { ...selectedEl.computedStyles } }
+          setOriginalStyles(savedBaseline)
+          originalStylesRef.current = savedBaseline
+          if (selectedElKeyRef.current) {
+            baselineByKeyRef.current.set(selectedElKeyRef.current, savedBaseline)
+            modifiedByKeyRef.current.delete(selectedElKeyRef.current)
+          }
+        }
       } else {
         showToast(`Lỗi khi lưu tệp: ${res?.error || 'Không xác định'}`)
       }
@@ -5981,6 +6055,7 @@ const CanvasArea = ({
     if (!selectedEl) return
 
     setModifiedStyles({})
+    if (selectedElKeyRef.current) modifiedByKeyRef.current.delete(selectedElKeyRef.current)
 
     if (iframeRef.current?.contentWindow) {
       iframeRef.current.contentWindow.postMessage(
@@ -6945,6 +7020,8 @@ const CanvasArea = ({
             if (iframeLoadedOnceRef.current) {
               docEpochRef.current += 1
               editorBuffer.setDocumentEpoch(docEpochRef.current)
+              baselineByKeyRef.current.clear()
+              modifiedByKeyRef.current.clear()
               setSelectedEl(null)
               setMultiSelection([])
             } else {

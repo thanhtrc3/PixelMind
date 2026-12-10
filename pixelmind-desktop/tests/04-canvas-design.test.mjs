@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { calculateMoveSnap, calculateResizeSnap } from '../src/lib/smartSnapping.ts'
-import { hexToRgba, normalizeHex, rgbaToHex } from '../src/lib/colorUtils.ts'
+import { hexToRgba, normalizeCssValueForCompare, normalizeHex, rgbaToHex } from '../src/lib/colorUtils.ts'
 import { buildMergedText, computeLcsDiff, groupDiffIntoHunks } from '../src/lib/diff.ts'
 import {
   extractElementCssVariables,
@@ -84,6 +84,9 @@ describe('04. Công cụ thiết kế Canvas: Smart Snapping, Màu sắc, Diff, 
     assert.equal(hexToRgba('#ff0000', 0.5), 'rgba(255, 0, 0, 0.5)')
     assert.equal(rgbaToHex('rgb(59, 130, 246)'), '#3b82f6')
     assert.equal(rgbaToHex('rgba(255, 255, 255, 1)'), '#ffffff')
+    assert.equal(normalizeCssValueForCompare('#3b82f6'), normalizeCssValueForCompare('rgb(59, 130, 246)'))
+    assert.equal(normalizeCssValueForCompare('#FFF'), normalizeCssValueForCompare('rgba(255,255,255,1)'))
+    assert.notEqual(normalizeCssValueForCompare('#3b82f6'), normalizeCssValueForCompare('rgba(59, 130, 246, 0.5)'))
   })
 
   it('LCS diff tính đúng dòng thêm/xoá, gom hunk và merge có chọn lọc chính xác', () => {

@@ -210,6 +210,158 @@ await check('C3 đổi màu nền áp dụng thật vào iframe', async () => {
   return `${before} → ${after}`
 })
 
+await check('C3b PM-QA-004: modifiedStyles & originalStyles giữ qua sửa/cuộn, khớp màu hex, không trôi baseline & không bắn sự kiện khi cuộn', async () => {
+  const setBgHex = (hex) =>
+    win.locator('.pm-propwin input[title="Chọn màu background"]').first().evaluate((el, v) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(el, v)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+    }, hex)
+
+  // 1. Sau C3 đổi màu nền #a → badge "1 sửa" phải tồn tại
+  const modBadge = win.locator('.pm-propgrid__mod-count').first()
+  assert(await modBadge.isVisible().catch(() => false), 'không thấy badge .pm-propgrid__mod-count sau khi đổi màu')
+  const badgeText1 = (await modBadge.innerText()).trim()
+  assert(badgeText1.includes('1'), `badge sau đổi màu kỳ vọng chứa "1", thực tế: "${badgeText1}"`)
+
+  // 2. Cuộn iframe (gửi PM_SCROLL cập nhật selectedEl.rect) → modifiedStyles vẫn giữ & KHÔNG bắn pm:selected-element-changed
+  await win.evaluate(() => {
+    window.__pmScrollSelEvents = 0
+    window.__pmScrollSelHandler = () => { window.__pmScrollSelEvents += 1 }
+    window.addEventListener('pm:selected-element-changed', window.__pmScrollSelHandler)
+  })
+  await frameOf().evaluate(() => window.scrollTo(0, 150))
+  await win.waitForTimeout(450)
+  const scrollEvents = await win.evaluate(() => {
+    window.removeEventListener('pm:selected-element-changed', window.__pmScrollSelHandler)
+    return window.__pmScrollSelEvents
+  })
+  assert(scrollEvents === 0, `PM_SCROLL vẫn bắn pm:selected-element-changed ${scrollEvents} lần`)
+  assert(await modBadge.isVisible().catch(() => false), 'badge modifiedStyles bị xoá sau khi cuộn iframe (PM_SCROLL)')
+  await frameOf().evaluate(() => window.scrollTo(0, 0))
+  await win.waitForTimeout(250)
+
+  // 3. Nhập lại đúng màu gốc bằng mã hex (#3b82f6 ↔ rgb(59, 130, 246)) → badge bẩn phải biến mất
+  await setBgHex('#3b82f6')
+  await win.waitForTimeout(350)
+  assert(!(await modBadge.isVisible().catch(() => false)), 'nhập lại đúng màu gốc #3b82f6 vẫn hiện badge bẩn')
+
+  // 4. Đổi màu #a sang #ff00ff (chưa lưu) → chuyển sang #b → đổi/reset #b → quay lại #a: baseline gốc của #a không bị trôi
+  // Đồng thời: đổi style của CHÍNH phần tử đang chọn vẫn phải phát sự kiện (sidebar/Design Tokens cần dữ liệu mới)
+  await win.evaluate(() => {
+    window.__pmStyleSelEvents = 0
+    window.__pmStyleHandler = () => { window.__pmStyleSelEvents += 1 }
+    window.addEventListener('pm:selected-element-changed', window.__pmStyleHandler)
+  })
+  await setBgHex('#ff00ff')
+  await win.waitForTimeout(300)
+  const styleEvents = await win.evaluate(() => {
+    window.removeEventListener('pm:selected-element-changed', window.__pmStyleHandler)
+    return window.__pmStyleSelEvents
+  })
+  assert(styleEvents >= 1, 'đổi style cùng phần tử không phát pm:selected-element-changed → sidebar bị dữ liệu cũ')
+  assert(await modBadge.isVisible().catch(() => false), 'badge không hiện ở lần đổi màu thứ 2')
+
+  await win.evaluate(() => {
+    window.__pmSelEvents = 0
+    window.__pmSelHandler = () => { window.__pmSelEvents += 1 }
+    window.addEventListener('pm:selected-element-changed', window.__pmSelHandler)
+  })
+  await frameOf().locator('#b').click()
+  await win.waitForTimeout(500)
+  const selEvents = await win.evaluate(() => {
+    window.removeEventListener('pm:selected-element-changed', window.__pmSelHandler)
+    return window.__pmSelEvents
+  })
+  assert(selEvents === 1, `pm:selected-element-changed bị phát ${selEvents} lần thay vì 1 lần`)
+  assert(!(await modBadge.isVisible().catch(() => false)), 'chuyển #a → #b không reset modifiedStyles')
+
+  // Đổi màu #b rồi khôi phục từng dòng → về đúng màu gốc của #b (rgb(34, 197, 94))
+  await setBgHex('#112233')
+  await win.waitForTimeout(350)
+  await win.locator('.pm-propgrid__row.is-modified .pm-propgrid__row-reset').first().click()
+  const revertedB = await waitFor(async () => {
+    const v = await frameOf().evaluate(() => getComputedStyle(document.getElementById('b')).backgroundColor)
+    return v === 'rgb(34, 197, 94)' ? v : null
+  }, 4000)
+  assert(revertedB === 'rgb(34, 197, 94)', `khôi phục từng dòng cho #b thất bại (dính mốc gốc cũ?): ${revertedB}`)
+
+  // Chọn lại #a (vẫn đang có #ff00ff chưa lưu) → badge 1 sửa khôi phục lại & bấm reset phải về rgb(59, 130, 246) (không trôi về #ff00ff)
+  await frameOf().locator('#a').click()
+  await win.waitForTimeout(450)
+  assert(await modBadge.isVisible().catch(() => false), 'quay lại #a (đang sửa chưa lưu) bị mất badge 1 sửa')
+  await win.locator('.pm-propgrid__row.is-modified .pm-propgrid__row-reset').first().click()
+  const revertedA = await waitFor(async () => {
+    const v = await frameOf().evaluate(() => getComputedStyle(document.getElementById('a')).backgroundColor)
+    return v === 'rgb(59, 130, 246)' ? v : null
+  }, 4000)
+  assert(revertedA === 'rgb(59, 130, 246)', `quay lại #a rồi reset bị trôi baseline: ${revertedA}`)
+  await win.waitForTimeout(250)
+  assert(!(await modBadge.isVisible().catch(() => false)), 'badge vẫn hiện sau khi reset #a về gốc')
+
+  return `scrollEvents=${scrollEvents}, styleEvents=${styleEvents}, hex-eq OK, A→B→A baseline giữ nguyên (rgb(59,130,246)), events=${selEvents}`
+})
+
+await check('C3c Undo chéo phần tử không tràn/mất modifiedStyles & Undo 1 bước giữa 2 lần sửa vẫn giữ badge', async () => {
+  const setColorInput = (title, hex) =>
+    win.locator(`.pm-propwin input[title="${title}"]`).first().evaluate((el, v) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(el, v)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+    }, hex)
+  const modBadge = win.locator('.pm-propgrid__mod-count').first()
+  const undoBtn = win.locator('button[title^="Hoàn tác"]').first()
+
+  // 1. Sửa nền #a (Action 1), sang #b sửa màu chữ (Action 2), về #a sửa màu chữ (Action 3)
+  await setColorInput('Chọn màu background', '#ff00ff')
+  await win.waitForTimeout(300)
+  await frameOf().locator('#b').click()
+  await win.waitForTimeout(400)
+  await setColorInput('Chọn màu color', '#112233')
+  await win.waitForTimeout(300)
+  await frameOf().locator('#a').click()
+  await win.waitForTimeout(400)
+  await setColorInput('Chọn màu color', '#223344')
+  await win.waitForTimeout(300)
+
+  // 2. Chọn #b (đang bẩn color=#112233) rồi bấm Undo 1 lần → hoàn tác Action 3 (#a color)
+  await frameOf().locator('#b').click()
+  await win.waitForTimeout(400)
+  await undoBtn.click()
+  await win.waitForTimeout(450)
+
+  // #a vẫn còn nền #ff00ff chưa lưu → badge phải giữ "1 sửa", KHÔNG bị ghi đè bằng state của #b
+  assert(await modBadge.isVisible().catch(() => false), 'Undo chéo phần tử đã xoá mất modifiedStyles của #a')
+  const badgeAfterCrossUndo = (await modBadge.innerText()).trim()
+  assert(badgeAfterCrossUndo.includes('1'), `kỳ vọng "1 sửa" trên #a sau Undo chéo, thực tế: "${badgeAfterCrossUndo}"`)
+
+  // Kiểm tra #b vẫn giữ đúng 1 sửa (color=#112233)
+  await frameOf().locator('#b').click()
+  await win.waitForTimeout(400)
+  assert(await modBadge.isVisible().catch(() => false), 'Undo chéo trên #a làm mất badge của #b')
+
+  // 3. Quay lại #a (nền đang #ff00ff), sửa nền lần 2 sang #00aa88 rồi Undo 1 lần → nền về #ff00ff, badge VẪN phải là "1 sửa"
+  await frameOf().locator('#a').click()
+  await win.waitForTimeout(400)
+  await setColorInput('Chọn màu background', '#00aa88')
+  await win.waitForTimeout(300)
+  await undoBtn.click()
+  await win.waitForTimeout(450)
+  assert(await modBadge.isVisible().catch(() => false), 'Undo từ #00aa88 về #ff00ff (chưa về gốc) bị xoá mất badge bẩn')
+
+  // Dọn về sạch cho C4: Undo #b (Action 2) & #a nền (Action 1) rồi chọn lại #a
+  await undoBtn.click() // hoàn tác #b color
+  await win.waitForTimeout(350)
+  await undoBtn.click() // hoàn tác #a background → về gốc rgb(59,130,246)
+  await win.waitForTimeout(450)
+  assert(!(await modBadge.isVisible().catch(() => false)), 'Undo về hẳn màu gốc #a nhưng badge vẫn hiện')
+  await frameOf().locator('#a').click()
+  await win.waitForTimeout(400)
+  return `Undo chéo giữ "${badgeAfterCrossUndo}" trên #a & giữ bẩn #b; Undo 2 bước giữ/xoá badge chính xác`
+})
+
 await check('C4 Shift+Click lần đầu gộp với phần tử đang chọn & toggle bỏ chọn', async () => {
   // Sau C1–C3, #a đang là lastSelected (multiSelected rỗng).
   // Shift+Click 1 lần duy nhất lên #b phải gộp ngay thành 2 phần tử (#a + #b).
@@ -246,6 +398,37 @@ await check('C4 Shift+Click lần đầu gộp với phần tử đang chọn & 
   const propText = await win.locator('.pm-propwin').first().innerText().catch(() => '')
   assert(marked >= 2 || /\+1|2 phần tử/.test(propText), `data-pm-multi=${marked}; propwin="${propText.slice(0, 120)}"`)
   return `Shift+Click lần đầu → [a,b], toggle → [a] → [a,b] (data-pm-multi=${marked})`
+})
+
+await check('C4b đa chọn: áp đúng màu đang có của phần tử chính vẫn ghi nhận thay đổi của phần tử còn lại', async () => {
+  const bgInput = win.locator('.pm-propwin input[title="Chọn màu background"]').first()
+  const primaryBg = await bgInput.inputValue()
+  assert(/^#[0-9a-f]{6}$/i.test(primaryBg), `ô màu không trả về hex: "${primaryBg}"`)
+  const setBg = (hex) =>
+    bgInput.evaluate((el, v) => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(el, v)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+    }, hex)
+  const bgs = () =>
+    frameOf().evaluate(() => ['a', 'b'].map((id) => getComputedStyle(document.getElementById(id)).backgroundColor))
+
+  await setBg('#112233')
+  await win.waitForTimeout(400)
+  const darkened = await bgs()
+  assert(darkened.every((v) => v === 'rgb(17, 34, 51)'), `đa chọn không áp màu cho cả 2: ${JSON.stringify(darkened)}`)
+
+  // Trả cả nhóm về đúng màu gốc của phần tử chính: #chính không đổi, #còn lại đổi → vẫn phải là "1 sửa"
+  await setBg(primaryBg)
+  await win.waitForTimeout(450)
+  const restored = await bgs()
+  const badge = win.locator('.pm-propgrid__mod-count').first()
+  assert(
+    await badge.isVisible().catch(() => false),
+    `áp màu gốc của phần tử chính (${primaryBg}) bị bỏ khỏi modifiedStyles; #a/#b=${JSON.stringify(restored)}`,
+  )
+  return `màu chính=${primaryBg}, #a/#b=${JSON.stringify(restored)}`
 })
 
 await check('C5 Căn giữa ngang đưa 2 phần tử về cùng tâm', async () => {
