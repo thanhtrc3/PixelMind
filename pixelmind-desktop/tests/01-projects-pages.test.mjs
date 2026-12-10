@@ -3,16 +3,28 @@ import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import {
   addDevScriptToPkg,
   createIndexHtmlFile,
   detectDotnetProject,
   detectPages,
   detectProject,
+  gitCheckoutBranch,
+  gitCloneRepository,
+  gitCreateNewBranch,
+  gitDiscardPaths,
+  gitSetRemote,
+  gitStagePaths,
+  readFileContent,
+  readGitStatus,
   readTree,
   searchProjectContent,
   statProject,
 } from '../electron/main/projects.ts'
+
+const execFileAsync = promisify(execFile)
 import {
   buildTemplate,
   copyPageFile,
@@ -167,6 +179,119 @@ describe('01. Nhận diện dự án, cây tệp & tìm kiếm mã nguồn', () 
     assert.equal(parsePaletteQuery('>Format').mode, 'command')
     assert.equal(parsePaletteQuery('?TODO').mode, 'content')
     assert.equal(parsePaletteQuery('CanvasArea').mode, 'search')
+  })
+
+  it('PM-QA-007 & PM-QA-032: chặn xoá .git/ngoài dự án, tiêm cờ/URL Git, giữ tên tệp tiếng Việt trong Git & giới hạn đọc file lớn', async () => {
+    await withTempDir('pm-git-sec-', async (outerDir) => {
+      const repo = join(outerDir, 'repo')
+      const sibling = join(outerDir, 'sibling-secret')
+      await fs.mkdir(repo, { recursive: true })
+      await fs.mkdir(sibling, { recursive: true })
+      await fs.writeFile(join(sibling, 'important.txt'), 'DO NOT DELETE\n', 'utf8')
+
+      await execFileAsync('git', ['init', '-b', 'main'], { cwd: repo, windowsHide: true })
+      await execFileAsync('git', ['config', 'user.email', 'qa@pixelmind.test'], { cwd: repo, windowsHide: true })
+      await execFileAsync('git', ['config', 'user.name', 'PixelMind QA'], { cwd: repo, windowsHide: true })
+      await fs.writeFile(join(repo, 'keep.txt'), 'v1\n', 'utf8')
+      await execFileAsync('git', ['add', 'keep.txt'], { cwd: repo, windowsHide: true })
+      await execFileAsync('git', ['commit', '-m', 'init'], { cwd: repo, windowsHide: true })
+
+      // 1. gitDiscardPaths tuyệt đối không được xoá .git, ., thư mục cha hay qua symlink cha / alias 8.3 (GIT~1)
+      const subLink = join(repo, 'sub-link')
+      await fs.symlink(sibling, subLink, process.platform === 'win32' ? 'junction' : 'dir')
+      const gitLink = join(repo, 'link-to-git')
+      await fs.symlink(join(repo, '.git'), gitLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+      const badPaths = [
+        '.git',
+        '.git/HEAD',
+        '.git.',
+        '.',
+        '../sibling-secret',
+        'sub-link/important.txt',
+        'link-to-git/config',
+      ]
+      // Trên Windows NTFS bật tên ngắn 8.3, kiểm tra trực tiếp alias GIT~1 và GIT~1/config
+      if (process.platform === 'win32') {
+        const shortReal = await fs.realpath(join(repo, 'GIT~1')).catch(() => null)
+        if (shortReal && shortReal.toLowerCase().endsWith('.git')) {
+          badPaths.push('GIT~1', 'GIT~1/config')
+        }
+      }
+
+      for (const badPath of badPaths) {
+        const res = await gitDiscardPaths(repo, [badPath])
+        assert.equal(res.ok, false, `gitDiscardPaths phải chặn đường dẫn nguy hiểm: ${badPath}`)
+      }
+      await fs.access(join(repo, '.git', 'HEAD'))
+      await fs.access(join(repo, '.git', 'config'))
+      await fs.access(join(repo, 'keep.txt'))
+      assert.equal(await fs.readFile(join(sibling, 'important.txt'), 'utf8'), 'DO NOT DELETE\n')
+
+      // Đường dẫn untracked hợp lệ bên trong dự án vẫn xoá được bình thường
+      const tempUntracked = join(repo, 'untracked-ok.txt')
+      await fs.writeFile(tempUntracked, 'bye\n', 'utf8')
+      const okDiscard = await gitDiscardPaths(repo, ['untracked-ok.txt'])
+      assert.equal(okDiscard.ok, true)
+      await assert.rejects(() => fs.access(tempUntracked))
+
+      // 2. gitCloneRepository chặn option injection (--upload-pack), giao thức lạ (ext::/file://) và folderName traversal
+      const cloneParent = join(outerDir, 'clones')
+      await fs.mkdir(cloneParent, { recursive: true })
+      for (const [url, folder] of [
+        ['--upload-pack=calc.exe', undefined],
+        ['ext::sh -c calc', undefined],
+        ['file:///C:/Windows', undefined],
+        ['ssh://-oProxyCommand=calc@github.com/org/repo.git', undefined],
+        ['https://github.com/org/repo.git', '../../escape'],
+        ['https://github.com/org/repo.git', '../escape'],
+        ['https://github.com/org/repo.git', '-evil'],
+        ['https://github.com/org/repo.git', '.'],
+      ]) {
+        const res = await gitCloneRepository(url, cloneParent, folder)
+        assert.equal(res.ok, false, `gitCloneRepository phải chặn (${url}, ${folder})`)
+      }
+
+      // 3. gitSetRemote / gitCheckoutBranch / gitCreateNewBranch chặn cờ -* và URL không hợp lệ
+      assert.equal((await gitSetRemote(repo, '--upload-pack=calc.exe')).ok, false)
+      assert.equal((await gitSetRemote(repo, 'ext::sh -c id')).ok, false)
+      assert.equal((await gitSetRemote(repo, 'https://github.com/org/repo.git', '--push')).ok, false)
+      assert.equal((await gitSetRemote(repo, 'https://github.com/org/repo.git', 'origin')).ok, true)
+
+      assert.equal((await gitCheckoutBranch(repo, '--force')).ok, false)
+      assert.equal((await gitCheckoutBranch(repo, '-b')).ok, false)
+      assert.equal((await gitCreateNewBranch(repo, '-D')).ok, false)
+      assert.equal((await gitCreateNewBranch(repo, '--track=origin/main')).ok, false)
+      assert.equal((await gitCreateNewBranch(repo, 'feature/safe-branch', true)).ok, true)
+      assert.equal((await gitCheckoutBranch(repo, 'main')).ok, true)
+
+      // 4. PM-QA-032: tên tệp tiếng Việt trong readGitStatus không bị thoát bát phân
+      const vnName = 'báo-cáo.html'
+      await fs.writeFile(join(repo, vnName), '<h1>Báo cáo</h1>\n', 'utf8')
+      const status = await readGitStatus(repo)
+      assert.ok(
+        status.untracked.some((f) => f.path === vnName),
+        `readGitStatus phải trả đúng tên UTF-8 "${vnName}", thực tế: ${JSON.stringify(status.untracked)}`,
+      )
+      assert.equal((await gitStagePaths(repo, [vnName])).ok, true)
+      const afterStage = await readGitStatus(repo)
+      assert.ok(afterStage.staged.some((f) => f.path === vnName))
+
+      // 5. PM-QA-032: readFileContent giới hạn đọc MAX_FILE_BYTES thay vì nạp toàn file lớn
+      const bigFile = join(outerDir, 'big.txt')
+      await fs.writeFile(bigFile, 'A'.repeat(1024 * 1024 + 50_000), 'utf8')
+      const bigRes = await readFileContent(bigFile)
+      assert.equal(bigRes.binary, false)
+      assert.equal(bigRes.truncated, true)
+      assert.equal(bigRes.text.length, 1024 * 1024)
+      assert.equal(bigRes.size, 1024 * 1024 + 50_000)
+
+      const binFile = join(outerDir, 'archive.bin')
+      await fs.writeFile(binFile, Buffer.from([0, 1, 2, 3]))
+      const binRes = await readFileContent(binFile)
+      assert.equal(binRes.binary, true)
+      assert.equal(binRes.text, '')
+    })
   })
 })
 

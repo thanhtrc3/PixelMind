@@ -6,7 +6,7 @@ import { createServer as createTcpServer } from 'node:net'
 import { get as httpGet } from 'node:http'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { detectProject } from '../electron/main/projects.ts'
+import { detectDotnetProject, detectProject } from '../electron/main/projects.ts'
 import {
   RunnerManager,
   buildDotnetEnv,
@@ -75,6 +75,45 @@ describe('03. Vòng đời Runner, dọn tiến trình .NET, lập kế hoạch 
       const exeNames = detectProjectExeNames(dir)
       assert.ok(exeNames.includes('StoreWeb'))
       assert.ok(exeNames.includes('StoreHost'))
+    })
+  })
+
+  it('PM-QA-007: dự án .NET trong thư mục chứa khoảng trắng và ký tự & phải quote --project và spawn trực tiếp (không rơi về shell: true)', async () => {
+    await withTempDir('pm-dotnet-special-', async (dir) => {
+      const subName = 'My & Web  App'
+      const subDir = join(dir, subName)
+      await fs.mkdir(subDir, { recursive: true })
+      await fs.writeFile(
+        join(dir, 'Demo.sln'),
+        `Microsoft Visual Studio Solution File, Format Version 12.00\nProject("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WebApp", "${subName}\\WebApp.csproj", "{11111111-1111-1111-1111-111111111111}"\nEndProject\n`,
+        'utf8',
+      )
+      await fs.writeFile(
+        join(subDir, 'WebApp.csproj'),
+        '<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n',
+        'utf8',
+      )
+
+      const dotnet = await detectDotnetProject(dir)
+      assert.ok(dotnet)
+      const runScript = dotnet.scripts.find((s) => s.name === 'run')
+      const watchScript = dotnet.scripts.find((s) => s.name === 'watch')
+      assert.ok(runScript && watchScript)
+      assert.match(runScript.command, /--project "My & Web  App"/, `lệnh run phải bọc ngoặc kép --project: ${runScript.command}`)
+      assert.match(watchScript.command, /--project "My & Web  App"/, `lệnh watch phải bọc ngoặc kép --project: ${watchScript.command}`)
+
+      const normalized = normalizeDotnetCommand(runScript.command, dir)
+      const expectedAbs = join(dir, subName)
+      assert.ok(normalized.includes(`--project "${expectedAbs}"`), `normalizeDotnetCommand làm hỏng đường dẫn có khoảng trắng kép/&: ${normalized}`)
+
+      const parsed = parseDirectSpawn(normalized)
+      assert.ok(parsed, `parseDirectSpawn không được trả null (rơi về shell: true) khi & nằm trong dấu ngoặc kép: ${normalized}`)
+      assert.equal(parsed.file, 'dotnet')
+      assert.ok(parsed.args.includes(expectedAbs), `args phải giữ nguyên đường dẫn dự án: ${JSON.stringify(parsed.args)}`)
+
+      // Chuỗi shell thật nằm NGOÀI ngoặc kép vẫn phải bị parseDirectSpawn từ chối (trả null)
+      assert.equal(parseDirectSpawn('dotnet run && calc.exe'), null)
+      assert.equal(parseDirectSpawn('dotnet run --project "Safe" & calc.exe'), null)
     })
   })
 

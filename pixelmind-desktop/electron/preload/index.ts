@@ -67,7 +67,7 @@ import type {
   AiToolCallRequest,
 } from '../../shared/ai'
 
-/* Cß║ºu nß╗æi duy nhß║Ñt giß╗»a renderer v├á main process. Renderer kh├┤ng c├│ quyß╗ün Node. */
+/* Cầu nối duy nhất giữa renderer và main process. Renderer không có quyền Node. */
 
 const api: PixelMindApi = {
   getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('app:info'),

@@ -1083,7 +1083,8 @@ ipcMain.handle('project:git-graph', async (_e, id: string, scope?: GitGraphScope
   return readGitGraph(project.path, { scope })
 })
 
-ipcMain.handle('project:git-fetch', async (_e, id: string) => {
+ipcMain.handle('project:git-fetch', async (e, id: string) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
@@ -1092,7 +1093,8 @@ ipcMain.handle('project:git-fetch', async (_e, id: string) => {
 
 ipcMain.handle(
   'project:git-rollback',
-  async (_e, id: string, hash: string): Promise<GitRollbackResult> => {
+  async (e, id: string, hash: string): Promise<GitRollbackResult> => {
+    assertTrustedIpcSender(e)
     const store = await readStore()
     const project = store.projects.find((p) => p.id === id)
     if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
@@ -1133,28 +1135,32 @@ ipcMain.handle('project:git-status', async (_e, id: string) => {
   return readGitStatus(project.path)
 })
 
-ipcMain.handle('project:git-stage', async (_e, id: string, paths: string[]) => {
+ipcMain.handle('project:git-stage', async (e, id: string, paths: string[]) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
   return gitStagePaths(project.path, paths)
 })
 
-ipcMain.handle('project:git-unstage', async (_e, id: string, paths: string[]) => {
+ipcMain.handle('project:git-unstage', async (e, id: string, paths: string[]) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
   return gitUnstagePaths(project.path, paths)
 })
 
-ipcMain.handle('project:git-discard', async (_e, id: string, paths: string[]) => {
+ipcMain.handle('project:git-discard', async (e, id: string, paths: string[]) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
   return gitDiscardPaths(project.path, paths)
 })
 
-ipcMain.handle('project:git-commit', async (_e, id: string, message: string) => {
+ipcMain.handle('project:git-commit', async (e, id: string, message: string) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
@@ -1178,7 +1184,8 @@ ipcMain.handle('project:git-branches', async (_e, id: string) => {
   return listGitBranches(project.path)
 })
 
-ipcMain.handle('project:git-checkout', async (_e, id: string, branchName: string) => {
+ipcMain.handle('project:git-checkout', async (e, id: string, branchName: string) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
@@ -1200,7 +1207,8 @@ ipcMain.handle('project:git-checkout', async (_e, id: string, branchName: string
   return res
 })
 
-ipcMain.handle('project:git-create-branch', async (_e, id: string, branchName: string, checkout = true) => {
+ipcMain.handle('project:git-create-branch', async (e, id: string, branchName: string, checkout = true) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
@@ -1222,7 +1230,8 @@ ipcMain.handle('project:git-create-branch', async (_e, id: string, branchName: s
   return res
 })
 
-ipcMain.handle('project:git-push', async (_e, id: string, setUpstream = false) => {
+ipcMain.handle('project:git-push', async (e, id: string, setUpstream = false) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
@@ -1242,11 +1251,12 @@ ipcMain.handle('project:git-push', async (_e, id: string, setUpstream = false) =
 ipcMain.handle(
   'project:git-set-remote',
   async (
-    _event,
+    event,
     projectId: string,
     remoteUrl: string,
     remoteName = 'origin',
   ): Promise<GitActionResult> => {
+    assertTrustedIpcSender(event)
     const store = await readStore()
     const project = store.projects.find((p) => p.id === projectId)
     if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
@@ -1267,10 +1277,11 @@ ipcMain.handle(
 ipcMain.handle(
   'project:git-clone',
   async (
-    _event,
+    event,
     options: { repoUrl: string; parentDir: string; folderName?: string },
   ): Promise<{ ok: boolean; project?: ProjectRecord; error?: string }> => {
     try {
+      assertTrustedIpcSender(event)
       const cloneRes = await gitCloneRepository(
         options.repoUrl,
         options.parentDir,
@@ -1528,7 +1539,8 @@ ipcMain.handle(
   },
 )
 
-ipcMain.handle('project:git-pull', async (_e, id: string) => {
+ipcMain.handle('project:git-pull', async (e, id: string) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === id)
   if (!project) return { ok: false, error: 'Không tìm thấy dự án.' }
@@ -1760,7 +1772,8 @@ ipcMain.handle('project:diagnose', async (_e, idOrPath: string) => {
   return diagnosis
 })
 
-ipcMain.handle('project:git-init', async (_e, projectId: string) => {
+ipcMain.handle('project:git-init', async (e, projectId: string) => {
+  assertTrustedIpcSender(e)
   const store = await readStore()
   const project = store.projects.find((p) => p.id === projectId)
   if (!project) throw new Error('Không tìm thấy dự án.')

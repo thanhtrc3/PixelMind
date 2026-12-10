@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import type { Dirent } from 'node:fs'
 import { exec, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { basename, dirname, extname, join, relative, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { userInfo } from 'node:os'
 import type { FileSearchMatch, FileSearchOptions } from '../../shared/api'
@@ -13,6 +13,7 @@ import {
   globMayMatchUnder,
   matchesAnyGlob,
 } from '../../shared/search.ts'
+import { assertPathInsideRoots, resolveRealPathWithAncestors } from './ipcGuard.ts'
 import type {
   FileContent,
   FileNode,
@@ -265,6 +266,9 @@ export async function detectDotnetProject(dir: string): Promise<DotnetProjectInf
         const rawProjRel = match[2].replace(/\\/g, '/')
         const projFullPath = resolve(slnDir, rawProjRel)
         const relToRoot = relative(dir, projFullPath).replace(/\\/g, '/')
+        if (!relToRoot || relToRoot === '..' || relToRoot.startsWith('../') || isAbsolute(relToRoot) || /["\r\n\0]/.test(relToRoot)) {
+          continue
+        }
         const relDir = dirname(relToRoot).replace(/\\/g, '/')
         projectsFound.push({
           name: projName,
@@ -360,7 +364,11 @@ export async function detectDotnetProject(dir: string): Promise<DotnetProjectInf
     framework = `.NET App (${tfFormatted}) • ${vsVersion}`
   }
 
-  const projArg = primary.dir ? ` --project ${primary.dir}` : ''
+  const safeProjDir =
+    primary.dir && !/["\r\n\0]/.test(primary.dir) && !primary.dir.startsWith('-')
+      ? primary.dir
+      : ''
+  const projArg = safeProjDir ? ` --project "${safeProjDir}"` : ''
   const scripts: ScriptEntry[] = [
     {
       name: 'watch',
@@ -1203,7 +1211,7 @@ export async function readGitStatus(root: string): Promise<GitWorkingTreeStatus>
   try {
     const { stdout } = await execFileAsync(
       'git',
-      ['-C', root, 'status', '--porcelain=v1', '-b', '-uall'],
+      ['-C', root, '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-b', '-uall'],
       {
         windowsHide: true,
         timeout: 8000,
@@ -1378,39 +1386,145 @@ export async function gitUnstagePaths(
   }
 }
 
+const SCP_GIT_URL_RE = /^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):([A-Za-z0-9._/~-]+)$/
+const GIT_REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const CLONE_FOLDER_INVALID_RE = /[/\\:*?"<>|\x00-\x1f\x7f]/
+
+function isSafeGitRemoteUrl(raw: string): boolean {
+  const clean = raw.trim()
+  if (!clean || clean.length > 2048 || clean.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(clean)) {
+    return false
+  }
+  if (/^(?:https?|ssh):\/\//i.test(clean)) {
+    try {
+      const parsed = new URL(clean)
+      let decodedUser = parsed.username
+      try {
+        decodedUser = decodeURIComponent(parsed.username)
+      } catch {
+        return false
+      }
+      return (
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'ssh:') &&
+        Boolean(parsed.hostname) &&
+        !parsed.hostname.startsWith('-') &&
+        !parsed.username.startsWith('-') &&
+        !decodedUser.startsWith('-')
+      )
+    } catch {
+      return false
+    }
+  }
+  const scp = SCP_GIT_URL_RE.exec(clean)
+  if (scp) {
+    const [, user, host, repoPath] = scp
+    if (user.startsWith('-') || host.startsWith('-') || repoPath.startsWith('-')) return false
+    if (repoPath.split('/').some((seg) => seg === '..')) return false
+    return true
+  }
+  return false
+}
+
+function isSafeGitRemoteName(raw: string): boolean {
+  return GIT_REMOTE_NAME_RE.test(raw.trim())
+}
+
+function isSafeGitBranchName(raw: string): boolean {
+  const clean = raw.trim()
+  if (!clean || clean.length > 255) return false
+  if (clean.startsWith('-') || clean.startsWith('/') || clean.endsWith('/') || clean.endsWith('.') || clean === '@') {
+    return false
+  }
+  if (/[\s\x00-\x1f\x7f~^:?*[\]\\]/.test(clean)) return false
+  if (clean.includes('..') || clean.includes('//') || clean.includes('@{')) return false
+  const parts = clean.split('/')
+  if (parts.some((seg) => !seg || seg.startsWith('.') || seg.endsWith('.lock'))) return false
+  return true
+}
+
+function containsGitDirSegment(relPath: string): boolean {
+  return relPath
+    .replace(/\\/g, '/')
+    .split('/')
+    .some((seg) => seg.replace(/[.\s]+$/, '').toLowerCase() === '.git')
+}
+
+async function resolveSafeGitDiscardTarget(root: string, rawPath: string): Promise<{ rel: string; full: string }> {
+  if (typeof rawPath !== 'string') throw new Error('Đường dẫn tệp Git không hợp lệ.')
+  const trimmed = rawPath.trim()
+  if (!trimmed || /[\x00-\x1f:]/.test(trimmed) || isAbsolute(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\')) {
+    throw new Error('Đường dẫn nằm ngoài thư mục dự án hoặc không hợp lệ.')
+  }
+  const normalized = trimmed.replace(/\\/g, '/').replace(/\/+$/, '')
+  const parts = normalized.split('/')
+  if (parts.length === 0 || parts.some((seg) => !seg || seg === '.' || seg === '..')) {
+    throw new Error('Không được phép huỷ bỏ thư mục gốc hoặc đường dẫn thoát khỏi dự án.')
+  }
+  if (containsGitDirSegment(normalized)) {
+    throw new Error('Không được phép xoá hoặc chỉnh sửa thư mục .git.')
+  }
+  const full = resolve(root, normalized)
+  const realRoot = await resolveRealPathWithAncestors(root)
+  // Chặn symlink/junction ở thư mục cha trỏ ra ngoài dự án hoặc vào .git (kể cả tên ngắn Windows 8.3 GIT~1/config)
+  const realParent = await assertPathInsideRoots(dirname(full), [realRoot], { allowRoot: true })
+  if (containsGitDirSegment(relative(realRoot, realParent))) {
+    throw new Error('Không được phép xoá hoặc chỉnh sửa thư mục .git.')
+  }
+  // Kiểm tra realpath của chính đích khi không phải symlink (chặn alias 8.3 GIT~1 -> .git)
+  const lstat = await fs.lstat(full).catch(() => null)
+  if (lstat && !lstat.isSymbolicLink()) {
+    const realTarget = await assertPathInsideRoots(full, [realRoot], { allowRoot: false })
+    if (containsGitDirSegment(relative(realRoot, realTarget))) {
+      throw new Error('Không được phép xoá hoặc chỉnh sửa thư mục .git.')
+    }
+  }
+  return { rel: normalized, full }
+}
+
 /** Huỷ bỏ thay đổi (discard changes): khôi phục file sửa đổi hoặc xoá file untracked. */
 export async function gitDiscardPaths(
   root: string,
   paths: string[],
 ): Promise<GitActionResult> {
   try {
+    if (!Array.isArray(paths) || paths.length === 0) {
+      return { ok: false, error: 'Không có đường dẫn nào để huỷ bỏ.' }
+    }
+    const validated: Array<{ rel: string; full: string }> = []
     for (const p of paths) {
-      const full = join(root, p)
-      try {
-        const { stdout } = await execFileAsync('git', ['-C', root, 'ls-files', '--', p], {
-          windowsHide: true,
-          timeout: 4000,
-        })
-        if (stdout.trim()) {
-          try {
-            await execFileAsync('git', ['-C', root, 'restore', '--', p], {
-              windowsHide: true,
-              timeout: 4000,
-            })
-          } catch {
-            await execFileAsync('git', ['-C', root, 'checkout', '--', p], {
-              windowsHide: true,
-              timeout: 4000,
-            })
-          }
-        } else {
-          await fs.rm(full, { force: true, recursive: true })
+      validated.push(await resolveSafeGitDiscardTarget(root, p))
+    }
+
+    for (const { rel, full } of validated) {
+      const { stdout } = await execFileAsync('git', ['-C', root, 'ls-files', '--', rel], {
+        windowsHide: true,
+        timeout: 4000,
+      })
+      if (stdout.trim()) {
+        try {
+          await execFileAsync('git', ['-C', root, 'restore', '--', rel], {
+            windowsHide: true,
+            timeout: 4000,
+          })
+        } catch {
+          await execFileAsync('git', ['-C', root, 'checkout', '--', rel], {
+            windowsHide: true,
+            timeout: 4000,
+          })
         }
-      } catch {
-        await execFileAsync('git', ['-C', root, 'checkout', '--', p], {
-          windowsHide: true,
-          timeout: 4000,
-        })
+      } else {
+        const lstat = await fs.lstat(full).catch(() => null)
+        if (!lstat) continue
+        if (lstat.isSymbolicLink()) {
+          await fs.unlink(full)
+        } else {
+          const realRoot = await resolveRealPathWithAncestors(root)
+          const safeFull = await assertPathInsideRoots(full, [realRoot], { allowRoot: false })
+          if (containsGitDirSegment(relative(realRoot, safeFull))) {
+            throw new Error('Không được phép xoá hoặc chỉnh sửa thư mục .git.')
+          }
+          await fs.rm(safeFull, { force: true, recursive: true })
+        }
       }
     }
     return { ok: true }
@@ -1502,7 +1616,7 @@ export async function gitCheckoutBranch(
   branchName: string,
 ): Promise<GitActionResult> {
   const cleanName = branchName.trim()
-  if (!cleanName) return { ok: false, error: 'Tên nhánh không hợp lệ.' }
+  if (!isSafeGitBranchName(cleanName)) return { ok: false, error: 'Tên nhánh không hợp lệ.' }
 
   try {
     await execFileAsync('git', ['-C', root, 'checkout', cleanName], {
@@ -1525,8 +1639,8 @@ export async function gitCreateNewBranch(
   checkout = true,
 ): Promise<GitActionResult> {
   const cleanName = branchName.trim()
-  if (!cleanName || /\s/.test(cleanName)) {
-    return { ok: false, error: 'Tên nhánh không được chứa khoảng trắng hoặc để trống.' }
+  if (!isSafeGitBranchName(cleanName)) {
+    return { ok: false, error: 'Tên nhánh không hợp lệ.' }
   }
 
   try {
@@ -1536,7 +1650,7 @@ export async function gitCreateNewBranch(
         timeout: 10_000,
       })
     } else {
-      await execFileAsync('git', ['-C', root, 'branch', cleanName], {
+      await execFileAsync('git', ['-C', root, 'branch', '--', cleanName], {
         windowsHide: true,
         timeout: 10_000,
       })
@@ -1579,7 +1693,10 @@ export async function gitPushProject(
     }
 
     if (needsUpstream) {
-      args.push('-u', remoteName, branch)
+      if (!isSafeGitRemoteName(remoteName) || !isSafeGitBranchName(branch)) {
+        return { ok: false, error: 'Tên remote hoặc nhánh không hợp lệ.' }
+      }
+      args.push('-u', '--', remoteName, branch)
     }
 
     await execFileAsync('git', args, {
@@ -1621,15 +1738,21 @@ export async function gitSetRemote(
 ): Promise<GitActionResult> {
   try {
     const cleanUrl = remoteUrl.trim()
-    if (!cleanUrl) return { ok: false, error: 'URL remote repository không được để trống.' }
+    const cleanRemote = remoteName.trim()
+    if (!isSafeGitRemoteUrl(cleanUrl)) {
+      return { ok: false, error: 'URL remote repository không hợp lệ (chỉ hỗ trợ https://, http://, ssh:// hoặc git@host:repo).' }
+    }
+    if (!isSafeGitRemoteName(cleanRemote)) {
+      return { ok: false, error: 'Tên remote không hợp lệ.' }
+    }
     const remotes = await gitRemotes(root)
-    if (remotes.has(remoteName)) {
-      await execFileAsync('git', ['-C', root, 'remote', 'set-url', remoteName, cleanUrl], {
+    if (remotes.has(cleanRemote)) {
+      await execFileAsync('git', ['-C', root, 'remote', 'set-url', '--', cleanRemote, cleanUrl], {
         windowsHide: true,
         timeout: 10_000,
       })
     } else {
-      await execFileAsync('git', ['-C', root, 'remote', 'add', remoteName, cleanUrl], {
+      await execFileAsync('git', ['-C', root, 'remote', 'add', '--', cleanRemote, cleanUrl], {
         windowsHide: true,
         timeout: 10_000,
       })
@@ -1651,8 +1774,8 @@ export async function gitCloneRepository(
 ): Promise<{ ok: boolean; projectPath?: string; error?: string }> {
   try {
     const cleanUrl = repoUrl.trim()
-    if (!cleanUrl) {
-      return { ok: false, error: 'Vui lòng nhập đường dẫn repository Git hợp lệ.' }
+    if (!isSafeGitRemoteUrl(cleanUrl)) {
+      return { ok: false, error: 'URL repository Git không hợp lệ (chỉ hỗ trợ https://, http://, ssh:// hoặc git@host:repo).' }
     }
     const cleanParent = resolve(parentDir.trim())
     if (!(await isDirectory(cleanParent))) {
@@ -1661,11 +1784,22 @@ export async function gitCloneRepository(
 
     let targetName = folderName?.trim()
     if (!targetName) {
-      const raw = cleanUrl.split('/').pop()?.replace(/\.git$/i, '') || 'repo'
-      targetName = raw.replace(/[/\\:*?"<>|]/g, '-').trim() || 'cloned-project'
+      const raw = cleanUrl.replace(/\/+$/, '').split(/[/:]/).pop()?.replace(/\.git$/i, '') || 'repo'
+      targetName = raw.replace(/[/\\:*?"<>|]/g, '-').replace(/^-+/, '').trim() || 'cloned-project'
     }
 
-    const targetPath = join(cleanParent, targetName)
+    if (
+      !targetName ||
+      targetName.length > 128 ||
+      targetName === '.' ||
+      targetName === '..' ||
+      targetName.startsWith('-') ||
+      CLONE_FOLDER_INVALID_RE.test(targetName)
+    ) {
+      return { ok: false, error: 'Tên thư mục lưu dự án không hợp lệ.' }
+    }
+
+    const targetPath = await assertPathInsideRoots(join(cleanParent, targetName), [cleanParent], { allowRoot: false })
 
     try {
       const stat = await fs.stat(targetPath)
@@ -1682,7 +1816,7 @@ export async function gitCloneRepository(
       // Thư mục chưa tồn tại -> an toàn để git clone tạo mới
     }
 
-    await execFileAsync('git', ['clone', cleanUrl, targetPath], {
+    await execFileAsync('git', ['clone', '--', cleanUrl, targetPath], {
       windowsHide: true,
       timeout: 180_000,
       maxBuffer: 16 * 1024 * 1024,
@@ -1757,7 +1891,7 @@ export async function runEfDatabaseUpdate(
 ): Promise<{ ok: boolean; output?: string; error?: string }> {
   const targetProject = await findStartupCsproj(projectPath)
   const args = ['ef', 'database', 'update']
-  if (targetProject) {
+  if (targetProject && !targetProject.startsWith('-') && !/[\r\n\0]/.test(targetProject)) {
     args.push('--project', targetProject)
   }
 
@@ -2600,8 +2734,36 @@ export async function readFileContent(target: string): Promise<FileContent> {
   }
 
   const known = TEXT_EXT.has(ext) || ext === '' || !ext
-  const buf = await fs.readFile(file)
-  const isBinary = !known || buf.subarray(0, 4096).includes(0)
+  if (!known) {
+    return {
+      path: file,
+      name,
+      ext,
+      size: stat.size,
+      text: '',
+      truncated: false,
+      binary: true,
+    }
+  }
+
+  // Chỉ đọc tối đa MAX_FILE_BYTES + 1 byte để tránh OOM khi mở tệp lớn
+  const maxRead = Math.min(stat.size, MAX_FILE_BYTES + 1)
+  const rawBuf = Buffer.alloc(maxRead)
+  let bytesRead = 0
+  if (maxRead > 0) {
+    const handle = await fs.open(file, 'r')
+    try {
+      while (bytesRead < maxRead) {
+        const res = await handle.read(rawBuf, bytesRead, maxRead - bytesRead, bytesRead)
+        if (res.bytesRead === 0) break
+        bytesRead += res.bytesRead
+      }
+    } finally {
+      await handle.close()
+    }
+  }
+  const buf = rawBuf.subarray(0, bytesRead)
+  const isBinary = buf.subarray(0, 4096).includes(0)
   if (isBinary) {
     return {
       path: file,
@@ -2614,8 +2776,8 @@ export async function readFileContent(target: string): Promise<FileContent> {
     }
   }
 
-  const truncated = buf.byteLength > MAX_FILE_BYTES
-  const slice = truncated ? buf.subarray(0, MAX_FILE_BYTES) : buf
+  const truncated = stat.size > MAX_FILE_BYTES || buf.byteLength > MAX_FILE_BYTES
+  const slice = buf.byteLength > MAX_FILE_BYTES ? buf.subarray(0, MAX_FILE_BYTES) : buf
   return {
     path: file,
     name,

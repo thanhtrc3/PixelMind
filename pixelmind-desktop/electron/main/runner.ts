@@ -355,7 +355,7 @@ export function normalizeDotnetCommand(cmd: string, cwd?: string): string {
       const rawTarget = existingProj[4] ?? existingProj[5] ?? existingProj[6] ?? ''
       if (rawTarget && !isAbsolute(rawTarget)) {
         const absTarget = resolve(absCwd, rawTarget)
-        out = out.replace(projOptRe, `$1$2 "${absTarget}"`)
+        out = out.replace(projOptRe, (_m, sp: string, flag: string) => `${sp}${flag} "${absTarget}"`)
       }
     } else {
       const projFiles = detectDotnetProjectFiles(absCwd)
@@ -377,17 +377,19 @@ export function normalizeDotnetCommand(cmd: string, cwd?: string): string {
   if ((/\brun\b/i.test(out) || /\bwatch\b/i.test(out)) && !/--no-launch-browser\b/i.test(out)) {
     out = `${out} --no-launch-browser`
   }
-  return out.replace(/\s+/g, ' ').trim()
+  // Chỉ gộp khoảng trắng ngoài dấu ngoặc kép/đơn để không làm hỏng đường dẫn có nhiều dấu cách liền nhau
+  return out.replace(/"[^"]*"|'[^']*'|\s+/g, (m) => (m[0] === '"' || m[0] === "'" ? m : ' ')).trim()
 }
 
 /**
  * Tách lệnh `dotnet` đơn giản để spawn trực tiếp không qua `cmd.exe` (`shell: false`).
  * Khi không có `cmd.exe` trung gian, `child.pid` chính là `dotnet.exe`, tránh rò rỉ con mồ côi.
+ * Chỉ từ chối ký tự shell metacharacter khi nằm NGOÀI dấu ngoặc để đường dẫn hợp lệ chứa `&` trong `"..."` không bị ép về `shell: true`.
  */
 export function parseDirectSpawn(command: string): { file: string; args: string[] } | null {
   const trimmed = command.trim()
   if (!/^dotnet(?:\.exe)?\s+/i.test(trimmed)) return null
-  if (SHELL_META_RE.test(trimmed)) return null
+  if (/[\r\n\0]/.test(trimmed)) return null
 
   const tokens: string[] = []
   let current = ''
@@ -399,6 +401,8 @@ export function parseDirectSpawn(command: string): { file: string; args: string[
       else current += ch
     } else if (ch === '"' || ch === "'") {
       quote = ch
+    } else if (SHELL_META_RE.test(ch)) {
+      return null
     } else if (/\s/.test(ch)) {
       if (current.length > 0) {
         tokens.push(current)
