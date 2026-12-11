@@ -42,7 +42,7 @@ interface EnvMap {
 
 const DEFAULTS: Record<AiProvider, { baseUrl: string; model: string }> = {
   openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-  gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash-lite' },
+  gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.5-flash-lite' },
   ollama: { baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5-coder' },
 }
 
@@ -185,11 +185,11 @@ export async function saveApiKey(
     parsed['GEMINI_API_KEY'] = cleanKey
     parsed['PIXELMIND_AI_PROVIDER'] = 'gemini'
     parsed['PIXELMIND_AI_BASE_URL'] = 'https://generativelanguage.googleapis.com/v1beta/openai'
-    parsed['PIXELMIND_AI_MODEL'] = 'gemini-2.5-flash-lite'
+    parsed['PIXELMIND_AI_MODEL'] = 'gemini-3.5-flash-lite'
     process.env['GEMINI_API_KEY'] = cleanKey
     process.env['PIXELMIND_AI_PROVIDER'] = 'gemini'
     process.env['PIXELMIND_AI_BASE_URL'] = 'https://generativelanguage.googleapis.com/v1beta/openai'
-    process.env['PIXELMIND_AI_MODEL'] = 'gemini-2.5-flash-lite'
+    process.env['PIXELMIND_AI_MODEL'] = 'gemini-3.5-flash-lite'
   } else {
     parsed['OPENAI_API_KEY'] = cleanKey
     process.env['OPENAI_API_KEY'] = cleanKey
@@ -293,7 +293,14 @@ export async function resolveConfig(projectPath?: string): Promise<{
     }
     // Tự động nâng cấp lên gemini-3.5-flash-lite nếu model để trống, model mặc định OpenAI,
     // hoặc model cũ gemini-2.5-flash-lite đã bị Google khai tử cho tài khoản mới
-    if (!model || model === 'aistudio' || model === 'gpt-4o-mini') {
+    if (
+      !model ||
+      model === 'aistudio' ||
+      model === 'gpt-4o-mini' ||
+      model === 'gemini-2.5-flash-lite' ||
+      model === 'gemini-2.5-flash' ||
+      model === 'gemini-2.0-flash'
+    ) {
       model = defaults.model
     }
   }
@@ -553,16 +560,22 @@ async function streamCompletion(
   }
 
   try {
-  const response = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      ...authHeaders(keyValue),
-    },
-    body: JSON.stringify(body),
-    signal: local.signal,
-  })
+  let response: Response | null = null
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    response = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...authHeaders(keyValue),
+      },
+      body: JSON.stringify(body),
+      signal: local.signal,
+    })
+    if (response.status !== 503 || attempt === 2) break
+    await new Promise((resolve) => setTimeout(resolve, 2500))
+  }
+  if (!response) throw new Error('Không nhận được phản hồi từ máy chủ AI.')
 
   if (!response.ok) {
     const text = await response.text().catch(() => '')
@@ -579,7 +592,7 @@ async function streamCompletion(
   const contentType = response.headers.get('content-type') || ''
   if (contentType.includes('text/html')) {
     throw new Error(
-      'Địa chỉ Base URL đang trỏ vào trang web HTML thay vì cổng API endpoint. Nếu bạn sử dụng Google AI Studio / Gemini, Base URL chính xác là: https://generativelanguage.googleapis.com/v1beta/openai với model: gemini-2.5-flash-lite',
+      'Địa chỉ Base URL đang trỏ vào trang web HTML thay vì cổng API endpoint. Nếu bạn sử dụng Google AI Studio / Gemini, Base URL chính xác là: https://generativelanguage.googleapis.com/v1beta/openai với model: gemini-3.5-flash-lite',
     )
   }
   if (!response.body) throw new Error('Máy chủ AI không trả về luồng dữ liệu (stream).')
@@ -766,7 +779,7 @@ const SYSTEM_PROMPT = `Bạn là trợ lý lập trình tích hợp trong PixelM
 - QUAN TRỌNG: Sau khi gọi tool apply_patch hoặc hoàn thành các bước, hãy LUÔN LUÔN viết một câu trả lời bằng lời giải thích bạn đã sửa gì và nhắc người dùng mở tab "Thay đổi" để duyệt bản vá.
 - Bạn KHÔNG có quyền chạy lệnh terminal tuỳ ý. Chỉ dùng các tool nội bộ được cung cấp.
 - Mọi thay đổi mã nguồn phải thực hiện qua tool apply_patch hoặc sync_nav để tạo diff cho người dùng duyệt.
-- TỐI ƯU VÒNG LẶP: Có thể gọi NHIỀU tool read_file / search_project cùng lúc trong 1 lượt để tiết kiệm vòng lặp. Ngay khi đã đọc đủ ngữ cảnh/tệp mục tiêu, hãy gọi apply_patch để tạo bản vá ngay, tránh tìm kiếm lặp đi lặp lại.
+- TỐI ƯU VÒNG LẶP: Có thể gọi NHIỀU tool read_file / search_project cùng lúc trong 1 lượt để tiết kiệm vòng lặp. Ngay khi đã đọc đủ ngữ cảnh/tệp mục tiêu, hãy gọi apply_patch MỘT LẦN DUY NHẤT cho mỗi tệp cần sửa (tránh gọi apply_patch lặp lại 2 lần trên cùng 1 tệp). Khi có nhiều phần tử cùng class (như 'section-title'), hãy đối chiếu đúng nội dung chữ ('text') hoặc 'selector' của phần tử đang chọn trước khi tạo bản vá.
 - Khi người dùng yêu cầu sửa nhiều tệp (2-3 tệp) hoặc tác vụ có nhiều bước:
   1. Hãy lập kế hoạch tiến độ rõ ràng bằng danh sách checklist:
      - [ ] Bước 1: Đọc và phân tích...
@@ -774,6 +787,7 @@ const SYSTEM_PROMPT = `Bạn là trợ lý lập trình tích hợp trong PixelM
      - [ ] Bước 3: Sửa tệp B...
   2. Sau đó gọi lần lượt các tool tương ứng để thực thi từng bước.
 - Không bịa nội dung tệp; hãy dùng read_file/search_project khi cần.
+- Nếu yêu cầu của người dùng quá mơ hồ (ví dụ chưa chọn phần tử trên Canvas mà nói chung chung) hoặc chứa các điều kiện tự mâu thuẫn, hãy hỏi lại ngắn gọn để làm rõ trước khi gọi tool tìm kiếm.
 - Không tiết lộ hay yêu cầu khoá API.
 ${GUARDRAILS_SYSTEM_INSTRUCTION}`
 
