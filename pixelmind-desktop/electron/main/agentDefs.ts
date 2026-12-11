@@ -9,6 +9,7 @@ export type AgentStreamFormat =
   | 'cursor-json'
   | 'copilot-json'
   | 'qoder-json'
+  | 'gemini-json'
   | 'plain'
 
 export interface AgentBuildOptions {
@@ -171,16 +172,18 @@ export const AGENT_DEFS: AgentDef[] = [
     id: 'gemini',
     name: 'Gemini CLI',
     bin: 'gemini',
-    description: 'Google Gemini CLI (plain text, stdin)',
+    description: 'Google Gemini CLI (stream-json, stdin)',
     versionArgs: ['--version'],
-    streamFormat: 'plain',
+    streamFormat: 'gemini-json',
     promptViaStdin: true,
     supportsImages: true,
     supportsRun: true,
-    fallbackModels: ['gemini-3.5-flash-lite', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+    fallbackModels: ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-3.5-flash'],
     buildArgs: ({ model, allowUnsafePermissions }) => [
       '-p',
       ' ',
+      '--output-format',
+      'stream-json',
       ...(allowUnsafePermissions ? ['-y', '--skip-trust'] : []),
       ...(model ? ['--model', model] : []),
     ],

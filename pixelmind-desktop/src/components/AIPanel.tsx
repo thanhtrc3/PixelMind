@@ -1743,7 +1743,7 @@ const AIPanel = ({
         : provider === 'gemini'
           ? {
               aiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-              aiModel: 'gemini-2.5-flash-lite',
+              aiModel: 'gemini-3.5-flash-lite',
             }
           : { aiBaseUrl: 'https://api.openai.com/v1', aiModel: 'gpt-4o-mini' }
     try {

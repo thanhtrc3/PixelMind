@@ -162,6 +162,7 @@ const App = () => {
     readStoredFlag(LAYOUT_KEYS.aiPanel, false),
   )
   const [canvasReloadToken, setCanvasReloadToken] = useState(0)
+  const aiReloadTimerRef = useRef<number | null>(null)
   const [designOpen, setDesignOpen] = useState(false)
   const [themeOpen, setThemeOpen] = useState(false)
   const [installing, setInstalling] = useState(false)
@@ -1939,6 +1940,19 @@ const App = () => {
               onAIApplied={() => {
                 setCanvasReloadToken((value) => value + 1)
                 void refreshProject()
+                if (
+                  project?.packageManager === 'dotnet' &&
+                  run &&
+                  (run.status === 'running' || run.status === 'starting')
+                ) {
+                  if (aiReloadTimerRef.current !== null) {
+                    window.clearTimeout(aiReloadTimerRef.current)
+                  }
+                  aiReloadTimerRef.current = window.setTimeout(() => {
+                    aiReloadTimerRef.current = null
+                    setCanvasReloadToken((value) => value + 1)
+                  }, 2200)
+                }
               }}
               onRestart={() => void restartRun()}
             />
