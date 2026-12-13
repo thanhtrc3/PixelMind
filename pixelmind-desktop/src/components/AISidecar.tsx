@@ -240,7 +240,6 @@ const AISidecar = ({
   const [scoped, setScoped] = useState(true)
   const [scopeViolation, setScopeViolation] = useState<string | null>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
-  const activeChatId = useRef<string | null>(null)
 
   useEffect(() => {
     if (expanded) window.setTimeout(() => inputRef.current?.focus(), 30)
@@ -256,25 +255,6 @@ const AISidecar = ({
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
   }, [onClose])
-
-  // Lắng nghe sự kiện SSE stream từ AI Gateway
-  useEffect(() => {
-    const off = api.ai.onChatEvent((event) => {
-      if (!activeChatId.current || event.id !== activeChatId.current) return
-
-      if (event.type === 'tool') {
-        if (event.status === 'error' && event.detail && event.detail.includes('ngoài phạm vi')) {
-          setScopeViolation(event.detail)
-          onShowToast('err', event.detail)
-        }
-      } else if (event.type === 'error') {
-        setBusy(false)
-        activeChatId.current = null
-        onShowToast('err', `Lỗi AI Gateway: ${event.message}`)
-      }
-    })
-    return off
-  }, [onShowToast])
 
   /**
    * Gửi yêu cầu qua AI Gateway kèm Context Packer
@@ -320,48 +300,49 @@ const AISidecar = ({
         console.warn('[AISidecar] Lỗi đóng gói ngữ cảnh:', err)
       }
 
-      // 2. KIỂM TRA TRẠNG THÁI AI GATEWAY
+      // 2. KIỂM TRA TRẠNG THÁI CẦU NỐI & AI GATEWAY (hỗ trợ cả OpenAI, Gemini và Ollama Local)
       setBusyStage('calling')
+      let activeBridge: 'api' | 'ide' | 'cli' | 'ollama' = 'api'
       let isConfigured = false
       try {
-        const status = await api.ai.status(projectPath)
-        isConfigured = !!(status?.configured && status?.key?.present)
+        const [bridge, status] = await Promise.all([
+          api.ai.bridges.getActive().catch(() => 'api' as const),
+          api.ai.status(projectPath),
+        ])
+        activeBridge = bridge
+        isConfigured = bridge === 'ollama' || Boolean(status?.configured)
       } catch {
         isConfigured = false
       }
 
-      // Nếu AI Gateway chưa có API Key, dùng heuristic fallback cục bộ ngay
+      // Nếu chưa cấu hình cầu nối AI nào, dùng gợi ý nhanh cục bộ
       if (!isConfigured) {
-        window.setTimeout(() => {
-          const localSug = generateLocalHeuristicSuggestion(promptText, selectedEl)
-          setSuggestion(localSug)
-          setBusy(false)
-          onShowToast('info', 'Chưa có API Key — áp dụng bộ gợi ý thông minh cục bộ.')
-        }, 600)
+        const localSug = generateLocalHeuristicSuggestion(promptText, selectedEl)
+        setSuggestion(localSug)
+        setBusy(false)
+        onShowToast('info', 'Chưa cấu hình AI — áp dụng gợi ý nhanh cục bộ (mở tab Cầu nối để kết nối AI).')
         return
       }
 
-      // 3. GỌI AI GATEWAY THẬT VỚI LỆNH ĐƯỢC GIỚI HẠN
+      // 3. GỌI AI COMPLETE TRỰC TIẾP (không dùng tools, không rò listener)
       const scopedRule =
         scoped && sourceLoc
-          ? `LƯU Ý GIỚI HẠN PHẠM VI: Chế độ "Chỉ sửa phần tử này" đang BẬT!
-- Mục tiêu là: <${selectedEl?.tagName.toLowerCase()}${selectedEl?.id ? ` id="${selectedEl.id}"` : ''}${selectedEl?.className ? ` class="${selectedEl.className}"` : ''}>
-- Tệp nguồn cho phép sửa DUY NHẤT: "${sourceLoc.filePath}" tại dòng ${sourceLoc.lineNumber}.
-- TUYỆT ĐỐI KHÔNG sửa các phần tử khác, KHÔNG sửa các tệp khác.`
+          ? `LƯU Ý PHẠM VI: Chỉ đề xuất thay đổi cho phần tử <${selectedEl?.tagName.toLowerCase()}${selectedEl?.id ? ` id="${selectedEl.id}"` : ''}${selectedEl?.className ? ` class="${selectedEl.className}"` : ''}> trong "${sourceLoc.filePath}:${sourceLoc.lineNumber}".`
           : 'Đề xuất thay đổi style hoặc text cho phần tử đang chọn.'
 
-      const promptPayload = `${scopedRule}
+      const contextJson = contextPack ? `\n\nNgữ cảnh phần tử (JSON):\n${JSON.stringify(contextPack).slice(0, 6000)}` : ''
+      const promptPayload = `${scopedRule}${contextJson}
 
 Yêu cầu người dùng: "${promptText}"
 
-Hãy trả về phản hồi dưới dạng một khối JSON chính xác theo cấu trúc sau:
+Hãy trả về DUY NHẤT một khối JSON theo cấu trúc sau:
 \`\`\`json
 {
   "summary": "Tóm tắt ngắn gọn thay đổi bằng tiếng Việt",
   "styles": {
-    /* Các thuộc tính CSS camelCase muốn thay đổi, ví dụ: "backgroundColor": "#ef4444", "borderRadius": "12px" */
+    "backgroundColor": "#ef4444"
   },
-  "textContent": "Nội dung chữ mới nếu người dùng yêu cầu đổi chữ (bỏ trống nếu không)",
+  "textContent": "",
   "diff": [
     { "property": "background-color", "old": "giá trị cũ", "new": "giá trị mới" }
   ]
@@ -369,72 +350,59 @@ Hãy trả về phản hồi dưới dạng một khối JSON chính xác theo c
 \`\`\``
 
       try {
-        let streamAccumulator = ''
-        const chatHandle = await api.ai.chat({
-          projectId,
+        const res = await api.ai.complete({
+          prompt: promptPayload,
+          system:
+            'Bạn là chuyên gia UI/CSS. Chỉ trả về đúng 1 khối JSON đề xuất style/text hợp lệ cho phần tử được chọn.',
           projectPath,
-          tools: true,
-          context: contextPack,
-          messages: [{ role: 'user', content: promptPayload }],
-          scopedFile: scoped && sourceLoc ? sourceLoc.filePath : undefined,
+          bridge: activeBridge === 'ollama' ? 'ollama' : 'api',
         })
-        activeChatId.current = chatHandle.id
+        setBusy(false)
 
-        // Đăng ký nghe stream kết thúc cho phiên chat này
-        const removeListener = api.ai.onChatEvent((ev) => {
-          if (ev.id !== chatHandle.id) return
-          if (ev.type === 'delta') {
-            streamAccumulator += ev.text
-          } else if (ev.type === 'done') {
-            setBusy(false)
-            activeChatId.current = null
-            removeListener()
+        if (res.error) {
+          onShowToast('info', `AI Gateway: ${res.error}. Đang dùng gợi ý cục bộ.`)
+          setSuggestion(generateLocalHeuristicSuggestion(promptText, selectedEl))
+          return
+        }
 
-            const parsed = extractSuggestionFromText(streamAccumulator)
-            if (parsed && (parsed.styles || parsed.textContent)) {
-              // Tự động bổ sung diff nếu AI không trả đủ
-              const finalDiff: SidecarDiffItem[] = parsed.diff || []
-              if (finalDiff.length === 0 && parsed.styles) {
-                for (const [k, v] of Object.entries(parsed.styles)) {
-                  finalDiff.push({
-                    property: k.replace(/([A-Z])/g, '-$1').toLowerCase(),
-                    old: selectedEl?.computedStyles?.[k] || 'initial',
-                    new: v,
-                  })
-                }
-              }
-              if (parsed.textContent && parsed.textContent !== selectedEl?.textSnippet) {
-                finalDiff.push({
-                  property: 'text',
-                  old: selectedEl?.textSnippet || '',
-                  new: parsed.textContent,
-                })
-              }
-
-              setSuggestion({
-                summary: parsed.summary || `Đề xuất thay đổi cho <${selectedEl?.tagName.toLowerCase()}>`,
-                styles: parsed.styles || {},
-                textContent: parsed.textContent,
-                diff: finalDiff,
-                previewed: false,
-                saved: false,
-                source: 'gateway',
+        const parsed = extractSuggestionFromText(res.text || '')
+        if (parsed && (parsed.styles || parsed.textContent)) {
+          const finalDiff: SidecarDiffItem[] = parsed.diff || []
+          if (finalDiff.length === 0 && parsed.styles) {
+            for (const [k, v] of Object.entries(parsed.styles)) {
+              finalDiff.push({
+                property: k.replace(/([A-Z])/g, '-$1').toLowerCase(),
+                old: selectedEl?.computedStyles?.[k] || 'initial',
+                new: v,
               })
-              onShowToast('ok', 'Đã nhận đề xuất từ AI Gateway!')
-            } else {
-              // Fallback nếu câu trả lời không có format JSON
-              const localFallback = generateLocalHeuristicSuggestion(promptText, selectedEl)
-              setSuggestion(localFallback)
             }
           }
-        })
+          if (parsed.textContent && parsed.textContent !== selectedEl?.textSnippet) {
+            finalDiff.push({
+              property: 'text',
+              old: selectedEl?.textSnippet || '',
+              new: parsed.textContent,
+            })
+          }
+
+          setSuggestion({
+            summary: parsed.summary || `Đề xuất thay đổi cho <${selectedEl?.tagName.toLowerCase()}>`,
+            styles: parsed.styles || {},
+            textContent: parsed.textContent || undefined,
+            diff: finalDiff,
+            previewed: false,
+            saved: false,
+            source: 'gateway',
+          })
+          onShowToast('ok', 'Đã nhận đề xuất từ AI!')
+        } else {
+          setSuggestion(generateLocalHeuristicSuggestion(promptText, selectedEl))
+        }
       } catch (err) {
         setBusy(false)
-        activeChatId.current = null
         const msg = (err as Error).message
-        onShowToast('info', `AI Gateway thông báo: ${msg}. Đang dùng gợi ý cục bộ.`)
-        const localFallback = generateLocalHeuristicSuggestion(promptText, selectedEl)
-        setSuggestion(localFallback)
+        onShowToast('info', `AI Gateway: ${msg}. Đang dùng gợi ý cục bộ.`)
+        setSuggestion(generateLocalHeuristicSuggestion(promptText, selectedEl))
       }
     },
     [draft, busy, selectedEl, projectPath, projectId, projectName, currentRoute, sourceLoc, scoped, onShowToast],

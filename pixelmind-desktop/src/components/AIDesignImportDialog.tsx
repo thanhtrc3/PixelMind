@@ -299,19 +299,22 @@ Không kèm markdown giải thích.`
 
     try {
       if (projectId && projectPath) {
-        await api.ai.changes.propose({
+        await api.ai.changes.apply({
           projectId,
           projectPath,
-          file: targetFile.endsWith('.cshtml') || targetFile.endsWith('.tsx') || targetFile.endsWith('.html')
-            ? targetFile
-            : `${targetFile}.cshtml`,
+          file:
+            targetFile.endsWith('.cshtml') || targetFile.endsWith('.tsx') || targetFile.endsWith('.html')
+              ? targetFile
+              : `${targetFile}.cshtml`,
           content: codeToInsert,
+          action: 'write',
           summary: `Chèn ${checked} khối thiết kế từ ảnh (${fileName || 'design'}) vào ${page}`,
           task: 'Design to Code',
+          source: 'design',
         })
         onShowToast(
           'ok',
-          `✨ Đã tạo đề xuất chèn ${checked} khối vào ${page}! Duyệt và áp dụng diff trong tab Thay đổi.`,
+          `✨ Đã áp dụng trực tiếp ${checked} khối vào ${page}! Có thể Hoàn tác / Khôi phục trong tab Audit.`,
         )
       } else {
         onShowToast('ok', `✨ Đã chèn mã ${checked} khối vào ${page} (mô phỏng)!`)
@@ -348,7 +351,7 @@ Không kèm markdown giải thích.`
       title="Chuyển thiết kế thành mã (Chặng 7 — Design → Code)"
       subtitle={
         projectName
-          ? `Dự án ${projectName} · Ảnh → Bóc tách layout tree → Sinh code đa framework → Duyệt diff`
+          ? `Dự án ${projectName} · Ảnh → Bóc tách layout tree → Sinh code đa framework → Áp dụng trực tiếp + Audit`
           : 'Ảnh → Bóc tách layout tree → Sinh code đa framework'
       }
       icon={<Sparkles size={15} />}

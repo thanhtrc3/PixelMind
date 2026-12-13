@@ -6,6 +6,8 @@ import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { assertPathInsideRoots, resolveRealPathWithAncestors } from './ipcGuard.ts'
+import { buildSkillsPromptSection, getActiveSkills } from './aiSkills.ts'
+import type { AiMcpListResult, AiMcpServerConfig } from '../../shared/ai.ts'
 
 export interface McpServerConfig {
   name: string
@@ -266,9 +268,23 @@ export async function prepareAgentIntegration(
 
   let skillRoot = ''
   let skillCount = 0
+  let skillsCatalog = ''
   try {
     skillRoot = await ensureProjectSkills(projectPath)
-    skillCount = Object.keys(BUILTIN_SKILLS).length
+    const activeSkills = await getActiveSkills(projectPath, {
+      userDataDir: options?.userDataDir,
+    }).catch(() => [])
+    skillCount = Math.max(Object.keys(BUILTIN_SKILLS).length, activeSkills.length)
+    if (activeSkills.length > 0) {
+      const skillLocations = activeSkills
+        .map((s) =>
+          s.filePath
+            ? `- **${s.name}** (${s.scope}): ${s.description.slice(0, 200)} [file: ${s.filePath}]`
+            : `- **${s.name}** (${s.scope}): ${s.description.slice(0, 200)}`,
+        )
+        .join('\n')
+      skillsCatalog = `\n\n<available_skills>\nĐọc tệp SKILL.md tương ứng nếu yêu cầu khớp với skill:\n${skillLocations}\n</available_skills>`
+    }
   } catch {
     skillRoot = ''
   }
@@ -314,7 +330,8 @@ export async function prepareAgentIntegration(
     mcpCount = 0
   }
 
-  const preamble = skillRoot ? buildSkillPreamble(skillRoot, skillCount, projectPath) : ''
+  void buildSkillsPromptSection
+  const preamble = skillRoot ? `${buildSkillPreamble(skillRoot, skillCount, projectPath)}${skillsCatalog}` : ''
 
   return { env, extraArgs, preamble, skillRoot, skillCount, mcpCount }
 }
@@ -325,4 +342,79 @@ export async function describeMcp(
   options?: McpLoadOptions,
 ): Promise<McpServerConfig[]> {
   return loadMcpServers(projectPath, options)
+}
+
+/** Đọc đầy đủ cấu hình MCP Global & Project (kèm trạng thái tin cậy SHA-256) cho tab Cầu nối. */
+export async function listMcpConfig(
+  projectPath?: string,
+  options?: Pick<McpLoadOptions, 'userDataDir'>,
+): Promise<AiMcpListResult> {
+  const userDataDir = await resolveUserDataDir(options?.userDataDir)
+  const globalFilePath = join(userDataDir, 'agent-mcp.json')
+  const globalServers = sanitizeServers(await readJson(globalFilePath))
+
+  let projectServers: AiMcpServerConfig[] = []
+  let projectTrusted = false
+  let projectHasFile = false
+  let projectFilePath: string | undefined
+
+  if (projectPath) {
+    try {
+      const safeProjectFile = await assertPathInsideRoots(
+        join(projectPath, '.pixelmind', 'mcp.json'),
+        [projectPath],
+        { allowRoot: false },
+      )
+      projectFilePath = safeProjectFile
+      const rawBytes = await fs.readFile(safeProjectFile)
+      projectHasFile = true
+      projectServers = sanitizeServers(JSON.parse(rawBytes.toString('utf8')) as unknown)
+      const hash = createHash('sha256').update(rawBytes).digest('hex')
+      const key = await canonicalProjectKey(projectPath)
+      const trustStore = await readTrustStore(userDataDir)
+      projectTrusted = trustStore[key] === hash
+    } catch {
+      // Dự án chưa có .pixelmind/mcp.json hoặc không hợp lệ
+    }
+  }
+
+  return {
+    global: globalServers,
+    project: projectServers,
+    projectTrusted,
+    projectHasFile,
+    projectFilePath,
+    globalFilePath,
+  }
+}
+
+/** Lưu cấu hình MCP ở phạm vi Global hoặc Project (khi lưu từ UI sẽ cập nhật hash tin cậy). */
+export async function saveMcpConfig(
+  scope: 'global' | 'project',
+  servers: AiMcpServerConfig[],
+  projectPath?: string,
+  options?: Pick<McpLoadOptions, 'userDataDir'>,
+): Promise<AiMcpListResult> {
+  const userDataDir = await resolveUserDataDir(options?.userDataDir)
+  const clean = sanitizeServers(servers)
+  const payload = `${JSON.stringify({ servers: clean }, null, 2)}\n`
+
+  if (scope === 'project') {
+    if (!projectPath) throw new Error('Chưa mở dự án để lưu MCP dự án.')
+    const safeProjectFile = await assertPathInsideRoots(
+      join(projectPath, '.pixelmind', 'mcp.json'),
+      [projectPath],
+      { allowRoot: false },
+    )
+    await fs.mkdir(dirname(safeProjectFile), { recursive: true })
+    await fs.writeFile(safeProjectFile, payload, 'utf8')
+    const hash = createHash('sha256').update(Buffer.from(payload, 'utf8')).digest('hex')
+    await saveProjectMcpTrust(userDataDir, projectPath, hash)
+  } else {
+    const globalFile = join(userDataDir, 'agent-mcp.json')
+    await fs.mkdir(userDataDir, { recursive: true })
+    await fs.writeFile(globalFile, payload, 'utf8')
+  }
+
+  return listMcpConfig(projectPath, options)
 }

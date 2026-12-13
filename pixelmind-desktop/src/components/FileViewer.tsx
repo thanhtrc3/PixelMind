@@ -21,7 +21,7 @@ import {
   Sparkles,
   WrapText,
 } from 'lucide-react'
-import type { FileContent } from '@shared/types'
+import type { CodeLineRange, FileContent } from '@shared/types'
 import type { FileSearchRange } from '@shared/api'
 import type { CustomPartSource } from '@shared/toolbox'
 import { formatBytes, languageOf } from '../lib/format'
@@ -49,6 +49,8 @@ interface FileViewerProps {
   initialLine?: number | null
   /** Vùng khớp tìm kiếm cần đánh dấu trong dòng (0-based). */
   initialMatch?: FileSearchRange | null
+  /** Các đoạn dòng thuộc phần tử cần tô màu highlight trong editor (1-based). */
+  highlightRanges?: CodeLineRange[] | null
   onOpenExternal: (path: string) => void
   onShowInFolder: (path: string) => void
   onShowToast?: (kind: 'ok' | 'err' | 'info', text: string) => void
@@ -113,6 +115,7 @@ const FileViewer = ({
   rootPath,
   initialLine,
   initialMatch,
+  highlightRanges,
   onOpenExternal,
   onShowInFolder,
   onShowToast,
@@ -318,11 +321,12 @@ const FileViewer = ({
 
   handleSaveSelectionAsPartRef.current = handleSaveSelectionAsPart
 
-  // Nhảy tới dòng/vùng khớp và đánh dấu kết quả tìm kiếm trực tiếp trên editor
+  // Nhảy tới dòng/vùng khớp và đánh dấu kết quả tìm kiếm hoặc vùng mã của phần tử trực tiếp trên editor
   const revealInitialTarget = useCallback(
     (editor: monaco.editor.IStandaloneCodeEditor) => {
-      const line = initialLine
-      if (!line) {
+      const ranges = highlightRanges && highlightRanges.length > 0 ? highlightRanges : null
+      const line = initialLine ?? (ranges ? ranges[0].startLine : null)
+      if (!line && !ranges) {
         if (decorationIdsRef.current.length) {
           decorationIdsRef.current = editor.deltaDecorations(decorationIdsRef.current, [])
         }
@@ -330,7 +334,8 @@ const FileViewer = ({
       }
       const model = editor.getModel()
       if (!model) return
-      const lineNumber = Math.min(Math.max(1, line), model.getLineCount())
+      const maxLine = model.getLineCount()
+      const lineNumber = Math.min(Math.max(1, line ?? 1), maxLine)
       const lineMax = model.getLineMaxColumn(lineNumber)
       const startColumn = Math.min(lineMax, Math.max(1, (initialMatch?.start ?? 0) + 1))
       const endColumn = Math.min(lineMax, Math.max(startColumn, (initialMatch?.end ?? initialMatch?.start ?? 0) + 1))
@@ -342,44 +347,67 @@ const FileViewer = ({
         editor.revealRangeInCenter(target, monaco.editor.ScrollType.Smooth)
       } else {
         editor.setPosition({ lineNumber, column: 1 })
-        editor.revealLineInCenter(lineNumber)
+        editor.revealLineInCenter(lineNumber, monaco.editor.ScrollType.Smooth)
       }
       editor.focus()
 
-      const decorations: monaco.editor.IModelDeltaDecoration[] = [
-        {
+      const decorations: monaco.editor.IModelDeltaDecoration[] = []
+      if (ranges) {
+        for (const r of ranges) {
+          const s = Math.min(Math.max(1, r.startLine), maxLine)
+          const e = Math.min(Math.max(s, r.endLine), maxLine)
+          decorations.push({
+            range: new monaco.Range(s, 1, e, model.getLineMaxColumn(e)),
+            options: {
+              isWholeLine: true,
+              className: 'pm-editor-search-line',
+              overviewRuler: {
+                color: '#f5a623',
+                position: monaco.editor.OverviewRulerLane.Center,
+              },
+            },
+          })
+        }
+      } else {
+        decorations.push({
           range: new monaco.Range(lineNumber, 1, lineNumber, lineMax),
           options: { isWholeLine: true, className: 'pm-editor-search-line' },
-        },
-      ]
-      if (initialMatch) {
-        decorations.push({
-          range: target,
-          options: {
-            inlineClassName: 'pm-editor-search-hit',
-            overviewRuler: {
-              color: '#f5a623',
-              position: monaco.editor.OverviewRulerLane.Center,
-            },
-          },
         })
+        if (initialMatch) {
+          decorations.push({
+            range: target,
+            options: {
+              inlineClassName: 'pm-editor-search-hit',
+              overviewRuler: {
+                color: '#f5a623',
+                position: monaco.editor.OverviewRulerLane.Center,
+              },
+            },
+          })
+        }
       }
       decorationIdsRef.current = editor.deltaDecorations(decorationIdsRef.current, decorations)
     },
-    [initialLine, initialMatch],
+    [initialLine, initialMatch, highlightRanges],
   )
 
-  // Lắng nghe thay đổi initialLine để nhảy tới dòng tương ứng
+  // Lắng nghe thay đổi initialLine / highlightRanges / file để nhảy tới & giữ highlight sau khi Monaco nạp model mới
   useEffect(() => {
-    if (editorRef.current) revealInitialTarget(editorRef.current)
-  }, [revealInitialTarget, file?.path])
+    const editor = editorRef.current
+    if (!editor) return
+    revealInitialTarget(editor)
+    const timer = window.setTimeout(() => {
+      if (editorRef.current) revealInitialTarget(editorRef.current)
+    }, 50)
+    return () => window.clearTimeout(timer)
+  }, [revealInitialTarget, file?.path, code])
 
   // Callback khi Monaco editor được mount
   const handleEditorDidMount: OnMount = (editor, m) => {
     editorRef.current = editor
     monacoInstanceRef.current = m
 
-    if (initialLine) {
+    if (initialLine || (highlightRanges && highlightRanges.length > 0)) {
       setTimeout(() => revealInitialTarget(editor), 60)
     }
 

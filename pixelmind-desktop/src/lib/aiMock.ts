@@ -1,12 +1,12 @@
 /* Dữ liệu mẫu cho giao diện Trợ lý AI (chưa kết nối backend AI). */
 
 export type AiBridgeKind = 'api' | 'ide' | 'cli' | 'ollama'
-export type AiChangeStatus = 'pending' | 'accepted' | 'rejected'
+export type AiChangeStatus = 'applied' | 'reverted'
 export type AiStepStatus = 'done' | 'running' | 'pending' | 'failed'
 import type { AiSelection } from '@shared/ai'
 
 export type AiMessageRole = 'user' | 'assistant' | 'system'
-export type AiTab = 'chat' | 'tasks' | 'changes' | 'context' | 'errors' | 'security'
+export type AiTab = 'chat' | 'skills' | 'bridges' | 'audit'
 
 export interface AiBridgeProfile {
   id: AiBridgeKind

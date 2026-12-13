@@ -52,7 +52,7 @@ export const DEFAULT_IDE_WS_URL = 'ws://127.0.0.1:45678'
 export const IDE_WS_TOKEN_FILENAME = 'ide-ws-token'
 
 /** Chỉ các tool chỉ-đọc, không yêu cầu phê duyệt mới được tự động chạy qua IDE WebSocket Bridge. */
-export const IDE_WS_AUTO_ALLOWED_TOOLS = new Set<AiToolName>(['read_file', 'search_project'])
+export const IDE_WS_AUTO_ALLOWED_TOOLS = new Set<AiToolName>(['read_file', 'search_project', 'list_dir'])
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 const HEX_64_RE = /^[a-f0-9]{64}$/i

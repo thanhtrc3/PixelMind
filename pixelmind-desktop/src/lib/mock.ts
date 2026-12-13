@@ -12,11 +12,12 @@ import type {
   TerminalSession,
 } from '@shared/types'
 import type {
+  AiApplyChangeRequest,
   AiChange,
   AiChatEvent,
   AiChatStartRequest,
   AiContextRequest,
-  AiProposeChangeRequest,
+  AiSkill,
   AiToolCallRequest,
 } from '@shared/ai'
 import { estimateTokens } from '@shared/ai'
@@ -856,6 +857,9 @@ export function createBrowserMock(): PixelMindApi {
       async locateSource(_payload) {
         return null
       },
+      async locateRelatedSources(_payload) {
+        return []
+      },
       async syncCode(_payload) {
         return { success: true, oldLine: '<span>Old</span>', newLine: '<span>New</span>' }
       },
@@ -1144,8 +1148,12 @@ export function createBrowserMock(): PixelMindApi {
           error: 'browser-mock',
         }
       },
-      async saveKey(key: string) {
-        return { ok: true, masked: `${key.slice(0, 3)}…${key.slice(-4)}` }
+      async saveKey(key: string, provider?: 'openai' | 'gemini') {
+        const resolved = provider ?? (key.startsWith('AIza') || key.startsWith('AQ.') ? 'gemini' : 'openai')
+        return { ok: true, masked: `${key.slice(0, 3)}…${key.slice(-4)}`, provider: resolved }
+      },
+      async clearKey() {
+        return { ok: true }
       },
       async chat(request: AiChatStartRequest) {
         const id = `mock-chat-${Date.now()}`
@@ -1229,56 +1237,116 @@ export function createBrowserMock(): PixelMindApi {
         async list(projectId: string) {
           return aiChanges.filter((change) => change.projectId === projectId)
         },
-        async propose(request: AiProposeChangeRequest) {
+        async apply(request: AiApplyChangeRequest) {
+          const text = request.content ?? ''
           const change: AiChange = {
             id: `mock-chg-${Date.now()}`,
             projectId: request.projectId,
             file: request.file,
             fullPath: `${request.projectPath}/${request.file}`,
             summary: request.summary,
-            added: request.content.split('\n').length,
+            added: text ? text.split('\n').length : 0,
             removed: 1,
-            status: 'pending',
+            status: 'applied',
             diff: [
               { kind: 'hunk', text: '@@ -1,1 +1,1 @@' },
               { kind: 'del', text: '// nội dung cũ (mô phỏng)' },
-              ...request.content
+              ...text
                 .split('\n')
                 .slice(0, 20)
                 .map((line) => ({ kind: 'add' as const, text: line })),
             ],
             createdAt: Date.now(),
+            appliedAt: Date.now(),
+            existedBefore: true,
+            existedAfter: request.action !== 'delete',
+            source: request.source ?? 'api',
             task: request.task,
           }
           aiChanges.unshift(change)
           return change
         },
-        async accept(projectId: string, changeId: string) {
-          const target = aiChanges.find((change) => change.id === changeId)
-          if (target) {
-            target.status = 'accepted'
-            target.appliedAt = Date.now()
-          }
-          return aiChanges.filter((change) => change.projectId === projectId)
-        },
-        async reject(projectId: string, changeId: string) {
-          const target = aiChanges.find((change) => change.id === changeId)
-          if (target) target.status = 'rejected'
-          return aiChanges.filter((change) => change.projectId === projectId)
-        },
         async undo(projectId: string, changeId: string) {
           const target = aiChanges.find((change) => change.id === changeId)
           if (target) {
-            target.status = 'undone'
-            target.undoneAt = Date.now()
+            target.status = 'reverted'
+            target.revertedAt = Date.now()
           }
-          return aiChanges.filter((change) => change.projectId === projectId)
+          return {
+            ok: true,
+            changes: aiChanges.filter((change) => change.projectId === projectId),
+            change: target,
+          }
+        },
+        async redo(projectId: string, changeId: string) {
+          const target = aiChanges.find((change) => change.id === changeId)
+          if (target) {
+            target.status = 'applied'
+            target.appliedAt = Date.now()
+          }
+          return {
+            ok: true,
+            changes: aiChanges.filter((change) => change.projectId === projectId),
+            change: target,
+          }
         },
         async diffStats() {
           return []
         },
         async gitRevert() {
           return true
+        },
+      },
+      skills: {
+        async list(): Promise<AiSkill[]> {
+          return [
+            {
+              id: 'builtin:pixelmind-design',
+              name: 'pixelmind-design',
+              description: 'Thiết kế giao diện với Design Tokens & WCAG',
+              content: '# PixelMind Design Skill',
+              scope: 'builtin',
+              filePath: '',
+              enabled: true,
+              editable: false,
+              sourceLabel: 'Có sẵn (PixelMind)',
+            },
+          ]
+        },
+        async save() {
+          return []
+        },
+        async toggle() {
+          return []
+        },
+        async remove() {
+          return []
+        },
+        async importFile() {
+          return { canceled: true }
+        },
+        async openFolder() {
+          return true
+        },
+      },
+      mcp: {
+        async list() {
+          return {
+            global: [],
+            project: [],
+            projectTrusted: false,
+            projectHasFile: false,
+            globalFilePath: 'agent-mcp.json',
+          }
+        },
+        async save() {
+          return {
+            global: [],
+            project: [],
+            projectTrusted: true,
+            projectHasFile: true,
+            globalFilePath: 'agent-mcp.json',
+          }
         },
       },
       tools: {
@@ -1424,6 +1492,18 @@ export function createBrowserMock(): PixelMindApi {
         },
         async status() {
           return { online: false, latencyMs: 0 }
+        },
+        async getConfig() {
+          return { url: 'ws://127.0.0.1:45678', tokenFilePath: 'ide-ws-token', connected: false }
+        },
+        async setUrl(url: string) {
+          return { url, tokenFilePath: 'ide-ws-token', connected: false }
+        },
+        async connect() {
+          return { ok: false, error: 'Chế độ mô phỏng trình duyệt' }
+        },
+        async disconnect() {
+          return true
         },
       },
     },

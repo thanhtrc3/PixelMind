@@ -14,6 +14,7 @@ import {
   AlignLeft,
   AlignCenter,
   AlignRight,
+  AlignJustify,
   AlignStartVertical,
   AlignCenterVertical,
   AlignEndVertical,
@@ -100,6 +101,17 @@ import {
   type SmartGuideLine,
 } from '../lib/smartSnapping'
 import {
+  buildContentAlignStyles,
+  buildTextAlignStyles,
+  computeSingleElementAlignStyles,
+  readCurrentContentAlign,
+  type ContentAlignH,
+  type ContentAlignV,
+  type ElementAlignMetric,
+  type ElementAlignType,
+  type TextAlignMode,
+} from '../lib/elementAlignment'
+import {
   type PseudoStateKey,
 } from '../lib/pseudoStates'
 import AISidecar from './AISidecar'
@@ -107,7 +119,7 @@ import SavePartModal from './ide/SavePartModal'
 import CssVariablesCard from './canvas/CssVariablesCard'
 import ClassicPropertyGrid from './canvas/ClassicPropertyGrid'
 import type { ElementCssVar } from '../lib/cssVariables'
-import type { DesignTokens, ProjectPage, ColorToken } from '@shared/types'
+import type { DesignTokens, ProjectPage, ColorToken, RelatedSourceFile } from '@shared/types'
 import {
   isNavigationScript,
   stripPartExternalLinks,
@@ -203,6 +215,7 @@ export interface HoverElementInfo {
 export interface RealElementInfo {
   uid?: string
   selector?: string
+  occurrenceIndex?: number
   tagName: string
   id: string
   className: string
@@ -352,6 +365,8 @@ interface CanvasAreaProps {
   syncCanvasToTree?: boolean
   /** D2-06 — Bật/tắt lưới chấm nền trên vùng Canvas */
   canvasGrid?: boolean
+  /** Mở một hoặc nhiều tab mã nguồn liên quan tới phần tử và tô màu các dòng khớp. */
+  onOpenRelatedSources?: (targets: RelatedSourceFile[]) => void
 }
 
 const CanvasArea = ({
@@ -398,6 +413,7 @@ const CanvasArea = ({
   hoverOutline = true,
   syncCanvasToTree: _syncCanvasToTree = true,
   canvasGrid = true,
+  onOpenRelatedSources,
 }: CanvasAreaProps) => {
 
   const [currentLiveUrl, setCurrentLiveUrl] = useState<string | null>(url ?? null)
@@ -693,6 +709,10 @@ const CanvasArea = ({
     y: number
     info: RealElementInfo
   } | null>(null)
+  const [contextRelatedSources, setContextRelatedSources] = useState<{
+    loading: boolean
+    items: RelatedSourceFile[]
+  }>({ loading: false, items: [] })
   const hasOpenContextMenuRef = useRef(false)
   const [pendingMutation, setPendingMutation] = useState<{
     payload: ToolboxMutationPayload
@@ -961,11 +981,71 @@ const CanvasArea = ({
   selectedElKeyRef.current = selectedElKey
   const baselineByKeyRef = useRef(new Map<string, { text: string; styles: Record<string, string> }>())
   const modifiedByKeyRef = useRef(new Map<string, Record<string, string>>())
+  const sourceLocByKeyRef = useRef(
+    new Map<string, { filePath: string; fullPath: string; lineNumber: number; lineContent: string }>()
+  )
+  const sourceLocInFlightRef = useRef(
+    new Map<string, Promise<{ filePath: string; fullPath: string; lineNumber: number; lineContent: string } | null>>()
+  )
 
   useEffect(() => {
     baselineByKeyRef.current.clear()
     modifiedByKeyRef.current.clear()
+    sourceLocByKeyRef.current.clear()
+    sourceLocInFlightRef.current.clear()
   }, [projectPath, url, reloadToken])
+
+  const resolveElementSourceLoc = useCallback(
+    async (
+      item: Pick<
+        RealElementInfo,
+        'uid' | 'selector' | 'occurrenceIndex' | 'tagName' | 'id' | 'className' | 'domPath' | 'textSnippet' | 'currentPath'
+      >,
+    ): Promise<{ filePath: string; fullPath: string; lineNumber: number; lineContent: string } | null> => {
+      if (!projectPath || !api?.inspect?.locateSource) return null
+      const key = elementStateKey(item)
+      const cached = sourceLocByKeyRef.current.get(key)
+      if (cached) return cached
+      const inFlight = sourceLocInFlightRef.current.get(key)
+      if (inFlight) return inFlight
+
+      const promise = api.inspect
+        .locateSource({
+          projectPath,
+          textSnippet: item.textSnippet,
+          tagName: item.tagName,
+          className: item.className,
+          currentPath: item.currentPath || currentRouteRef.current,
+          id: item.id,
+          selector: item.selector,
+          domPath: item.domPath,
+          occurrenceIndex: item.occurrenceIndex,
+        })
+        .then((loc) => {
+          if (loc) sourceLocByKeyRef.current.set(key, loc)
+          return loc ?? null
+        })
+        .catch(() => null)
+        .finally(() => {
+          sourceLocInFlightRef.current.delete(key)
+        })
+
+      sourceLocInFlightRef.current.set(key, promise)
+      return promise
+    },
+    [projectPath],
+  )
+
+  const saveAllDirtyWithPendingLocates = useCallback(
+    async (notify?: (msg: string) => void) => {
+      if (sourceLocInFlightRef.current.size > 0) {
+        await Promise.allSettled(Array.from(sourceLocInFlightRef.current.values()))
+        await new Promise((r) => window.setTimeout(r, 0))
+      }
+      return editorBuffer.saveAllDirtyFiles(notify)
+    },
+    [],
+  )
 
   const mergeModifiedStyles = useCallback(
     (prev: Record<string, string>, patch: Record<string, string>, compareBaseline = true) => {
@@ -1783,7 +1863,7 @@ const CanvasArea = ({
         }
         if (e.key === 's' || e.key === 'S') {
           e.preventDefault()
-          editorBuffer.saveAllDirtyFiles(showToast)
+          void saveAllDirtyWithPendingLocates(showToast)
           return
         }
         if (e.key === 'd' || e.key === 'D') {
@@ -2654,7 +2734,7 @@ const CanvasArea = ({
             showToast('Đã tắt chế độ Soi phần tử', 'info')
           }
         } else if (ctrlKey && lowerKey === 's') {
-          editorBuffer.saveAllDirtyFiles(showToast)
+          void saveAllDirtyWithPendingLocates(showToast)
         } else if (ctrlKey && lowerKey === 'z' && !shiftKey) {
           if (editorBuffer.canUndo()) editorBuffer.undo()
         } else if (ctrlKey && (lowerKey === 'y' || (lowerKey === 'z' && shiftKey))) {
@@ -2735,13 +2815,63 @@ const CanvasArea = ({
           const scale = iframeEl && iframeEl.offsetWidth > 0 && iframeRect ? iframeRect.width / iframeEl.offsetWidth : 1
           const startScreenX = iframeRect ? iframeRect.left + payload.startClientX * scale : payload.startClientX
           const startScreenY = iframeRect ? iframeRect.top + payload.startClientY * scale : payload.startClientY
+          const curScreenX =
+            typeof payload.clientX === 'number'
+              ? (iframeRect ? iframeRect.left + payload.clientX * scale : payload.clientX)
+              : startScreenX
+          const curScreenY =
+            typeof payload.clientY === 'number'
+              ? (iframeRect ? iframeRect.top + payload.clientY * scale : payload.clientY)
+              : startScreenY
           startDirectMoveRef.current(
             startScreenX,
             startScreenY,
             payload.info as RealElementInfo,
             Boolean(payload.isMulti),
             Array.isArray(payload.items) ? (payload.items as RealElementInfo[]) : undefined,
+            {
+              clientX: curScreenX,
+              clientY: curScreenY,
+              shiftKey: Boolean(payload.shiftKey),
+              altKey: Boolean(payload.altKey),
+              ctrlKey: Boolean(payload.ctrlKey),
+            },
           )
+        }
+      } else if (e.data.type === 'PM_DIRECT_MOVE_UPDATE') {
+        const payload = e.data.payload
+        if (payload && isMovingElRef.current) {
+          const iframeEl = iframeRef.current
+          const iframeRect = iframeEl?.getBoundingClientRect()
+          const scale = iframeEl && iframeEl.offsetWidth > 0 && iframeRect ? iframeRect.width / iframeEl.offsetWidth : 1
+          directMoveUpdateRef.current({
+            clientX: iframeRect ? iframeRect.left + payload.clientX * scale : payload.clientX,
+            clientY: iframeRect ? iframeRect.top + payload.clientY * scale : payload.clientY,
+            shiftKey: Boolean(payload.shiftKey),
+            altKey: Boolean(payload.altKey),
+            ctrlKey: Boolean(payload.ctrlKey),
+          })
+        }
+      } else if (e.data.type === 'PM_DIRECT_MOVE_END') {
+        const payload = e.data.payload || {}
+        if (isMovingElRef.current) {
+          const iframeEl = iframeRef.current
+          const iframeRect = iframeEl?.getBoundingClientRect()
+          const scale = iframeEl && iframeEl.offsetWidth > 0 && iframeRect ? iframeRect.width / iframeEl.offsetWidth : 1
+          directMoveEndRef.current({
+            clientX:
+              typeof payload.clientX === 'number'
+                ? (iframeRect ? iframeRect.left + payload.clientX * scale : payload.clientX)
+                : 0,
+            clientY:
+              typeof payload.clientY === 'number'
+                ? (iframeRect ? iframeRect.top + payload.clientY * scale : payload.clientY)
+                : 0,
+            shiftKey: Boolean(payload.shiftKey),
+            altKey: Boolean(payload.altKey),
+            ctrlKey: Boolean(payload.ctrlKey),
+            canceled: Boolean(payload.canceled),
+          })
         }
       } else if (e.data.type === 'PM_ELEMENT_CONTEXTMENU') {
         const payload = e.data.payload
@@ -2769,6 +2899,41 @@ const CanvasArea = ({
   }, [isInspectMode, selectedEl, showToast, sourceLoc?.fullPath, projectPath])
 
   const isAnyContextMenuOpen = Boolean(canvasContextMenu || commentContextMenu)
+
+  // Tự động dò các tệp mã nguồn liên quan (HTML/CSS/JS/...) mỗi khi mở menu chuột phải trên 1 phần tử
+  useEffect(() => {
+    if (!canvasContextMenu || !projectPath || multiSelectionRef.current.length > 1 || !api?.inspect?.locateRelatedSources) {
+      setContextRelatedSources({ loading: false, items: [] })
+      return
+    }
+    let cancelled = false
+    setContextRelatedSources({ loading: true, items: [] })
+    const info = canvasContextMenu.info
+    void api.inspect
+      .locateRelatedSources({
+        projectPath,
+        textSnippet: info.textSnippet,
+        tagName: info.tagName,
+        className: info.className,
+        currentPath: info.currentPath || currentRouteRef.current,
+        id: info.id,
+        selector: info.selector,
+        domPath: info.domPath,
+        outerHTML: info.outerHTML,
+        occurrenceIndex: info.occurrenceIndex,
+      })
+      .then((items) => {
+        if (!cancelled) {
+          setContextRelatedSources({ loading: false, items: Array.isArray(items) ? items : [] })
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setContextRelatedSources({ loading: false, items: [] })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [canvasContextMenu, projectPath])
 
   useEffect(() => {
     hasOpenContextMenuRef.current = isAnyContextMenuOpen
@@ -3092,65 +3257,106 @@ const CanvasArea = ({
       if (!selectedEl) return
 
       const multiTargets = multiSelectionRef.current
-      if (styles) {
-        // Đa chọn: mỗi phần tử có mốc gốc riêng, không so với baseline của phần tử chính
-        setModifiedStyles((prev) => mergeModifiedStyles(prev, styles, multiTargets.length <= 1))
-      }
 
       // ─── Đang chọn nhiều phần tử: áp dụng cùng một thay đổi style cho TẤT CẢ ───
       if (styles && multiTargets.length > 1) {
         const description = options?.description || `Chỉnh sửa ${multiTargets.length} phần tử`
         const win = iframeRef.current?.contentWindow
 
-        sendToIframe(iframeRef.current, 'PM_APPLY_MULTI_STYLE', {
-          items: multiTargets.map((it) => ({ uid: it.uid, domPath: it.domPath, styles })),
-        })
-
         const nextItems = multiTargets.map((item) => {
+          const itemKey = elementStateKey(item)
+          let itemBaseline = baselineByKeyRef.current.get(itemKey)
+          if (!itemBaseline) {
+            itemBaseline = { text: item.textSnippet, styles: { ...item.computedStyles } }
+            baselineByKeyRef.current.set(itemKey, itemBaseline)
+          }
+          const nextItemMod = { ...(modifiedByKeyRef.current.get(itemKey) ?? {}) }
+          for (const [k, v] of Object.entries(styles)) {
+            const origVal = itemBaseline.styles[k] ?? ''
+            if (normalizeCssValueForCompare(v) === normalizeCssValueForCompare(origVal)) {
+              delete nextItemMod[k]
+            } else {
+              nextItemMod[k] = v
+            }
+          }
+          if (Object.keys(nextItemMod).length > 0) modifiedByKeyRef.current.set(itemKey, nextItemMod)
+          else modifiedByKeyRef.current.delete(itemKey)
+
+          // silent: true để không phát ngược PM_SELECT_ELEMENT làm nhảy selectedEl & lệch modifiedByKeyRef
           win?.postMessage(
             {
               type: 'PM_APPLY_STYLE',
-              payload: { target: item, styles },
+              payload: { target: item, styles, silent: true },
             },
             '*'
           )
 
           const nextStyles = { ...item.computedStyles, ...styles }
           if (!options?.skipHistory && activePseudoState === 'default') {
-            editorBuffer.pushAction({
-              type: options?.actionType || 'STYLE',
-              description,
-              target: {
-                tagName: item.tagName,
-                id: item.id,
-                className: item.className,
-                domPath: item.domPath,
-                uid: item.uid,
-                selector: item.selector,
-                textSnippet: item.textSnippet,
-              },
-              before: {
-                styles: { ...item.computedStyles },
-                text: item.textSnippet,
-                rect: { ...item.rect },
-              },
-              after: {
-                styles: nextStyles,
-                text: item.textSnippet,
-                rect: { ...item.rect },
-              },
-              deltaStyles: styles,
-            })
+            const pushForItem = (
+              loc?: { filePath: string; fullPath: string; lineNumber: number } | null
+            ) => {
+              editorBuffer.pushAction({
+                type: options?.actionType || 'STYLE',
+                description,
+                target: {
+                  tagName: item.tagName,
+                  id: item.id,
+                  className: item.className,
+                  domPath: item.domPath,
+                  uid: item.uid,
+                  selector: item.selector,
+                  textSnippet: item.textSnippet,
+                },
+                sourceLoc: loc
+                  ? {
+                      filePath: loc.filePath,
+                      fullPath: loc.fullPath,
+                      lineNumber: loc.lineNumber,
+                    }
+                  : undefined,
+                before: {
+                  styles: { ...item.computedStyles },
+                  text: item.textSnippet,
+                  rect: { ...item.rect },
+                },
+                after: {
+                  styles: nextStyles,
+                  text: item.textSnippet,
+                  rect: { ...item.rect },
+                },
+                deltaStyles: styles,
+                projectPath,
+              })
+            }
+
+            const cachedLoc = sourceLocByKeyRef.current.get(itemKey)
+            if (cachedLoc) {
+              pushForItem(cachedLoc)
+            } else if (projectPath) {
+              void resolveElementSourceLoc(item).then((loc) => pushForItem(loc))
+            } else {
+              pushForItem(null)
+            }
           }
 
           return { ...item, computedStyles: nextStyles }
         })
 
+        multiSelectionRef.current = nextItems
         setMultiSelection(nextItems)
+        const primaryKey = selectedElKeyRef.current
+        if (primaryKey) {
+          setModifiedStyles(modifiedByKeyRef.current.get(primaryKey) ?? {})
+        }
         setSelectedEl((prev) =>
           prev ? { ...prev, computedStyles: { ...prev.computedStyles, ...styles } } : prev
         )
         return
+      }
+
+      if (styles) {
+        setModifiedStyles((prev) => mergeModifiedStyles(prev, styles, true))
       }
 
       if (iframeRef.current?.contentWindow) {
@@ -3201,36 +3407,51 @@ const CanvasArea = ({
       })
 
       if (!options?.skipHistory && activePseudoState === 'default') {
-        editorBuffer.pushAction({
-          type: options?.actionType || (textContent !== undefined ? 'TEXT' : 'STYLE'),
-          description: options?.description || `Chỉnh sửa <${selectedEl.tagName.toLowerCase()}>`,
-          target: {
-            tagName: selectedEl.tagName,
-            id: selectedEl.id,
-            className: selectedEl.className,
-            domPath: selectedEl.domPath,
-            uid: selectedEl.uid,
-            selector: selectedEl.selector,
-            textSnippet: selectedEl.textSnippet,
-          },
-          sourceLoc: sourceLoc
-            ? {
-              filePath: sourceLoc.filePath,
-              fullPath: sourceLoc.fullPath,
-              lineNumber: sourceLoc.lineNumber,
-            }
-            : undefined,
-          before: beforeSnapshot,
-          after: {
-            styles: nextStyles,
-            text: nextText,
-            rect: { ...selectedEl.rect },
-          },
-          deltaStyles: styles,
-        })
+        const pushSingleAction = (
+          loc?: { filePath: string; fullPath: string; lineNumber: number } | null
+        ) => {
+          editorBuffer.pushAction({
+            type: options?.actionType || (textContent !== undefined ? 'TEXT' : 'STYLE'),
+            description: options?.description || `Chỉnh sửa <${selectedEl.tagName.toLowerCase()}>`,
+            target: {
+              tagName: selectedEl.tagName,
+              id: selectedEl.id,
+              className: selectedEl.className,
+              domPath: selectedEl.domPath,
+              uid: selectedEl.uid,
+              selector: selectedEl.selector,
+              textSnippet: selectedEl.textSnippet,
+            },
+            sourceLoc: loc
+              ? {
+                  filePath: loc.filePath,
+                  fullPath: loc.fullPath,
+                  lineNumber: loc.lineNumber,
+                }
+              : undefined,
+            before: beforeSnapshot,
+            after: {
+              styles: nextStyles,
+              text: nextText,
+              rect: { ...selectedEl.rect },
+            },
+            deltaStyles: styles,
+            projectPath,
+          })
+        }
+
+        const resolvedSingleLoc =
+          sourceLoc || sourceLocByKeyRef.current.get(elementStateKey(selectedEl)) || null
+        if (resolvedSingleLoc) {
+          pushSingleAction(resolvedSingleLoc)
+        } else if (projectPath) {
+          void resolveElementSourceLoc(selectedEl).then((loc) => pushSingleAction(loc))
+        } else {
+          pushSingleAction(null)
+        }
       }
     },
-    [selectedEl, sourceLoc]
+    [selectedEl, sourceLoc, activePseudoState, projectPath, mergeModifiedStyles, resolveElementSourceLoc]
   )
 
   // Lắng nghe sự kiện áp dụng token trực tiếp từ Design Sidebar
@@ -3541,8 +3762,26 @@ const CanvasArea = ({
       beforeRect: RealElementInfo['rect']
     }>
   } | null>(null)
+  type DirectMovePointer = {
+    clientX: number
+    clientY: number
+    shiftKey: boolean
+    altKey: boolean
+    ctrlKey: boolean
+    canceled?: boolean
+  }
+  const isMovingElRef = useRef(false)
+  const directMoveUpdateRef = useRef<(pt: DirectMovePointer) => void>(() => {})
+  const directMoveEndRef = useRef<(pt: DirectMovePointer) => void>(() => {})
   const startDirectMoveRef = useRef<
-    (startX: number, startY: number, el: RealElementInfo, isMulti: boolean, items?: RealElementInfo[]) => void
+    (
+      startX: number,
+      startY: number,
+      el: RealElementInfo,
+      isMulti: boolean,
+      items?: RealElementInfo[],
+      initialPt?: DirectMovePointer,
+    ) => void
   >(() => {})
 
   const beginDirectMove = (
@@ -3551,13 +3790,36 @@ const CanvasArea = ({
     targetEl: RealElementInfo,
     isMulti: boolean,
     items?: RealElementInfo[],
+    initialPt?: DirectMovePointer,
   ) => {
     setHoverEl(null)
     setCanvasContextMenu(null)
     setSelectedEl(targetEl)
     selectedElRef.current = targetEl
+    const targetKey = elementStateKey(targetEl)
+    selectedElKeyRef.current = targetKey
+    let targetBaseline = baselineByKeyRef.current.get(targetKey)
+    if (!targetBaseline) {
+      targetBaseline = {
+        text: targetEl.textSnippet,
+        styles: { ...targetEl.computedStyles },
+      }
+      baselineByKeyRef.current.set(targetKey, targetBaseline)
+    }
+    setOriginalStyles(targetBaseline)
+    originalStylesRef.current = targetBaseline
+    setModifiedStyles(modifiedByKeyRef.current.get(targetKey) ?? {})
 
     if (isMulti && items && items.length >= 2) {
+      for (const item of items) {
+        const k = elementStateKey(item)
+        if (!baselineByKeyRef.current.has(k)) {
+          baselineByKeyRef.current.set(k, {
+            text: item.textSnippet,
+            styles: { ...item.computedStyles },
+          })
+        }
+      }
       setMultiSelection(items)
       multiMoveStartRef.current = {
         startX,
@@ -3578,13 +3840,14 @@ const CanvasArea = ({
       }
       lastFreeMoveRef.current = null
       dragModeRef.current = 'move'
+      isMovingElRef.current = true
       setIsMovingEl(true)
+      if (initialPt) directMoveUpdateRef.current(initialPt)
       return
     }
 
     multiMoveStartRef.current = null
     setMultiSelection([])
-    setIsMovingEl(true)
     lastFreeMoveRef.current = null
     dragModeRef.current = 'move'
     const curLeft = parseInt(targetEl.computedStyles.left || '0', 10) || 0
@@ -3613,6 +3876,10 @@ const CanvasArea = ({
       oldIndex: domOldIndex,
     }
 
+    isMovingElRef.current = true
+    setIsMovingEl(true)
+    if (initialPt) directMoveUpdateRef.current(initialPt)
+
     if (targetEl.uid) {
       void requestFromIframe<{
         siblings?: RectBox[]
@@ -3636,11 +3903,8 @@ const CanvasArea = ({
   }
   startDirectMoveRef.current = beginDirectMove
 
-  useEffect(() => {
-    if (!isMovingEl) return
-
-    const handleMouseMove = (e: MouseEvent) => {
-      e.preventDefault()
+  const handleDirectMoveUpdate = (e: DirectMovePointer) => {
+      if (!isMovingElRef.current) return
       const iframe = iframeRef.current
       const iframeRect = iframe?.getBoundingClientRect()
       const scale =
@@ -3752,6 +4016,7 @@ const CanvasArea = ({
                     textSnippet: currentEl.textSnippet,
                   },
                   styles: restorePatch,
+                  silent: true,
                 },
               },
               '*'
@@ -3833,13 +4098,16 @@ const CanvasArea = ({
                 textSnippet: currentEl.textSnippet,
               },
               styles: stylesPatch,
+              silent: true,
             },
           },
           '*'
         )
       }
 
-      setModifiedStyles((prev) => mergeModifiedStyles(prev, stylesPatch))
+      const curKey = elementStateKey(currentEl)
+      const curPrevMod = modifiedByKeyRef.current.get(curKey) ?? {}
+      setModifiedStyles(mergeModifiedStyles(curPrevMod, stylesPatch))
       setSelectedEl((prev) => {
         if (!prev) return null
         return {
@@ -3857,12 +4125,15 @@ const CanvasArea = ({
           },
         }
       })
-    }
+  }
 
-    const handleMouseUp = (e: MouseEvent) => {
+  const handleDirectMoveEnd = (e: DirectMovePointer) => {
+      if (!isMovingElRef.current) return
+      isMovingElRef.current = false
       setIsMovingEl(false)
       setSmartGuides([])
       setDropTargetHover(null)
+      sendToIframe(iframeRef.current, 'PM_DIRECT_MOVE_DONE')
 
       // ─── Hoàn tất kéo đồng thời nhiều phần tử ───
       const multiMove = multiMoveStartRef.current
@@ -3932,18 +4203,8 @@ const CanvasArea = ({
             })
           }
 
-          if (projectPath && api?.inspect?.locateSource) {
-            void api.inspect
-              .locateSource({
-                projectPath,
-                textSnippet: item.info.textSnippet,
-                tagName: item.info.tagName,
-                className: item.info.className,
-                currentPath: item.info.currentPath || currentRouteRef.current,
-                id: item.info.id,
-                selector: item.info.selector,
-                domPath: item.info.domPath,
-              })
+          if (projectPath) {
+            void resolveElementSourceLoc(item.info)
               .then((loc) =>
                 pushItemMove(
                   loc
@@ -3971,7 +4232,7 @@ const CanvasArea = ({
       if (!currentEl) return
 
       // Nếu kéo ra ngoài khung cha (hoặc giữ Shift) khi thả chuột: thực hiện Reparent / Reorder sang khung mới
-      if (e.shiftKey || mode === 'reparent') {
+      if (!e.canceled && (e.shiftKey || mode === 'reparent')) {
         lastFreeMoveRef.current = null
         const curPos = currentEl.computedStyles?.position
         const isAbsolute = curPos === 'absolute' || curPos === 'fixed'
@@ -4006,7 +4267,7 @@ const CanvasArea = ({
         }
         api.inspect.applyStyle({ styles: deltaStyles }).catch(() => {})
 
-        const pushMoveAction = (loc: typeof sourceLoc) => {
+        const pushMoveAction = (loc: { filePath: string; fullPath: string; lineNumber: number } | null) => {
           editorBuffer.pushAction({
             type: 'MOVE',
             description: `Di chuyển tự do <${currentEl.tagName.toLowerCase()}> (${moved.left}px, ${moved.top}px)`,
@@ -4044,66 +4305,58 @@ const CanvasArea = ({
           })
         }
 
-        if (sourceLoc) {
-          pushMoveAction(sourceLoc)
-        } else if (projectPath && api?.inspect?.locateSource) {
-          void api.inspect
-            .locateSource({
-              projectPath,
-              textSnippet: currentEl.textSnippet,
-              tagName: currentEl.tagName,
-              className: currentEl.className,
-              currentPath: currentEl.currentPath || currentRouteRef.current,
-              id: currentEl.id,
-              selector: currentEl.selector,
-              domPath: currentEl.domPath,
-            })
+        const cachedLoc = sourceLocByKeyRef.current.get(elementStateKey(currentEl))
+        if (cachedLoc) {
+          pushMoveAction(cachedLoc)
+        } else if (projectPath) {
+          void resolveElementSourceLoc(currentEl)
             .then((resolved) => {
-              if (resolved) setSourceLoc(resolved as any)
-              pushMoveAction((resolved as any) || null)
+              if (resolved && selectedElKeyRef.current === elementStateKey(currentEl)) {
+                setSourceLoc(resolved)
+              }
+              pushMoveAction(resolved)
             })
             .catch(() => pushMoveAction(null))
         } else {
           pushMoveAction(null)
         }
       }
-    }
+  }
+  directMoveUpdateRef.current = handleDirectMoveUpdate
+  directMoveEndRef.current = handleDirectMoveEnd
 
-    const toParentMouseEvent = (ev: MouseEvent): MouseEvent => {
-      const iframeEl = iframeRef.current
-      const iframeRect = iframeEl?.getBoundingClientRect()
-      const scale = iframeEl && iframeEl.offsetWidth > 0 && iframeRect ? iframeRect.width / iframeEl.offsetWidth : 1
-      return {
-        clientX: iframeRect ? iframeRect.left + ev.clientX * scale : ev.clientX,
-        clientY: iframeRect ? iframeRect.top + ev.clientY * scale : ev.clientY,
+  useEffect(() => {
+    if (!isMovingEl) return
+
+    const handleWindowMouseMove = (ev: MouseEvent) => {
+      ev.preventDefault()
+      directMoveUpdateRef.current({
+        clientX: ev.clientX,
+        clientY: ev.clientY,
         shiftKey: ev.shiftKey,
         altKey: ev.altKey,
         ctrlKey: ev.ctrlKey,
-        preventDefault: () => ev.preventDefault(),
-      } as MouseEvent
+      })
+    }
+    const handleWindowMouseUp = (ev: MouseEvent) => {
+      directMoveEndRef.current({
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+        shiftKey: ev.shiftKey,
+        altKey: ev.altKey,
+        ctrlKey: ev.ctrlKey,
+      })
     }
 
-    const handleIframeMouseMove = (ev: MouseEvent) => handleMouseMove(toParentMouseEvent(ev))
-    const handleIframeMouseUp = (ev: MouseEvent) => handleMouseUp(toParentMouseEvent(ev))
-
-    window.addEventListener('mousemove', handleMouseMove)
-    window.addEventListener('mouseup', handleMouseUp)
-    const iframeWin = iframeRef.current?.contentWindow
-    try {
-      iframeWin?.addEventListener('mousemove', handleIframeMouseMove, true)
-      iframeWin?.addEventListener('mouseup', handleIframeMouseUp, true)
-    } catch { }
+    window.addEventListener('mousemove', handleWindowMouseMove)
+    window.addEventListener('mouseup', handleWindowMouseUp)
 
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove)
-      window.removeEventListener('mouseup', handleMouseUp)
-      try {
-        iframeWin?.removeEventListener('mousemove', handleIframeMouseMove, true)
-        iframeWin?.removeEventListener('mouseup', handleIframeMouseUp, true)
-      } catch { }
+      window.removeEventListener('mousemove', handleWindowMouseMove)
+      window.removeEventListener('mouseup', handleWindowMouseUp)
       setSmartGuides([])
     }
-  }, [isMovingEl, zoom, sourceLoc])
+  }, [isMovingEl])
 
   // ─── ĐẶT LẠI VỊ TRÍ PHẦN TỬ VỀ TỰ NHIÊN (RESET RELATIVE/TOP/LEFT + LƯU BUFFER) ───
   const handleResetElementPosition = () => {
@@ -4129,36 +4382,40 @@ const CanvasArea = ({
 
     let isMounted = true
     const reqId = ++sourceLocEpochRef.current
+    const cached = sourceLocByKeyRef.current.get(elementStateKey(selectedEl))
+    if (cached) {
+      setSourceLoc(cached)
+      setIsLocatingSource(false)
+      return
+    }
     setSourceLoc(null)
     setIsLocatingSource(true)
 
-    if (api?.inspect?.locateSource) {
-      api.inspect
-        .locateSource({
-          projectPath,
-          textSnippet: selectedEl.textSnippet,
-          tagName: selectedEl.tagName,
-          className: selectedEl.className,
-          currentPath: selectedEl.currentPath || currentRouteRef.current,
-          id: selectedEl.id,
-          selector: selectedEl.selector,
-          domPath: selectedEl.domPath,
-        })
-        .then((loc) => {
-          if (isMounted && sourceLocEpochRef.current === reqId) {
-            setSourceLoc(loc as any)
-            setIsLocatingSource(false)
-          }
-        })
-        .catch(() => {
-          if (isMounted && sourceLocEpochRef.current === reqId) setIsLocatingSource(false)
-        })
-    }
+    void resolveElementSourceLoc(selectedEl)
+      .then((loc) => {
+        if (isMounted && sourceLocEpochRef.current === reqId) {
+          setSourceLoc(loc as any)
+          setIsLocatingSource(false)
+        }
+      })
+      .catch(() => {
+        if (isMounted && sourceLocEpochRef.current === reqId) setIsLocatingSource(false)
+      })
 
     return () => {
       isMounted = false
     }
-  }, [selectedEl?.domPath, selectedEl?.textSnippet, projectPath])
+  }, [selectedEl?.uid, selectedEl?.selector, selectedEl?.occurrenceIndex, selectedEl?.domPath, selectedEl?.textSnippet, projectPath, resolveElementSourceLoc])
+
+  // Tự động dò sẵn tệp mã nguồn cho tất cả phần tử trong vùng chọn nhiều để bấm sửa là đẩy vào buffer ngay
+  useEffect(() => {
+    if (!projectPath || multiSelection.length <= 1) return
+    for (const item of multiSelection) {
+      if (!sourceLocByKeyRef.current.has(elementStateKey(item))) {
+        void resolveElementSourceLoc(item)
+      }
+    }
+  }, [multiSelection, projectPath, resolveElementSourceLoc])
 
   // ─── GHI THAY ĐỔI VÀO MÃ NGUỒN THẬT TRÊN Ổ ĐĨA ───
   const handleSyncCodeToFile = async () => {
@@ -4183,18 +4440,9 @@ const CanvasArea = ({
           let fullPath = isPrimary ? sourceLoc?.fullPath : undefined
           let lineNumber = isPrimary ? sourceLoc?.lineNumber : undefined
 
-          if (!fullPath && api?.inspect?.locateSource) {
+          if (!fullPath) {
             try {
-              const loc = await api.inspect.locateSource({
-                projectPath: projectPath || '',
-                textSnippet: item.textSnippet,
-                tagName: item.tagName,
-                className: item.className,
-                currentPath: item.currentPath || currentRouteRef.current,
-                id: item.id,
-                selector: item.selector,
-                domPath: item.domPath,
-              })
+              const loc = await resolveElementSourceLoc(item)
               fullPath = loc?.fullPath
               lineNumber = loc?.lineNumber
             } catch { }
@@ -4699,49 +4947,246 @@ const CanvasArea = ({
     }
   }, [projectPath, selectedEl, sourceLoc, buildTarget, showToast])
 
-  // ─── CĂN LỀ & PHÂN BỔ KHOẢNG CÁCH (MULTI-SELECT ALIGN & DISTRIBUTE) ───
-  /**
-   * Căn ngang cho phần tử đã chiếm hết bề ngang khung cha.
-   * Không thể dịch `left` (khối vẫn rộng bằng cha), nên phải đổi cách căn nội dung.
-   * Lưu ý: nếu phần tử là flex container, nội dung chữ trở thành flex item nên
-   * `text-align` KHÔNG có tác dụng — phải dùng `justify-content`.
-   */
-  const buildFullWidthHorizontalAlignStyles = (
-    display: string,
-    align: 'left' | 'center' | 'right',
-  ): Record<string, string> => {
-    const styles: Record<string, string> = { textAlign: align }
-    if (display === 'flex' || display === 'inline-flex') {
-      styles.justifyContent =
-        align === 'left' ? 'flex-start' : align === 'center' ? 'center' : 'flex-end'
-    } else if (display === 'grid' || display === 'inline-grid') {
-      styles.justifyItems =
-        align === 'left' ? 'start' : align === 'center' ? 'center' : 'end'
-    }
-    return styles
-  }
-
-  type AlignType = 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom'
+  // ─── CĂN VỊ TRÍ PHẦN TỬ, CĂN NỘI DUNG BÊN TRONG & PHÂN BỔ (CHUẨN FIGMA + NETBEANS) ───
+  type AlignType = ElementAlignType
   type DistributeType = 'horizontal' | 'vertical'
-  type IframeAlignMetric = {
-    uid: string
-    rect: { left: number; top: number; right: number; bottom: number; width: number; height: number }
-    curLeft: number
-    curTop: number
-    position: string
-    display: string
-    isAbsolute: boolean
-    parentRect: { left: number; top: number; right: number; bottom: number; width: number; height: number } | null
-    parentClientWidth: number
-    parentClientHeight: number
-    parentContentWidth: number
-  }
+  type IframeAlignMetric = ElementAlignMetric
+
+  /**
+   * Áp dụng bản vá style riêng cho từng phần tử (đơn hoặc đa chọn):
+   * - cập nhật DOM bằng PM_APPLY_STYLE silent: true (không phát ngược PM_SELECT_ELEMENT),
+   * - đồng bộ baselineByKeyRef & modifiedByKeyRef cho từng phần tử,
+   * - đẩy vào editorBuffer kèm sourceLoc chính xác (phân biệt phần tử trùng bằng occurrenceIndex).
+   */
+  const applyPerItemStyles = useCallback(
+    (
+      updates: Array<{
+        item: RealElementInfo
+        styles: Record<string, string>
+        description: string
+        actionType: ActionType
+        rectDelta?: { dx?: number; dy?: number }
+      }>,
+    ) => {
+      if (updates.length === 0) return
+      const win = iframeRef.current?.contentWindow
+      const updatedByUid = new Map<string, RealElementInfo>()
+
+      for (const upd of updates) {
+        const { item, styles, description, actionType, rectDelta } = upd
+        if (Object.keys(styles).length === 0) continue
+        const itemKey = elementStateKey(item)
+
+        let itemBaseline = baselineByKeyRef.current.get(itemKey)
+        if (!itemBaseline) {
+          itemBaseline = { text: item.textSnippet, styles: { ...item.computedStyles } }
+          baselineByKeyRef.current.set(itemKey, itemBaseline)
+        }
+        const nextItemMod = { ...(modifiedByKeyRef.current.get(itemKey) ?? {}) }
+        for (const [k, v] of Object.entries(styles)) {
+          const origVal = itemBaseline.styles[k] ?? ''
+          if (normalizeCssValueForCompare(v) === normalizeCssValueForCompare(origVal)) {
+            delete nextItemMod[k]
+          } else {
+            nextItemMod[k] = v
+          }
+        }
+        if (Object.keys(nextItemMod).length > 0) modifiedByKeyRef.current.set(itemKey, nextItemMod)
+        else modifiedByKeyRef.current.delete(itemKey)
+
+        win?.postMessage(
+          { type: 'PM_APPLY_STYLE', payload: { target: item, styles, silent: true } },
+          '*',
+        )
+
+        const nextStyles = { ...item.computedStyles, ...styles }
+        const nextRect = {
+          ...item.rect,
+          left: Math.round(item.rect.left + (rectDelta?.dx || 0)),
+          top: Math.round(item.rect.top + (rectDelta?.dy || 0)),
+        }
+        const nextInfo: RealElementInfo = {
+          ...item,
+          rect: nextRect,
+          computedStyles: nextStyles,
+        }
+        if (item.uid) updatedByUid.set(item.uid, nextInfo)
+
+        if (activePseudoState === 'default') {
+          const beforeStyles: Record<string, string> = {}
+          const afterStyles: Record<string, string> = {}
+          for (const k of Object.keys(styles)) {
+            beforeStyles[k] = item.computedStyles?.[k] ?? ''
+            afterStyles[k] = styles[k]
+          }
+          const pushItemAction = (
+            loc?: { filePath: string; fullPath: string; lineNumber: number } | null,
+          ) => {
+            editorBuffer.pushAction({
+              type: actionType,
+              description,
+              target: {
+                tagName: item.tagName,
+                id: item.id,
+                className: item.className,
+                domPath: item.domPath,
+                uid: item.uid,
+                selector: item.selector,
+                textSnippet: item.textSnippet,
+              },
+              sourceLoc: loc
+                ? { filePath: loc.filePath, fullPath: loc.fullPath, lineNumber: loc.lineNumber }
+                : undefined,
+              before: { styles: beforeStyles, text: item.textSnippet, rect: { ...item.rect } },
+              after: { styles: afterStyles, text: item.textSnippet, rect: nextRect },
+              deltaStyles: styles,
+              projectPath,
+              docEpoch: docEpochRef.current,
+            })
+          }
+
+          const cachedLoc = sourceLocByKeyRef.current.get(itemKey)
+          if (cachedLoc) {
+            pushItemAction(cachedLoc)
+          } else if (projectPath) {
+            void resolveElementSourceLoc(item).then((loc) => pushItemAction(loc))
+          } else {
+            pushItemAction(null)
+          }
+        }
+      }
+
+      if (multiSelectionRef.current.length > 1) {
+        const nextMulti = multiSelectionRef.current.map((it) =>
+          it.uid && updatedByUid.has(it.uid) ? updatedByUid.get(it.uid)! : it,
+        )
+        multiSelectionRef.current = nextMulti
+        setMultiSelection(nextMulti)
+      }
+
+      const curSel = selectedElRef.current
+      if (curSel) {
+        const curUpdated = curSel.uid ? updatedByUid.get(curSel.uid) : undefined
+        if (curUpdated) {
+          selectedElRef.current = curUpdated
+          setSelectedEl(curUpdated)
+        }
+        const curKey = elementStateKey(curSel)
+        setModifiedStyles(modifiedByKeyRef.current.get(curKey) ?? {})
+      }
+    },
+    [activePseudoState, projectPath, resolveElementSourceLoc],
+  )
+
+  /** Căn NỘI DUNG BÊN TRONG (chữ và phần tử con) theo lưới 3×3 Figma & H/V NetBeans. */
+  const handleContentAlign = useCallback(
+    (target: { horizontal?: ContentAlignH; vertical?: ContentAlignV }) => {
+      const targets =
+        multiSelectionRef.current.length > 1
+          ? multiSelectionRef.current
+          : selectedEl
+            ? [selectedEl]
+            : []
+      if (targets.length === 0) return
+
+      const vText =
+        target.vertical === 'top'
+          ? 'Trên'
+          : target.vertical === 'middle'
+            ? 'Giữa dọc'
+            : target.vertical === 'bottom'
+              ? 'Dưới'
+              : ''
+      const hText =
+        target.horizontal === 'left'
+          ? 'Trái'
+          : target.horizontal === 'center'
+            ? 'Giữa ngang'
+            : target.horizontal === 'right'
+              ? 'Phải'
+              : ''
+      const label = [vText, hText].filter(Boolean).join(' – ') || 'nội dung'
+
+      const updates = targets.map((item) => {
+        const itemMod = modifiedByKeyRef.current.get(elementStateKey(item)) ?? {}
+        const curDisplay = itemMod.display ?? item.computedStyles?.display ?? 'block'
+        const curFlexDir = itemMod.flexDirection ?? item.computedStyles?.flexDirection ?? 'row'
+        const styles = buildContentAlignStyles(
+          { display: curDisplay, flexDirection: curFlexDir },
+          target,
+          { forceFlexForBlock: Boolean(target.vertical) || (item.childrenCount ?? 0) > 0 },
+        )
+        return {
+          item,
+          styles,
+          description: `Căn nội dung (${label}) <${item.tagName.toLowerCase()}>`,
+          actionType: 'STYLE' as ActionType,
+        }
+      })
+
+      applyPerItemStyles(updates)
+      showToast(
+        targets.length > 1
+          ? `Đã căn nội dung (${label}) cho ${targets.length} phần tử!`
+          : `Đã căn nội dung (${label}) bên trong <${targets[0].tagName.toLowerCase()}>!`,
+        'ok',
+      )
+    },
+    [selectedEl, applyPerItemStyles, showToast],
+  )
+
+  /** Căn ngang văn bản bên trong phần tử (Trái / Giữa / Phải / Đều). */
+  const handleTextAlign = useCallback(
+    (align: TextAlignMode) => {
+      const targets =
+        multiSelectionRef.current.length > 1
+          ? multiSelectionRef.current
+          : selectedEl
+            ? [selectedEl]
+            : []
+      if (targets.length === 0) return
+
+      const label =
+        align === 'left'
+          ? 'trái'
+          : align === 'center'
+            ? 'giữa'
+            : align === 'right'
+              ? 'phải'
+              : 'đều 2 bên'
+
+      const updates = targets.map((item) => {
+        const itemMod = modifiedByKeyRef.current.get(elementStateKey(item)) ?? {}
+        const curDisplay = itemMod.display ?? item.computedStyles?.display ?? 'block'
+        const curFlexDir = itemMod.flexDirection ?? item.computedStyles?.flexDirection ?? 'row'
+        const styles = buildTextAlignStyles(
+          { display: curDisplay, flexDirection: curFlexDir },
+          align,
+        )
+        return {
+          item,
+          styles,
+          description: `Căn chữ ${label} <${item.tagName.toLowerCase()}>`,
+          actionType: 'STYLE' as ActionType,
+        }
+      })
+
+      applyPerItemStyles(updates)
+      showToast(
+        targets.length > 1
+          ? `Đã căn chữ ${label} cho ${targets.length} phần tử!`
+          : `Đã căn chữ ${label} cho <${targets[0].tagName.toLowerCase()}>!`,
+        'ok',
+      )
+    },
+    [selectedEl, applyPerItemStyles, showToast],
+  )
 
   const handleAlignSelection = useCallback(
     async (type: AlignType) => {
       const list = multiSelectionRef.current.length > 1 ? multiSelectionRef.current : []
 
-      // ─── TRƯỜNG HỢP 1: Căn 1 phần tử theo Khung cha (Parent Container) ───
+      // ─── TRƯỜNG HỢP 1: Căn 1 phần tử theo vùng nội dung khung cha (tôn trọng padding cha) ───
       if (list.length < 2) {
         if (!selectedEl?.uid) return
         const metrics = await requestFromIframe<IframeAlignMetric[]>(
@@ -4753,84 +5198,17 @@ const CanvasArea = ({
         const m = metrics?.[0]
         if (!m || !m.parentRect) return
 
-        const { parentRect, rect: elRect, isAbsolute, curLeft, curTop, position, display } = m
-        const pWidth = m.parentClientWidth || parentRect.width
-        const pHeight = m.parentClientHeight || parentRect.height
-        const elWidth = elRect.width
-        const elHeight = elRect.height
-
-        let nextStyles: Record<string, string> = {}
-        let label = ''
-
-        if (isAbsolute) {
-          if (type === 'left') {
-            label = 'lề trái khung cha'
-            nextStyles = { left: '0px' }
-          } else if (type === 'center') {
-            label = 'chính giữa ngang khung cha'
-            nextStyles = { left: `${Math.max(0, Math.round((pWidth - elWidth) / 2))}px` }
-          } else if (type === 'right') {
-            label = 'lề phải khung cha'
-            nextStyles = { left: `${Math.max(0, Math.round(pWidth - elWidth))}px` }
-          } else if (type === 'top') {
-            label = 'lề trên khung cha'
-            nextStyles = { top: '0px' }
-          } else if (type === 'middle') {
-            label = 'chính giữa dọc khung cha'
-            nextStyles = { top: `${Math.max(0, Math.round((pHeight - elHeight) / 2))}px` }
-          } else if (type === 'bottom') {
-            label = 'lề dưới khung cha'
-            nextStyles = { top: `${Math.max(0, Math.round(pHeight - elHeight))}px` }
-          }
-        } else {
-          const currentLeftInParent = elRect.left - parentRect.left
-          const currentTopInParent = elRect.top - parentRect.top
-          const isHorizontal = type === 'left' || type === 'center' || type === 'right'
-          const isFullWidth = pWidth > 0 && elWidth >= pWidth - 2
-
-          if (!(isHorizontal && isFullWidth) && (position === 'static' || !position)) {
-            nextStyles.position = 'relative'
-          }
-
-          if (type === 'left') {
-            label = 'lề trái khung cha'
-            if (isFullWidth) {
-              Object.assign(nextStyles, buildFullWidthHorizontalAlignStyles(display, 'left'))
-            } else {
-              nextStyles.left = `${Math.round(curLeft - currentLeftInParent)}px`
-            }
-          } else if (type === 'center') {
-            label = 'chính giữa ngang khung cha'
-            if (isFullWidth) {
-              Object.assign(nextStyles, buildFullWidthHorizontalAlignStyles(display, 'center'))
-            } else {
-              const targetLeft = Math.round((pWidth - elWidth) / 2)
-              nextStyles.left = `${Math.round(curLeft + targetLeft - currentLeftInParent)}px`
-            }
-          } else if (type === 'right') {
-            label = 'lề phải khung cha'
-            if (isFullWidth) {
-              Object.assign(nextStyles, buildFullWidthHorizontalAlignStyles(display, 'right'))
-            } else {
-              const targetLeft = Math.round(pWidth - elWidth)
-              nextStyles.left = `${Math.round(curLeft + targetLeft - currentLeftInParent)}px`
-            }
-          } else if (type === 'top') {
-            label = 'lề trên khung cha'
-            nextStyles.top = `${Math.round(curTop - currentTopInParent)}px`
-          } else if (type === 'middle') {
-            label = 'chính giữa dọc khung cha'
-            const targetTop = Math.round((pHeight - elHeight) / 2)
-            nextStyles.top = `${Math.round(curTop + targetTop - currentTopInParent)}px`
-          } else if (type === 'bottom') {
-            label = 'lề dưới khung cha'
-            const targetTop = Math.round(pHeight - elHeight)
-            nextStyles.top = `${Math.round(curTop + targetTop - currentTopInParent)}px`
-          }
-        }
-
-        handleApplyLiveChange(nextStyles)
-        showToast(`Đã căn ${label} cho <${selectedEl.tagName.toLowerCase()}>!`, 'ok')
+        const res = computeSingleElementAlignStyles(m, type)
+        handleApplyLiveChange(res.styles, undefined, {
+          description: `Căn ${res.label} <${selectedEl.tagName.toLowerCase()}>`,
+          actionType: res.alignedContentFallback ? 'STYLE' : 'MOVE',
+        })
+        showToast(
+          res.alignedContentFallback
+            ? `Phần tử chiếm hết khung cha — đã căn ${res.label} cho <${selectedEl.tagName.toLowerCase()}>!`
+            : `Đã căn ${res.label} cho <${selectedEl.tagName.toLowerCase()}>!`,
+          'ok',
+        )
         return
       }
 
@@ -4856,6 +5234,7 @@ const CanvasArea = ({
             curTop: m.curTop,
             computedPosition: m.position,
             display: m.display,
+            flexDirection: m.flexDirection || 'row',
             parentContentWidth: m.parentContentWidth,
           }
         })
@@ -4863,50 +5242,27 @@ const CanvasArea = ({
 
       if (itemsWithDom.length < 2) return
 
-      const updatedSelection: RealElementInfo[] = []
-      const batchStyles: Array<{ uid?: string; styles: Record<string, string> }> = []
+      const updates: Parameters<typeof applyPerItemStyles>[0] = []
       let label = ''
 
-      const pushAlignItem = (
+      const queueItem = (
         item: (typeof itemsWithDom)[number],
         styles: Record<string, string>,
         dx: number,
         dy: number,
         desc: string,
-        beforeStyles: Record<string, string>,
-        afterStyles: Record<string, string>,
+        isContentFallback = false,
       ) => {
         const applied: Record<string, string> = { ...styles }
         if ((dx !== 0 || dy !== 0) && item.computedPosition === 'static') {
           applied.position = 'relative'
         }
-        batchStyles.push({ uid: item.info.uid, styles: applied })
-        iframeRef.current?.contentWindow?.postMessage(
-          { type: 'PM_APPLY_STYLE', payload: { target: item.info, styles: applied } },
-          '*',
-        )
-        editorBuffer.pushAction({
-          type: 'MOVE',
+        updates.push({
+          item: item.info,
+          styles: applied,
           description: desc,
-          target: {
-            tagName: item.info.tagName,
-            id: item.info.id,
-            className: item.info.className,
-            domPath: item.info.domPath,
-            uid: item.info.uid,
-            selector: item.info.selector,
-            textSnippet: item.info.textSnippet,
-          },
-          before: { styles: beforeStyles },
-          after: { styles: afterStyles },
-          deltaStyles: applied,
-          projectPath,
-          docEpoch: docEpochRef.current,
-        })
-        updatedSelection.push({
-          ...item.info,
-          rect: { ...item.info.rect, left: item.info.rect.left + dx, top: item.info.rect.top + dy },
-          computedStyles: { ...item.info.computedStyles, ...applied },
+          actionType: isContentFallback ? 'STYLE' : 'MOVE',
+          rectDelta: { dx, dy },
         })
       }
 
@@ -4918,17 +5274,9 @@ const CanvasArea = ({
           const dx = isFullWidth ? 0 : minLeft - item.rect.left
           const newLeft = Math.round(item.curLeft + dx)
           const styles = isFullWidth
-            ? buildFullWidthHorizontalAlignStyles(item.display, 'left')
+            ? buildContentAlignStyles({ display: item.display, flexDirection: item.flexDirection }, { horizontal: 'left' })
             : { left: `${newLeft}px` }
-          pushAlignItem(
-            item,
-            styles,
-            dx,
-            0,
-            `Căn lề trái <${item.info.tagName.toLowerCase()}>`,
-            { left: `${item.curLeft}px` },
-            { left: `${newLeft}px` },
-          )
+          queueItem(item, styles, dx, 0, `Căn lề trái <${item.info.tagName.toLowerCase()}>`, isFullWidth)
         })
       } else if (type === 'center') {
         label = 'giữa ngang'
@@ -4940,17 +5288,9 @@ const CanvasArea = ({
           const dx = isFullWidth ? 0 : targetCenter - (item.rect.left + item.rect.width / 2)
           const newLeft = Math.round(item.curLeft + dx)
           const styles = isFullWidth
-            ? buildFullWidthHorizontalAlignStyles(item.display, 'center')
+            ? buildContentAlignStyles({ display: item.display, flexDirection: item.flexDirection }, { horizontal: 'center' })
             : { left: `${newLeft}px` }
-          pushAlignItem(
-            item,
-            styles,
-            dx,
-            0,
-            `Căn giữa ngang <${item.info.tagName.toLowerCase()}>`,
-            { left: `${item.curLeft}px` },
-            { left: `${newLeft}px` },
-          )
+          queueItem(item, styles, dx, 0, `Căn giữa ngang <${item.info.tagName.toLowerCase()}>`, isFullWidth)
         })
       } else if (type === 'right') {
         label = 'lề phải'
@@ -4960,17 +5300,9 @@ const CanvasArea = ({
           const dx = isFullWidth ? 0 : maxRight - item.rect.right
           const newLeft = Math.round(item.curLeft + dx)
           const styles = isFullWidth
-            ? buildFullWidthHorizontalAlignStyles(item.display, 'right')
+            ? buildContentAlignStyles({ display: item.display, flexDirection: item.flexDirection }, { horizontal: 'right' })
             : { left: `${newLeft}px` }
-          pushAlignItem(
-            item,
-            styles,
-            dx,
-            0,
-            `Căn lề phải <${item.info.tagName.toLowerCase()}>`,
-            { left: `${item.curLeft}px` },
-            { left: `${newLeft}px` },
-          )
+          queueItem(item, styles, dx, 0, `Căn lề phải <${item.info.tagName.toLowerCase()}>`, isFullWidth)
         })
       } else if (type === 'top') {
         label = 'lề trên'
@@ -4978,15 +5310,7 @@ const CanvasArea = ({
         itemsWithDom.forEach((item) => {
           const dy = minTop - item.rect.top
           const newTop = Math.round(item.curTop + dy)
-          pushAlignItem(
-            item,
-            { top: `${newTop}px` },
-            0,
-            dy,
-            `Căn lề trên <${item.info.tagName.toLowerCase()}>`,
-            { top: `${item.curTop}px` },
-            { top: `${newTop}px` },
-          )
+          queueItem(item, { top: `${newTop}px` }, 0, dy, `Căn lề trên <${item.info.tagName.toLowerCase()}>`)
         })
       } else if (type === 'middle') {
         label = 'giữa dọc'
@@ -4996,15 +5320,7 @@ const CanvasArea = ({
         itemsWithDom.forEach((item) => {
           const dy = targetMiddle - (item.rect.top + item.rect.height / 2)
           const newTop = Math.round(item.curTop + dy)
-          pushAlignItem(
-            item,
-            { top: `${newTop}px` },
-            0,
-            dy,
-            `Căn giữa dọc <${item.info.tagName.toLowerCase()}>`,
-            { top: `${item.curTop}px` },
-            { top: `${newTop}px` },
-          )
+          queueItem(item, { top: `${newTop}px` }, 0, dy, `Căn giữa dọc <${item.info.tagName.toLowerCase()}>`)
         })
       } else if (type === 'bottom') {
         label = 'lề dưới'
@@ -5012,25 +5328,14 @@ const CanvasArea = ({
         itemsWithDom.forEach((item) => {
           const dy = maxBottom - item.rect.bottom
           const newTop = Math.round(item.curTop + dy)
-          pushAlignItem(
-            item,
-            { top: `${newTop}px` },
-            0,
-            dy,
-            `Căn lề dưới <${item.info.tagName.toLowerCase()}>`,
-            { top: `${item.curTop}px` },
-            { top: `${newTop}px` },
-          )
+          queueItem(item, { top: `${newTop}px` }, 0, dy, `Căn lề dưới <${item.info.tagName.toLowerCase()}>`)
         })
       }
 
-      if (batchStyles.length > 0) {
-        sendToIframe(iframeRef.current, 'PM_APPLY_MULTI_STYLE', { items: batchStyles })
-      }
-      setMultiSelection(updatedSelection)
+      applyPerItemStyles(updates)
       showToast(`Đã căn ${label} cho ${itemsWithDom.length} phần tử!`, 'ok')
     },
-    [selectedEl, handleApplyLiveChange, projectPath, showToast]
+    [selectedEl, handleApplyLiveChange, applyPerItemStyles, showToast]
   )
 
   const handleDistributeSelection = useCallback(
@@ -5073,8 +5378,7 @@ const CanvasArea = ({
         return
       }
 
-      const updatedMap = new Map<string, { rect: { left: number; top: number; width: number; height: number }; styles: Record<string, string> }>()
-      const batchStyles: Array<{ uid?: string; styles: Record<string, string> }> = []
+      const updates: Parameters<typeof applyPerItemStyles>[0] = []
 
       if (type === 'horizontal') {
         const sorted = [...itemsWithDom].sort((a, b) => a.rect.left - b.rect.left)
@@ -5096,42 +5400,18 @@ const CanvasArea = ({
               ? { position: 'relative', left: `${newLeft}px` }
               : { left: `${newLeft}px` }
 
-          batchStyles.push({ uid: item.info.uid, styles })
-          iframeRef.current?.contentWindow?.postMessage(
-            { type: 'PM_APPLY_STYLE', payload: { target: item.info, styles } },
-            '*'
-          )
-
-          editorBuffer.pushAction({
-            type: 'MOVE',
-            description: `Phân bổ khoảng cách ngang <${item.info.tagName.toLowerCase()}>`,
-            target: {
-              tagName: item.info.tagName,
-              id: item.info.id,
-              className: item.info.className,
-              domPath: item.info.domPath,
-              uid: item.info.uid,
-              selector: item.info.selector,
-              textSnippet: item.info.textSnippet,
-            },
-            before: { styles: { left: `${item.curLeft}px` } },
-            after: { styles: { left: `${newLeft}px` } },
-            deltaStyles: styles,
-            projectPath,
-            docEpoch: docEpochRef.current,
-          })
-
-          updatedMap.set(item.info.uid || '', {
-            rect: { ...item.info.rect, left: item.info.rect.left + dx },
+          updates.push({
+            item: item.info,
             styles,
+            description: `Phân bổ khoảng cách ngang <${item.info.tagName.toLowerCase()}>`,
+            actionType: 'MOVE',
+            rectDelta: { dx },
           })
 
           prevEdge = targetLeft + item.rect.width
         })
 
-        if (batchStyles.length > 0) {
-          sendToIframe(iframeRef.current, 'PM_APPLY_MULTI_STYLE', { items: batchStyles })
-        }
+        applyPerItemStyles(updates)
         showToast(`Đã phân bổ khoảng cách ngang đều nhau (${Math.round(gap)}px) cho ${sorted.length} phần tử!`, 'ok')
       } else {
         const sorted = [...itemsWithDom].sort((a, b) => a.rect.top - b.rect.top)
@@ -5153,59 +5433,22 @@ const CanvasArea = ({
               ? { position: 'relative', top: `${newTop}px` }
               : { top: `${newTop}px` }
 
-          batchStyles.push({ uid: item.info.uid, styles })
-          iframeRef.current?.contentWindow?.postMessage(
-            { type: 'PM_APPLY_STYLE', payload: { target: item.info, styles } },
-            '*'
-          )
-
-          editorBuffer.pushAction({
-            type: 'MOVE',
-            description: `Phân bổ khoảng cách dọc <${item.info.tagName.toLowerCase()}>`,
-            target: {
-              tagName: item.info.tagName,
-              id: item.info.id,
-              className: item.info.className,
-              domPath: item.info.domPath,
-              uid: item.info.uid,
-              selector: item.info.selector,
-              textSnippet: item.info.textSnippet,
-            },
-            before: { styles: { top: `${item.curTop}px` } },
-            after: { styles: { top: `${newTop}px` } },
-            deltaStyles: styles,
-            projectPath,
-            docEpoch: docEpochRef.current,
-          })
-
-          updatedMap.set(item.info.uid || '', {
-            rect: { ...item.info.rect, top: item.info.rect.top + dy },
+          updates.push({
+            item: item.info,
             styles,
+            description: `Phân bổ khoảng cách dọc <${item.info.tagName.toLowerCase()}>`,
+            actionType: 'MOVE',
+            rectDelta: { dy },
           })
 
           prevEdge = targetTop + item.rect.height
         })
 
-        if (batchStyles.length > 0) {
-          sendToIframe(iframeRef.current, 'PM_APPLY_MULTI_STYLE', { items: batchStyles })
-        }
-
+        applyPerItemStyles(updates)
         showToast(`Đã phân bổ khoảng cách dọc đều nhau (${Math.round(gap)}px) cho ${sorted.length} phần tử!`, 'ok')
       }
-
-      setMultiSelection((prev) =>
-        prev.map((item) => {
-          const upd = updatedMap.get(item.uid || '')
-          if (!upd) return item
-          return {
-            ...item,
-            rect: { ...item.rect, ...upd.rect },
-            computedStyles: { ...item.computedStyles, ...upd.styles },
-          }
-        })
-      )
     },
-    [projectPath, showToast]
+    [applyPerItemStyles, showToast]
   )
 
   // ─── SAO CHÉP / DÁN PHẦN TỬ (HOẠT ĐỘNG XUYÊN TRANG) ───
@@ -7023,6 +7266,8 @@ const CanvasArea = ({
               editorBuffer.setDocumentEpoch(docEpochRef.current)
               baselineByKeyRef.current.clear()
               modifiedByKeyRef.current.clear()
+              sourceLocByKeyRef.current.clear()
+              sourceLocInFlightRef.current.clear()
               setSelectedEl(null)
               setMultiSelection([])
             } else {
@@ -7263,6 +7508,7 @@ const CanvasArea = ({
             position: 'fixed',
             inset: 0,
             zIndex: 9999,
+            userSelect: 'none',
             cursor: isProtoDragging
               ? 'grabbing'
               : propWinDragMode === 'move' || isMovingEl
@@ -8395,6 +8641,8 @@ const CanvasArea = ({
                       onApplyStyle={(styles, description) =>
                         handleApplyLiveChange(styles, undefined, { description, actionType: 'STYLE' })
                       }
+                      onApplyContentAlign={handleContentAlign}
+                      onApplyTextAlign={handleTextAlign}
                       onApplyText={(text) =>
                         handleApplyLiveChange(undefined, text, { description: 'Sửa nội dung chữ', actionType: 'TEXT' })
                       }
@@ -8542,11 +8790,11 @@ const CanvasArea = ({
                             className="canvas__inspector-field-input"
                             rows={3}
                             value={attrsDraft.text}
-                            disabled={!selectedEl.isLeaf}
+                            disabled={!(selectedEl.isLeaf === true || selectedEl.childrenCount === 0)}
                             onChange={(event) => setAttrsDraft((prev) => ({ ...prev, text: event.target.value }))}
                             onKeyDown={(event) => event.stopPropagation()}
                           />
-                          {!selectedEl.isLeaf && (
+                          {!(selectedEl.isLeaf === true || selectedEl.childrenCount === 0) && (
                             <em className="canvas__attrs-hint">
                               Chỉ sửa được văn bản của phần tử không có phần tử con.
                             </em>
@@ -8561,75 +8809,160 @@ const CanvasArea = ({
                         </button>
                       </div>
 
-                      {(multiSelection.length > 1 || selectedEl) && (
+                      {(multiSelection.length > 1 || selectedEl) && (() => {
+                        const liveContentAlign = readCurrentContentAlign({
+                          display: modifiedStyles.display ?? selectedEl?.computedStyles?.display,
+                          flexDirection: modifiedStyles.flexDirection ?? selectedEl?.computedStyles?.flexDirection,
+                          textAlign: modifiedStyles.textAlign ?? selectedEl?.computedStyles?.textAlign,
+                          justifyContent: modifiedStyles.justifyContent ?? selectedEl?.computedStyles?.justifyContent,
+                          alignItems: modifiedStyles.alignItems ?? selectedEl?.computedStyles?.alignItems,
+                          justifyItems: modifiedStyles.justifyItems ?? selectedEl?.computedStyles?.justifyItems,
+                        })
+                        return (
                         <div className="canvas__inspector-card">
                           <div className="canvas__inspector-card-hd">
                             <Layers size={13} style={{ color: '#a78bfa' }} />
                             <span>
                               {multiSelection.length > 1
-                                ? `Căn lề & Phân bổ (${multiSelection.length} phần tử)`
-                                : `Căn lề theo khung cha (<${(selectedEl?.tagName || 'div').toLowerCase()}>)`}
+                                ? `Căn vị trí & Nội dung (${multiSelection.length} phần tử)`
+                                : `Căn lề (<${(selectedEl?.tagName || 'div').toLowerCase()}>)`}
                             </span>
                           </div>
 
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '4px 0' }}>
-                            <div style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
-                              {multiSelection.length > 1 ? 'Căn lề (Alignment)' : 'Căn lề trong phần tử cha (Container Alignment)'}
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '4px 0' }}>
+                            {/* 1. Căn vị trí của phần tử (khối ngoài) — chuẩn Figma Alignment Bar */}
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <div style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                                {multiSelection.length > 1
+                                  ? '1. Căn vị trí các phần tử theo nhau'
+                                  : '1. Căn vị trí phần tử trong khung cha'}
+                              </div>
+                              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 3 }}>
+                                <button
+                                  className="pm-ibtn"
+                                  title={multiSelection.length > 1 ? "Căn lề trái các phần tử" : "Căn khối phần tử sang trái khung cha"}
+                                  onClick={() => handleAlignSelection('left')}
+                                  style={{ height: 26, width: '100%' }}
+                                >
+                                  <AlignLeft size={13} />
+                                </button>
+                                <button
+                                  className="pm-ibtn"
+                                  title={multiSelection.length > 1 ? "Căn giữa ngang các phần tử" : "Căn khối phần tử vào giữa ngang khung cha"}
+                                  onClick={() => handleAlignSelection('center')}
+                                  style={{ height: 26, width: '100%' }}
+                                >
+                                  <AlignCenter size={13} />
+                                </button>
+                                <button
+                                  className="pm-ibtn"
+                                  title={multiSelection.length > 1 ? "Căn lề phải các phần tử" : "Căn khối phần tử sang phải khung cha"}
+                                  onClick={() => handleAlignSelection('right')}
+                                  style={{ height: 26, width: '100%' }}
+                                >
+                                  <AlignRight size={13} />
+                                </button>
+                                <button
+                                  className="pm-ibtn"
+                                  title={multiSelection.length > 1 ? "Căn lề trên các phần tử" : "Căn khối phần tử lên trên khung cha"}
+                                  onClick={() => handleAlignSelection('top')}
+                                  style={{ height: 26, width: '100%' }}
+                                >
+                                  <AlignStartVertical size={13} />
+                                </button>
+                                <button
+                                  className="pm-ibtn"
+                                  title={multiSelection.length > 1 ? "Căn giữa dọc các phần tử" : "Căn khối phần tử vào giữa dọc khung cha"}
+                                  onClick={() => handleAlignSelection('middle')}
+                                  style={{ height: 26, width: '100%' }}
+                                >
+                                  <AlignCenterVertical size={13} />
+                                </button>
+                                <button
+                                  className="pm-ibtn"
+                                  title={multiSelection.length > 1 ? "Căn lề dưới các phần tử" : "Căn khối phần tử xuống dưới khung cha"}
+                                  onClick={() => handleAlignSelection('bottom')}
+                                  style={{ height: 26, width: '100%' }}
+                                >
+                                  <AlignEndVertical size={13} />
+                                </button>
+                              </div>
                             </div>
-                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 3 }}>
-                              <button
-                                className="pm-ibtn"
-                                title={multiSelection.length > 1 ? "Căn lề trái các phần tử" : "Căn lề trái theo khung cha"}
-                                onClick={() => handleAlignSelection('left')}
-                                style={{ height: 26, width: '100%' }}
-                              >
-                                <AlignLeft size={13} />
-                              </button>
-                              <button
-                                className="pm-ibtn"
-                                title={multiSelection.length > 1 ? "Căn giữa ngang các phần tử" : "Căn giữa ngang theo khung cha"}
-                                onClick={() => handleAlignSelection('center')}
-                                style={{ height: 26, width: '100%' }}
-                              >
-                                <AlignCenter size={13} />
-                              </button>
-                              <button
-                                className="pm-ibtn"
-                                title={multiSelection.length > 1 ? "Căn lề phải các phần tử" : "Căn lề phải theo khung cha"}
-                                onClick={() => handleAlignSelection('right')}
-                                style={{ height: 26, width: '100%' }}
-                              >
-                                <AlignRight size={13} />
-                              </button>
-                              <button
-                                className="pm-ibtn"
-                                title={multiSelection.length > 1 ? "Căn lề trên các phần tử" : "Căn lề trên theo khung cha"}
-                                onClick={() => handleAlignSelection('top')}
-                                style={{ height: 26, width: '100%' }}
-                              >
-                                <AlignStartVertical size={13} />
-                              </button>
-                              <button
-                                className="pm-ibtn"
-                                title={multiSelection.length > 1 ? "Căn giữa dọc các phần tử" : "Căn giữa dọc theo khung cha"}
-                                onClick={() => handleAlignSelection('middle')}
-                                style={{ height: 26, width: '100%' }}
-                              >
-                                <AlignCenterVertical size={13} />
-                              </button>
-                              <button
-                                className="pm-ibtn"
-                                title={multiSelection.length > 1 ? "Căn lề dưới các phần tử" : "Căn lề dưới theo khung cha"}
-                                onClick={() => handleAlignSelection('bottom')}
-                                style={{ height: 26, width: '100%' }}
-                              >
-                                <AlignEndVertical size={13} />
-                              </button>
+
+                            {/* 2. Căn nội dung BÊN TRONG phần tử — chuẩn Figma Auto Layout 3×3 + NetBeans H/V */}
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                              <div style={{ fontSize: 10.5, color: 'var(--text-3)' }}>
+                                2. Căn nội dung bên trong (chữ &amp; phần tử con)
+                              </div>
+                              <div className="pm-align-panel">
+                                <div className="pm-align-matrix is-lg" role="grid" aria-label="Lưới căn nội dung 9 vị trí">
+                                  {(['top', 'middle', 'bottom'] as const).map((v) =>
+                                    (['left', 'center', 'right'] as const).map((h) => {
+                                      const active =
+                                        liveContentAlign.horizontal === h && liveContentAlign.vertical === v
+                                      const vLabel = v === 'top' ? 'Trên' : v === 'middle' ? 'Giữa dọc' : 'Dưới'
+                                      const hLabel = h === 'left' ? 'Trái' : h === 'center' ? 'Giữa ngang' : 'Phải'
+                                      return (
+                                        <button
+                                          key={`${v}-${h}`}
+                                          type="button"
+                                          className={`pm-align-matrix__cell ${active ? 'active' : ''}`}
+                                          title={`Căn nội dung bên trong: ${vLabel} – ${hLabel}`}
+                                          onClick={() => handleContentAlign({ horizontal: h, vertical: v })}
+                                        >
+                                          <span className="pm-align-matrix__dot" />
+                                        </button>
+                                      )
+                                    }),
+                                  )}
+                                </div>
+                                <div className="pm-align-panel__side">
+                                  <div className="pm-align-textbar" role="group" aria-label="Căn ngang chữ">
+                                    {(
+                                      [
+                                        { val: 'left' as const, label: 'Căn chữ trái', Icon: AlignLeft },
+                                        { val: 'center' as const, label: 'Căn chữ giữa', Icon: AlignCenter },
+                                        { val: 'right' as const, label: 'Căn chữ phải', Icon: AlignRight },
+                                        { val: 'justify' as const, label: 'Căn đều 2 bên', Icon: AlignJustify },
+                                      ]
+                                    ).map(({ val, label, Icon }) => (
+                                      <button
+                                        key={val}
+                                        type="button"
+                                        className={`pm-align-textbar__btn ${liveContentAlign.textAlign === val ? 'active' : ''}`}
+                                        title={label}
+                                        onClick={() => handleTextAlign(val)}
+                                      >
+                                        <Icon size={12} />
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <div className="pm-align-textbar" role="group" aria-label="Căn dọc nội dung">
+                                    {(
+                                      [
+                                        { val: 'top' as const, label: 'Nội dung lên trên', Icon: AlignStartVertical },
+                                        { val: 'middle' as const, label: 'Nội dung giữa dọc', Icon: AlignCenterVertical },
+                                        { val: 'bottom' as const, label: 'Nội dung xuống dưới', Icon: AlignEndVertical },
+                                      ]
+                                    ).map(({ val, label, Icon }) => (
+                                      <button
+                                        key={val}
+                                        type="button"
+                                        className={`pm-align-textbar__btn ${liveContentAlign.vertical === val ? 'active' : ''}`}
+                                        title={label}
+                                        onClick={() => handleContentAlign({ vertical: val })}
+                                      >
+                                        <Icon size={12} />
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
                             </div>
 
                             {multiSelection.length > 1 && (
                               <>
-                                <div style={{ fontSize: 10.5, color: 'var(--text-3)', marginTop: 4 }}>Khoảng cách đều (Distribution)</div>
+                                <div style={{ fontSize: 10.5, color: 'var(--text-3)', marginTop: 2 }}>Khoảng cách đều (Distribution)</div>
                                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4 }}>
                                   <button
                                     className="btn secondary"
@@ -8652,7 +8985,8 @@ const CanvasArea = ({
                             )}
                           </div>
                         </div>
-                      )}
+                        )
+                      })()}
 
                       <div className="canvas__inspector-card">
                         <div className="canvas__inspector-card-hd">
@@ -8712,7 +9046,7 @@ const CanvasArea = ({
                     disabled={isSyncingCode}
                     onClick={async () => {
                       setIsSyncingCode(true)
-                      await editorBuffer.saveAllDirtyFiles(showToast)
+                      await saveAllDirtyWithPendingLocates(showToast)
                       setIsSyncingCode(false)
                     }}
                     title="Lưu tất cả thay đổi vào tệp mã nguồn thật (Ctrl+S)"
@@ -8855,12 +9189,13 @@ const CanvasArea = ({
         const isMulti = multiSelection.length > 1
         const canEditLeafText =
           !isMulti && (canvasContextMenu.info.isLeaf === true || canvasContextMenu.info.childrenCount === 0)
-        const menuW = 228
-        const menuH = 325
+        const menuW = 236
+        const menuH = 385
         const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, canvasContextMenu.x))
         const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, canvasContextMenu.y))
-        const flipSubmenuLeft = left + menuW + 195 > window.innerWidth
+        const flipSubmenuLeft = left + menuW + 265 > window.innerWidth
         const subCls = `pm-ctx__submenu ${flipSubmenuLeft ? 'flip-left' : ''}`
+        const relatedUniqueFiles = Array.from(new Set(contextRelatedSources.items.map((it) => it.fullPath)))
         return (
           <div
             className="pm-ctx"
@@ -8916,11 +9251,11 @@ const CanvasArea = ({
               </button>
             )}
 
-            {/* Submenu: Căn lề & Bố cục (100% có hiệu lực thực + lưu buffer) */}
+            {/* Submenu 1: Căn vị trí của khối phần tử (theo khung cha / giữa các phần tử chọn) */}
             <div className="pm-ctx__subwrap">
               <button type="button" className="pm-ctx__item">
-                <AlignLeft size={12} />
-                <span>Căn lề &amp; Vị trí</span>
+                <Move size={12} />
+                <span>Căn vị trí phần tử</span>
                 <ChevronRight size={12} className="pm-ctx__chevron" />
               </button>
               <div className={subCls}>
@@ -9047,6 +9382,107 @@ const CanvasArea = ({
               </div>
             </div>
 
+            {/* Submenu 2: Căn nội dung BÊN TRONG phần tử (chữ & phần tử con — chuẩn Figma/NetBeans) */}
+            <div className="pm-ctx__subwrap">
+              <button type="button" className="pm-ctx__item">
+                <AlignLeft size={12} />
+                <span>Căn nội dung bên trong</span>
+                <ChevronRight size={12} className="pm-ctx__chevron" />
+              </button>
+              <div className={subCls}>
+                <button
+                  type="button"
+                  className="pm-ctx__item"
+                  onClick={() => {
+                    handleContentAlign({ horizontal: 'left' })
+                    setCanvasContextMenu(null)
+                  }}
+                >
+                  <AlignLeft size={12} />
+                  <span>Nội dung sang trái</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-ctx__item"
+                  onClick={() => {
+                    handleContentAlign({ horizontal: 'center' })
+                    setCanvasContextMenu(null)
+                  }}
+                >
+                  <AlignCenter size={12} />
+                  <span>Nội dung giữa ngang</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-ctx__item"
+                  onClick={() => {
+                    handleContentAlign({ horizontal: 'right' })
+                    setCanvasContextMenu(null)
+                  }}
+                >
+                  <AlignRight size={12} />
+                  <span>Nội dung sang phải</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-ctx__item"
+                  onClick={() => {
+                    handleTextAlign('justify')
+                    setCanvasContextMenu(null)
+                  }}
+                >
+                  <AlignJustify size={12} />
+                  <span>Căn đều 2 bên (Justify)</span>
+                </button>
+                <div className="pm-ctx__divider" />
+                <button
+                  type="button"
+                  className="pm-ctx__item"
+                  onClick={() => {
+                    handleContentAlign({ vertical: 'top' })
+                    setCanvasContextMenu(null)
+                  }}
+                >
+                  <AlignStartVertical size={12} />
+                  <span>Nội dung lên trên</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-ctx__item"
+                  onClick={() => {
+                    handleContentAlign({ vertical: 'middle' })
+                    setCanvasContextMenu(null)
+                  }}
+                >
+                  <AlignCenterVertical size={12} />
+                  <span>Nội dung giữa dọc</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-ctx__item"
+                  onClick={() => {
+                    handleContentAlign({ vertical: 'bottom' })
+                    setCanvasContextMenu(null)
+                  }}
+                >
+                  <AlignEndVertical size={12} />
+                  <span>Nội dung xuống dưới</span>
+                </button>
+                <div className="pm-ctx__divider" />
+                <button
+                  type="button"
+                  className="pm-ctx__item is-primary"
+                  onClick={() => {
+                    handleContentAlign({ horizontal: 'center', vertical: 'middle' })
+                    setCanvasContextMenu(null)
+                  }}
+                >
+                  <AlignCenter size={12} />
+                  <span>Chính giữa (Ngang + Dọc)</span>
+                </button>
+              </div>
+            </div>
+
             <div className="pm-ctx__divider" />
 
             <button
@@ -9120,6 +9556,72 @@ const CanvasArea = ({
               <PackagePlus size={12} />
               <span>{isMulti ? `Lưu ${multiSelection.length} phần tử thành Part…` : 'Lưu thành Part…'}</span>
             </button>
+
+            {/* Submenu động: Đi tới mã nguồn liên quan (HTML / CSS / JS / ...) & tô màu các dòng của phần tử */}
+            {!isMulti && onOpenRelatedSources && (
+              <div className="pm-ctx__subwrap">
+                <button type="button" className="pm-ctx__item">
+                  <FileText size={12} />
+                  <span>Đi tới mã nguồn</span>
+                  <ChevronRight size={12} className="pm-ctx__chevron" />
+                </button>
+                <div className={`${subCls} is-wide`}>
+                  {contextRelatedSources.loading ? (
+                    <button type="button" className="pm-ctx__item" disabled>
+                      <span>Đang tìm mã nguồn liên quan…</span>
+                    </button>
+                  ) : contextRelatedSources.items.length === 0 ? (
+                    <button type="button" className="pm-ctx__item" disabled>
+                      <span>Không tìm thấy tệp nguồn liên quan</span>
+                    </button>
+                  ) : (
+                    <>
+                      {contextRelatedSources.items.length >= 2 && (
+                        <>
+                          <button
+                            type="button"
+                            className="pm-ctx__item is-primary"
+                            onClick={() => {
+                              onOpenRelatedSources(contextRelatedSources.items)
+                              setCanvasContextMenu(null)
+                            }}
+                          >
+                            <Code2 size={12} />
+                            <span>
+                              {relatedUniqueFiles.length >= 2
+                                ? `Mở tất cả (${relatedUniqueFiles.length} tab)`
+                                : `Mở & tô màu (${contextRelatedSources.items.length} vùng)`}
+                            </span>
+                          </button>
+                          <div className="pm-ctx__divider" />
+                        </>
+                      )}
+                      {contextRelatedSources.items.map((src, idx) => {
+                        const baseName = src.filePath.split('/').pop() || src.filePath
+                        return (
+                          <button
+                            key={`${src.kind}-${src.fullPath}-${src.lineNumber}-${idx}`}
+                            type="button"
+                            className="pm-ctx__item pm-ctx__src-item"
+                            title={`${src.filePath}:${src.lineNumber}${src.detail ? ` (${src.detail})` : ''}`}
+                            onClick={() => {
+                              onOpenRelatedSources([src])
+                              setCanvasContextMenu(null)
+                            }}
+                          >
+                            <span className={`pm-ctx__badge is-${src.kind}`}>{src.badge}</span>
+                            <span className="pm-ctx__src-file">
+                              {baseName}:{src.lineNumber}
+                            </span>
+                            {src.detail && <span className="pm-ctx__src-detail">{src.detail}</span>}
+                          </button>
+                        )
+                      })}
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Submenu: Mã nguồn & Công cụ (chỉ hiện mục có dữ liệu thật) */}
             {!isMulti && (

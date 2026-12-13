@@ -107,7 +107,30 @@ export async function patchStore(patch: Partial<StoreData>): Promise<StoreData> 
 
 export async function updateSettings(patch: Partial<Settings>): Promise<Settings> {
   const current = await readStore()
-  const settings = { ...current.settings, ...patch }
+  const settings: Settings = { ...current.settings, ...patch }
+
+  // Tự động đồng bộ model/baseUrl vào khe lưu riêng của nhà cung cấp đang chọn
+  // để khi chuyển qua lại giữa OpenAI ↔ Gemini không bao giờ mất model tuỳ chỉnh (vd: gemini-4-hydrogen).
+  const activeProvider = settings.aiProvider ?? 'openai'
+  if (patch.aiModel !== undefined && patch.aiModel.trim()) {
+    const cleanModel = patch.aiModel.trim()
+    if (activeProvider === 'gemini' && patch.aiGeminiModel === undefined) {
+      settings.aiGeminiModel = cleanModel
+    } else if (activeProvider === 'openai' && patch.aiOpenaiModel === undefined) {
+      settings.aiOpenaiModel = cleanModel
+    } else if (activeProvider === 'ollama' && patch.aiOllamaModel === undefined) {
+      settings.aiOllamaModel = cleanModel
+    }
+  }
+  if (patch.aiBaseUrl !== undefined && patch.aiBaseUrl.trim()) {
+    const cleanUrl = patch.aiBaseUrl.trim()
+    if (activeProvider === 'gemini' && patch.aiGeminiBaseUrl === undefined) {
+      settings.aiGeminiBaseUrl = cleanUrl
+    } else if (activeProvider === 'openai' && patch.aiOpenaiBaseUrl === undefined) {
+      settings.aiOpenaiBaseUrl = cleanUrl
+    }
+  }
+
   await write({ ...current, settings })
   return settings
 }

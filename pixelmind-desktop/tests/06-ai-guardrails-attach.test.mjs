@@ -850,4 +850,410 @@ describe('06. Bảo mật AI (Guardrails, Safe Pathing), Đính kèm phần tử
       }
     })
   })
+
+  it('aiSkills: hỗ trợ Global & Project skills chuẩn SKILL.md, ưu tiên Dự án > Toàn cục > Antigravity > Có sẵn, chặn symlink thoát dự án và Progressive Disclosure', async () => {
+    const {
+      buildSkillsPromptSection,
+      extractMentionedSkillNames,
+      formatSkillMarkdown,
+      getActiveSkills,
+      listSkills,
+      parseSkillMarkdown,
+      readActiveSkill,
+      removeSkill,
+      saveSkill,
+      toggleSkill,
+    } = await import('../electron/main/aiSkills.ts')
+
+    // 1. Parse & format frontmatter YAML (kể cả description nhiều dòng và ký tự đặc biệt)
+    const md = formatSkillMarkdown({
+      name: 'Kiểm Tra UI!',
+      description: 'Dùng khi cần kiểm tra bố cục: căn lề, màu sắc #fff và responsive.',
+      content: '# Quy trình\n1. Đọc CSS.\n2. Sửa gọn.',
+    })
+    const parsed = parseSkillMarkdown(md, 'fallback')
+    assert.equal(parsed.name, 'kiem-tra-ui')
+    assert.match(parsed.description, /căn lề, màu sắc #fff/)
+    assert.match(parsed.content, /# Quy trình/)
+
+    await withTempDir('pm-skills-', async (base) => {
+      const projDir = join(base, 'proj')
+      const userDataDir = join(base, 'user-data')
+      const homeDir = join(base, 'fake-home')
+      const outsideDir = join(base, 'outside')
+      await fs.mkdir(projDir, { recursive: true })
+      await fs.mkdir(userDataDir, { recursive: true })
+      await fs.mkdir(join(homeDir, '.gemini', 'config', 'skills', 'shared-rule'), { recursive: true })
+      await fs.mkdir(join(projDir, '.agents', 'skills', 'workspace-only'), { recursive: true })
+      await fs.mkdir(outsideDir, { recursive: true })
+
+      // Tạo skill Antigravity external và workspace .agents/skills
+      await fs.writeFile(
+        join(homeDir, '.gemini', 'config', 'skills', 'shared-rule', 'SKILL.md'),
+        formatSkillMarkdown({ name: 'shared-rule', description: 'Bản Antigravity', content: 'EXTERNAL_BODY' }),
+        'utf8',
+      )
+      await fs.writeFile(
+        join(projDir, '.agents', 'skills', 'workspace-only', 'SKILL.md'),
+        formatSkillMarkdown({ name: 'workspace-only', description: 'Bản .agents', content: 'AGENTS_BODY' }),
+        'utf8',
+      )
+
+      // 1b. Mặc định (không truyền discoverExternal) KHÔNG tự động nạp external skills để giữ prompt gọn nhẹ
+      const defaultListed = await listSkills(projDir, { userDataDir, homeDir })
+      assert.equal(
+        defaultListed.some((s) => s.scope === 'external'),
+        false,
+        'External skills phải opt-in mặc định tắt để không làm phình prompt',
+      )
+
+      const opts = { userDataDir, homeDir, discoverExternal: true }
+
+      // 2. Tạo Global skill cùng tên "shared-rule" → ghi đè External
+      await saveSkill(
+        { scope: 'global', name: 'shared-rule', description: 'Bản Global', content: 'GLOBAL_BODY' },
+        opts,
+      )
+      let active = await readActiveSkill('shared-rule', projDir, opts)
+      assert.equal(active?.scope, 'global')
+      assert.equal(active?.content, 'GLOBAL_BODY')
+
+      // 3. Tạo Project skill cùng tên "shared-rule" → ghi đè Global & External
+      const afterProj = await saveSkill(
+        {
+          scope: 'project',
+          projectPath: projDir,
+          name: 'shared-rule',
+          description: 'Bản Dự án ưu tiên nhất',
+          content: 'PROJECT_BODY',
+        },
+        opts,
+      )
+      const globalEntry = afterProj.find((s) => s.id === 'global:shared-rule')
+      assert.equal(globalEntry?.overriddenBy, 'project')
+      active = await readActiveSkill('shared-rule', projDir, opts)
+      assert.equal(active?.scope, 'project')
+      assert.equal(active?.content, 'PROJECT_BODY')
+
+      // 4. Tắt Project skill → tự rơi về Global skill
+      await toggleSkill('project:shared-rule', false, projDir, opts)
+      active = await readActiveSkill('shared-rule', projDir, opts)
+      assert.equal(active?.scope, 'global')
+      assert.equal(active?.content, 'GLOBAL_BODY')
+
+      // 5. Đổi tên Global skill & xoá
+      await saveSkill(
+        {
+          scope: 'global',
+          originalName: 'shared-rule',
+          name: 'renamed-rule',
+          description: 'Đã đổi tên',
+          content: 'RENAMED_BODY',
+        },
+        opts,
+      )
+      const afterRename = await listSkills(projDir, opts)
+      assert.equal(afterRename.some((s) => s.id === 'global:shared-rule'), false)
+      assert.equal(afterRename.some((s) => s.id === 'global:renamed-rule'), true)
+
+      await removeSkill('global', 'renamed-rule', projDir, opts)
+      const afterRemove = await listSkills(projDir, opts)
+      assert.equal(afterRemove.some((s) => s.id === 'global:renamed-rule'), false)
+
+      // 6. Progressive Disclosure prompt & trích xuất @skill
+      const activeList = await getActiveSkills(projDir, opts)
+      const promptSec = buildSkillsPromptSection(activeList)
+      assert.ok(promptSec.includes('<available_skills>'))
+      assert.ok(promptSec.includes('workspace-only'))
+      assert.equal(promptSec.includes('AGENTS_BODY'), false, 'Progressive Disclosure không được nhồi body vào prompt')
+      assert.deepEqual(
+        extractMentionedSkillNames('Hãy dùng @workspace-only để rà soát', undefined, activeList),
+        ['workspace-only'],
+      )
+
+      // 7. Chặn symlink trong .pixelmind/skills trỏ ra ngoài dự án
+      await fs.writeFile(
+        join(outsideDir, 'SKILL.md'),
+        formatSkillMarkdown({ name: 'evil-link', description: 'Escape', content: 'EVIL' }),
+        'utf8',
+      )
+      try {
+        await fs.symlink(
+          outsideDir,
+          join(projDir, '.pixelmind', 'skills', 'evil-link'),
+          process.platform === 'win32' ? 'junction' : 'dir',
+        )
+        const scanned = await listSkills(projDir, opts)
+        assert.equal(scanned.some((s) => s.name === 'evil-link'), false, 'Không được nạp skill qua symlink thoát dự án')
+      } catch (err) {
+        if (!['EPERM', 'EACCES'].includes(err?.code)) throw err
+      }
+    })
+  })
+
+  it('aiApply & Audit: ghi thẳng không cần duyệt, Hoàn tác ↔ Khôi phục (Redo) nhiều vòng, tệp tạo/xoá, phát hiện xung đột và CLI snapshot diff', async () => {
+    const {
+      applyDirectChange,
+      captureWorkspaceSnapshot,
+      listChanges,
+      recordCliSnapshotDiffs,
+      redoChange,
+      undoChange,
+    } = await import('../electron/main/aiApply.ts')
+    const { listAuditLogs } = await import('../electron/main/aiAudit.ts')
+
+    await withTempDir('pm-apply-redo-', async (base) => {
+      const projDir = join(base, 'proj')
+      const userDataDir = join(base, 'user-data')
+      await fs.mkdir(projDir, { recursive: true })
+      await fs.mkdir(userDataDir, { recursive: true })
+      const opts = { userDataDir }
+
+      const idxFile = join(projDir, 'index.html')
+      await fs.writeFile(idxFile, '<h1>Bản gốc</h1>\n', 'utf8')
+
+      // 1. Sửa tệp trực tiếp → ghi ngay xuống đĩa với status='applied'
+      const editChg = await applyDirectChange(
+        {
+          projectId: 'p1',
+          projectPath: projDir,
+          file: 'index.html',
+          content: '<h1>Bản AI sửa</h1>\n',
+          summary: 'Đổi tiêu đề sang Bản AI sửa',
+        },
+        opts,
+      )
+      assert.equal(editChg.status, 'applied')
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>Bản AI sửa</h1>\n')
+
+      // 2. Hoàn tác (Undo) → quay về bản gốc, vẫn giữ snapshot để Khôi phục
+      const undo1 = await undoChange('p1', editChg.id, false, opts)
+      assert.equal(undo1.ok, true)
+      assert.equal(undo1.change?.status, 'reverted')
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>Bản gốc</h1>\n')
+
+      // 3. Khôi phục bản sửa (Redo / hoàn tác việc hoàn tác!) → lấy lại bản AI sửa
+      const redo1 = await redoChange('p1', editChg.id, false, opts)
+      assert.equal(redo1.ok, true)
+      assert.equal(redo1.change?.status, 'applied')
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>Bản AI sửa</h1>\n')
+
+      // 4. Lặp lại Undo → Redo lần 2 vẫn hoạt động hoàn hảo
+      const undo2 = await undoChange('p1', editChg.id, false, opts)
+      assert.equal(undo2.ok, true)
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>Bản gốc</h1>\n')
+      const redo2 = await redoChange('p1', editChg.id, false, opts)
+      assert.equal(redo2.ok, true)
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>Bản AI sửa</h1>\n')
+
+      // 5. Phát hiện xung đột nếu người dùng sửa tay tệp sau AI
+      await fs.writeFile(idxFile, '<h1>Người dùng tự sửa tay</h1>\n', 'utf8')
+      const conflictRes = await undoChange('p1', editChg.id, false, opts)
+      assert.equal(conflictRes.ok, false)
+      assert.equal(conflictRes.conflict, true)
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>Người dùng tự sửa tay</h1>\n')
+
+      // Xác nhận force=true ghi đè sạch sẽ
+      const forcedUndo = await undoChange('p1', editChg.id, true, opts)
+      assert.equal(forcedUndo.ok, true)
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>Bản gốc</h1>\n')
+
+      // 6. Tệp tạo mới: Undo xoá tệp, Redo tạo lại tệp nguyên vẹn
+      const newFile = join(projDir, 'styles.css')
+      const createChg = await applyDirectChange(
+        {
+          projectId: 'p1',
+          projectPath: projDir,
+          file: 'styles.css',
+          content: 'body { color: #fff; }\n',
+          summary: 'Tạo styles.css',
+        },
+        opts,
+      )
+      assert.equal(createChg.existedBefore, false)
+      assert.equal(await fs.readFile(newFile, 'utf8'), 'body { color: #fff; }\n')
+
+      const undoCreate = await undoChange('p1', createChg.id, false, opts)
+      assert.equal(undoCreate.ok, true)
+      await assert.rejects(() => fs.access(newFile), 'Undo tệp tạo mới phải xoá tệp khỏi đĩa')
+
+      const redoCreate = await redoChange('p1', createChg.id, false, opts)
+      assert.equal(redoCreate.ok, true)
+      assert.equal(await fs.readFile(newFile, 'utf8'), 'body { color: #fff; }\n')
+
+      // 7. Xoá tệp: Undo khôi phục tệp đã xoá, Redo xoá lại
+      const delChg = await applyDirectChange(
+        {
+          projectId: 'p1',
+          projectPath: projDir,
+          file: 'styles.css',
+          action: 'delete',
+          summary: 'Xoá styles.css',
+        },
+        opts,
+      )
+      assert.equal(delChg.existedAfter, false)
+      await assert.rejects(() => fs.access(newFile))
+
+      assert.equal((await undoChange('p1', delChg.id, false, opts)).ok, true)
+      assert.equal(await fs.readFile(newFile, 'utf8'), 'body { color: #fff; }\n')
+      assert.equal((await redoChange('p1', delChg.id, false, opts)).ok, true)
+      await assert.rejects(() => fs.access(newFile))
+
+      // 8. CLI Workspace Snapshot diffing (CLI tự sửa & tạo tệp trên đĩa → tự ghi Audit Undo/Redo!)
+      const beforeSnap = await captureWorkspaceSnapshot(projDir)
+      await fs.writeFile(idxFile, '<h1>CLI đã chỉnh sửa</h1>\n', 'utf8')
+      await fs.writeFile(join(projDir, 'cli-created.js'), 'export const x = 1\n', 'utf8')
+      const cliDiffs = await recordCliSnapshotDiffs(
+        'p1',
+        projDir,
+        beforeSnap,
+        { agentName: 'Claude Code' },
+        opts,
+      )
+      assert.equal(cliDiffs.length, 2)
+      const cliHtml = cliDiffs.find((c) => c.file === 'index.html')
+      assert.ok(cliHtml)
+      assert.equal((await undoChange('p1', cliHtml.id, false, opts)).ok, true)
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>Bản gốc</h1>\n')
+      assert.equal((await redoChange('p1', cliHtml.id, false, opts)).ok, true)
+      assert.equal(await fs.readFile(idxFile, 'utf8'), '<h1>CLI đã chỉnh sửa</h1>\n')
+
+      const audits = await listAuditLogs('p1', opts)
+      assert.ok(audits.some((a) => a.type === 'file_change'))
+      assert.ok(audits.some((a) => a.type === 'undo'))
+      assert.ok(audits.some((a) => a.type === 'redo'))
+      assert.ok((await listChanges('p1', opts)).length >= 5)
+    })
+  })
+
+  it('aiTools & MCP: sửa lỗi $&/thụt lề ở applyEdits, test đủ bộ tool mới (list_dir, search regex/glob, edit_file, write_file, delete_file, read_skill) và MCP CRUD', async () => {
+    const { applyEdits, runTool } = await import('../electron/main/aiTools.ts')
+    const { saveSkill } = await import('../electron/main/aiSkills.ts')
+    const { listMcpConfig, saveMcpConfig } = await import('../electron/main/agentIntegrations.ts')
+
+    // 1. applyEdits KHÔNG được hỏng ký tự $& / $1 / $$ trong JS/Razor/CSS
+    const dollarSrc = 'const price = "100";\n'
+    const dollarOut = applyEdits(dollarSrc, [{ find: '"100"', replace: '`$1 $& $$99`' }])
+    assert.equal(dollarOut, 'const price = `$1 $& $$99`;\n')
+
+    // 2. applyEdits khớp nhiều dòng lệch thụt lề + giữ CRLF + không phá dòng đơn
+    const multiSrc = 'function demo() {\r\n    const a = 1;\r\n    const b = 2;\r\n}\r\n'
+    const multiOut = applyEdits(multiSrc, [
+      { find: 'const a = 1;\nconst b = 2;', replace: 'const a = 10;\nconst b = 20;' },
+    ])
+    assert.equal(multiOut, 'function demo() {\r\n    const a = 10;\r\n    const b = 20;\r\n}\r\n')
+
+    const singleLineSrc = '  <button class="old-btn">Mua</button><span>OK</span>\n'
+    const singleOut = applyEdits(singleLineSrc, [{ find: 'class="old-btn"', replace: 'class="new-btn"' }])
+    assert.equal(singleOut, '  <button class="new-btn">Mua</button><span>OK</span>\n')
+
+    await withTempDir('pm-tools-mcp-', async (base) => {
+      const projDir = join(base, 'proj')
+      const userDataDir = join(base, 'user-data')
+      await fs.mkdir(join(projDir, 'src'), { recursive: true })
+      await fs.mkdir(userDataDir, { recursive: true })
+      await fs.writeFile(join(projDir, 'src', 'app.css'), '.btn { color: red; }\n', 'utf8')
+      await fs.writeFile(join(projDir, 'src', 'app.ts'), 'export const val = 42\n', 'utf8')
+
+      const toolOpts = { userDataDir, skipProjectCheck: true, discoverExternal: false }
+
+      // list_dir
+      const dirRes = await runTool({ tool: 'list_dir', projectId: 'p2', projectPath: projDir, args: {} }, toolOpts)
+      assert.equal(dirRes.ok, true)
+      assert.match(dirRes.output || '', /src\/app\.css/)
+
+      // search_project với regex + filePattern
+      const searchRes = await runTool(
+        {
+          tool: 'search_project',
+          projectId: 'p2',
+          projectPath: projDir,
+          args: { query: 'color:\\s*red', regex: true, filePattern: '*.css' },
+        },
+        toolOpts,
+      )
+      assert.equal(searchRes.ok, true)
+      assert.match(searchRes.output || '', /src\/app\.css:1:/)
+
+      // edit_file trực tiếp (kèm đoạn mã sau khi sửa để AI không phải gọi read_file thừa)
+      const editRes = await runTool(
+        {
+          tool: 'edit_file',
+          projectId: 'p2',
+          projectPath: projDir,
+          args: { file: 'src/app.css', find: 'color: red;', replace: 'color: #2563eb;', summary: 'Đổi màu xanh' },
+        },
+        toolOpts,
+      )
+      assert.equal(editRes.ok, true)
+      assert.ok(editRes.changeId)
+      assert.match(editRes.output || '', /Đoạn mã sau khi sửa:/)
+      assert.match(editRes.output || '', /#2563eb/)
+      assert.equal(await fs.readFile(join(projDir, 'src', 'app.css'), 'utf8'), '.btn { color: #2563eb; }\n')
+
+      // write_file & delete_file
+      const writeRes = await runTool(
+        {
+          tool: 'write_file',
+          projectId: 'p2',
+          projectPath: projDir,
+          args: { file: 'src/temp.ts', content: 'export const t = 1\n', summary: 'Tạo temp.ts' },
+        },
+        toolOpts,
+      )
+      assert.equal(writeRes.ok, true)
+      assert.equal(await fs.readFile(join(projDir, 'src', 'temp.ts'), 'utf8'), 'export const t = 1\n')
+
+      const delRes = await runTool(
+        {
+          tool: 'delete_file',
+          projectId: 'p2',
+          projectPath: projDir,
+          args: { file: 'src/temp.ts', summary: 'Xoá temp.ts' },
+        },
+        toolOpts,
+      )
+      assert.equal(delRes.ok, true)
+      await assert.rejects(() => fs.access(join(projDir, 'src', 'temp.ts')))
+
+      // read_skill đọc đúng Project skill
+      await saveSkill(
+        {
+          scope: 'project',
+          projectPath: projDir,
+          name: 'custom-css-rule',
+          description: 'Quy tắc CSS của dự án',
+          content: 'Luôn dùng biến var(--accent).',
+        },
+        { userDataDir, discoverExternal: false },
+      )
+      const skillRes = await runTool(
+        { tool: 'read_skill', projectId: 'p2', projectPath: projDir, args: { name: 'custom-css-rule' } },
+        toolOpts,
+      )
+      assert.equal(skillRes.ok, true)
+      assert.match(skillRes.output || '', /var\(--accent\)/)
+
+      // MCP CRUD Global & Project (lưu project từ UI tự tin cậy SHA-256)
+      const afterGlobal = await saveMcpConfig(
+        'global',
+        [{ name: 'fs-mcp', command: 'npx', args: ['-y', '@mcp/fs'] }],
+        projDir,
+        { userDataDir },
+      )
+      assert.equal(afterGlobal.global.length, 1)
+      const afterProj = await saveMcpConfig(
+        'project',
+        [{ name: 'proj-mcp', command: 'node', args: ['server.js'] }],
+        projDir,
+        { userDataDir },
+      )
+      assert.equal(afterProj.project.length, 1)
+      assert.equal(afterProj.projectTrusted, true)
+      const listed = await listMcpConfig(projDir, { userDataDir })
+      assert.equal(listed.global[0]?.name, 'fs-mcp')
+      assert.equal(listed.project[0]?.name, 'proj-mcp')
+    })
+  })
 })

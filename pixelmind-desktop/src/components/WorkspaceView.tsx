@@ -21,12 +21,14 @@ import {
   X,
 } from 'lucide-react'
 import type {
+  CodeLineRange,
   FileContent,
   FileNode,
   ProjectDiagnosis,
   ProjectPage,
   ProjectRecord,
   ProjectStat,
+  RelatedSourceFile,
   RunLog,
   RunState,
   Settings,
@@ -64,6 +66,10 @@ interface WorkspaceViewProps {
   initialLine?: number | null
   /** Vùng khớp tìm kiếm cần đánh dấu trong dòng (0-based). */
   initialMatch?: FileSearchRange | null
+  /** Các đoạn dòng cần tô màu highlight trên tab mã nguồn hiện tại. */
+  highlightRanges?: CodeLineRange[] | null
+  /** Mở một hoặc nhiều tab mã nguồn liên quan tới phần tử và highlight đúng các dòng tương ứng. */
+  onOpenRelatedSources?: (targets: RelatedSourceFile[]) => void
   query: string
   onQuery: (value: string) => void
   onSelectFile: (node: FileNode, initialLine?: number, match?: FileSearchRange) => void
@@ -145,6 +151,8 @@ const WorkspaceView = ({
   selectedPath,
   initialLine,
   initialMatch,
+  highlightRanges,
+  onOpenRelatedSources,
   query,
   onQuery,
   onSelectFile,
@@ -1031,6 +1039,7 @@ const WorkspaceView = ({
                       hoverOutline={settings.hoverOutline !== false}
                       syncCanvasToTree={settings.syncCanvasToTree !== false}
                       canvasGrid={settings.canvasGrid !== false}
+                      onOpenRelatedSources={onOpenRelatedSources}
                     />
                   ) : (
                     <FileViewer
@@ -1041,6 +1050,7 @@ const WorkspaceView = ({
                       rootPath={project.path}
                       initialLine={initialLine}
                       initialMatch={initialMatch}
+                      highlightRanges={highlightRanges}
                       onOpenExternal={onOpenFileExternal}
                       onShowInFolder={onShowInFolder}
                       onShowToast={onShowToast}
@@ -1096,7 +1106,7 @@ const WorkspaceView = ({
                     isCollapsed={isLogCollapsed}
                     fontSize={settings.editorFontSize || 13}
                     onAskAI={() => {
-                      setAiInitialTab('errors')
+                      setAiInitialTab('chat')
                       if (!aiPanelOpen && onToggleAIPanel) {
                         onToggleAIPanel()
                       }

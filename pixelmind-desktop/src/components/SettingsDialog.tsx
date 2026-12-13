@@ -228,13 +228,25 @@ const SettingsDialog = ({
   }
 
   const setProvider = (provider: 'openai' | 'ollama' | 'gemini') => {
-    const defaults =
+    const current = settings.aiProvider ?? 'openai'
+    if (provider === current) return
+    const next =
       provider === 'ollama'
-        ? { aiBaseUrl: 'http://localhost:11434/v1', aiModel: 'qwen2.5-coder' }
+        ? {
+            aiBaseUrl: `${(settings.aiOllamaUrl || 'http://localhost:11434').replace(/\/+$/, '')}/v1`,
+            aiModel: settings.aiOllamaModel || 'qwen2.5-coder',
+          }
         : provider === 'gemini'
-          ? { aiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', aiModel: 'gemini-3.5-flash-lite' }
-          : { aiBaseUrl: 'https://api.openai.com/v1', aiModel: 'gpt-4o-mini' }
-    onUpdate({ aiProvider: provider, ...defaults })
+          ? {
+              aiBaseUrl:
+                settings.aiGeminiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai',
+              aiModel: settings.aiGeminiModel || 'gemini-2.5-flash',
+            }
+          : {
+              aiBaseUrl: settings.aiOpenaiBaseUrl || 'https://api.openai.com/v1',
+              aiModel: settings.aiOpenaiModel || 'gpt-4o-mini',
+            }
+    onUpdate({ aiProvider: provider, ...next })
     setAiTest(null)
     void api.ai.status(projectPath).then(setAiStatus).catch(() => undefined)
   }
@@ -960,7 +972,7 @@ const SettingsDialog = ({
               <div className="pm-setting">
                 <div className="pm-setting__txt">
                   <b>Nhà cung cấp</b>
-                  <span>Chuyển provider sẽ đặt lại Base URL và model mặc định tương ứng.</span>
+                  <span>Mỗi nhà cung cấp lưu riêng Base URL và model tuỳ chỉnh của bạn.</span>
                 </div>
                 <div className="pm-setting__ctrl">
                   <div className="pm-segmented">
@@ -1054,9 +1066,9 @@ const SettingsDialog = ({
                     type="number"
                     min={256}
                     max={32768}
-                    step={128}
+                    step={256}
                     style={{ width: 120 }}
-                    value={settings.aiMaxTokens ?? 2048}
+                    value={settings.aiMaxTokens ?? 8192}
                     onChange={(e) => onUpdate({ aiMaxTokens: Number(e.target.value) })}
                   />
                 </div>

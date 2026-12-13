@@ -13,6 +13,7 @@ import {
   type AiConfig,
   type AiContextPack,
   type AiConversationSummary,
+  type AiIdeWsConfig,
   type AiImageAttachment,
   type AiKeyStatus,
   type AiModel,
@@ -20,20 +21,33 @@ import {
   type AiProvider,
   type AiStatus,
   type AiTestResult,
+  type AiToolActivity,
 } from '../../shared/ai'
-import { readStore } from './store'
+import { readStore, updateSettings } from './store'
 import { runTool, TOOL_SCHEMAS } from './aiTools'
-import { detectInstalledClis, isAgentInstalled, killAllCliProcesses, runAgent, stopCliAgent } from './cliBridge'
+import { captureWorkspaceSnapshot, recordCliSnapshotDiffs } from './aiApply'
+import {
+  buildSkillsPromptSection,
+  extractMentionedSkillNames,
+  getActiveSkills,
+} from './aiSkills'
+import {
+  detectInstalledClis,
+  isAgentInstalled,
+  killAllCliProcesses,
+  runAgent,
+  stopCliAgent,
+} from './cliBridge'
 import { getAgentDef } from './agentDefs'
 import { prepareAgentIntegration } from './agentIntegrations'
-import { ideWsBridge } from './ideWsBridge'
+import { ideWsBridge, validateIdeWsUrl } from './ideWsBridge'
 import { recordAudit } from './aiAudit'
 import { GUARDRAILS_SYSTEM_INSTRUCTION } from './aiGuardrails'
 import { getCostStats, recordTokenUsage } from './aiCost'
 
-/* AI Gateway: OpenAI-compatible Chat Completions + SSE.
+/* AI Gateway + Antigravity-style Agent Loop.
    Khoá API chỉ được đọc trong main process từ biến môi trường hoặc tệp .env;
-   không bao giờ trả về renderer, không lưu vào pixelmind-store.json. */
+   lưu tách biệt theo từng provider (OpenAI / Gemini), không bao giờ ghi đè cài đặt người dùng. */
 
 interface EnvMap {
   values: Record<string, string>
@@ -42,13 +56,18 @@ interface EnvMap {
 
 const DEFAULTS: Record<AiProvider, { baseUrl: string; model: string }> = {
   openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-  gemini: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash-lite' },
+  gemini: {
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    model: 'gemini-2.5-flash',
+  },
   ollama: { baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5-coder' },
 }
 
+const DEFAULT_OLLAMA_HOST = 'http://localhost:11434'
+
 const controllers = new Map<string, AbortController>()
 
-/* Phiên native của từng CLI agent (resume). Lưu theo userData để sống qua khởi động lại. */
+/* Phiên native của từng CLI agent (resume theo từng hội thoại). */
 const agentSessions = new Map<string, string>()
 let agentSessionsLoaded = false
 const agentSessionsFile = () => join(app.getPath('userData'), 'ai-agent-sessions.json')
@@ -108,15 +127,8 @@ const readEnvFile = async (file: string): Promise<EnvMap | null> => {
   }
 }
 
-const KEY_NAMES = ['PIXELMIND_AI_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'OLLAMA_API_KEY']
-
-const pickKey = (values: Record<string, string>): string | null => {
-  for (const name of KEY_NAMES) {
-    const value = values[name]
-    if (value && value.trim()) return value.trim()
-  }
-  return null
-}
+const looksLikeGeminiKey = (key: string): boolean =>
+  key.startsWith('AIza') || key.startsWith('AQ.')
 
 const maskKey = (key: string | null): string => {
   if (!key) return ''
@@ -124,51 +136,102 @@ const maskKey = (key: string | null): string => {
   return `${key.slice(0, 3)}…${key.slice(-4)}`
 }
 
-async function resolveKey(projectPath?: string): Promise<AiKeyStatus> {
-  for (const name of KEY_NAMES) {
-    const value = process.env[name]
-    if (value && value.trim()) {
-      return { present: true, source: 'process-env', masked: maskKey(value.trim()) }
-    }
-  }
+function normalizeOllamaHost(raw?: string): string {
+  const cleaned = (raw || DEFAULT_OLLAMA_HOST).trim().replace(/\/+$/, '').replace(/\/v1$/i, '')
+  try {
+    const parsed = new URL(cleaned)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return cleaned
+  } catch {}
+  return DEFAULT_OLLAMA_HOST
+}
 
-  const userEnv = await readEnvFile(join(app.getPath('userData'), 'pixelmind.env'))
+function pickProviderKeyFromMap(
+  values: Record<string, string | undefined>,
+  provider: AiProvider,
+): string | null {
+  if (provider === 'gemini') {
+    const direct = values['GEMINI_API_KEY']?.trim()
+    if (direct) return direct
+    const generic = values['PIXELMIND_AI_KEY']?.trim()
+    if (generic && looksLikeGeminiKey(generic)) return generic
+    return null
+  }
+  if (provider === 'ollama') {
+    return values['OLLAMA_API_KEY']?.trim() || null
+  }
+  // openai / openai-compatible
+  const direct = values['OPENAI_API_KEY']?.trim()
+  if (direct) return direct
+  const generic = values['PIXELMIND_AI_KEY']?.trim()
+  if (generic && !looksLikeGeminiKey(generic)) return generic
+  return null
+}
+
+async function resolveKeyForProvider(
+  provider: AiProvider,
+  projectPath?: string,
+): Promise<{ status: AiKeyStatus; value: string | null }> {
+  // 1. userData/pixelmind.env (ưu tiên khoá người dùng lưu trực tiếp trong app)
+  const userEnvFile = join(app.getPath('userData'), 'pixelmind.env')
+  const userEnv = await readEnvFile(userEnvFile)
   if (userEnv) {
-    const key = pickKey(userEnv.values)
+    const key = pickProviderKeyFromMap(userEnv.values, provider)
     if (key) {
       return {
-        present: true,
-        source: 'user-data-env',
-        masked: maskKey(key),
-        envFile: userEnv.file,
+        status: {
+          present: true,
+          source: 'user-data-env',
+          masked: maskKey(key),
+          envFile: userEnv.file,
+        },
+        value: key,
       }
     }
   }
 
+  // 2. process.env
+  const envKey = pickProviderKeyFromMap(process.env, provider)
+  if (envKey) {
+    return {
+      status: { present: true, source: 'process-env', masked: maskKey(envKey) },
+      value: envKey,
+    }
+  }
+
+  // 3. project .env
   if (projectPath) {
     const projectEnv = await readEnvFile(join(projectPath, '.env'))
     if (projectEnv) {
-      const key = pickKey(projectEnv.values)
+      const key = pickProviderKeyFromMap(projectEnv.values, provider)
       if (key) {
         return {
-          present: true,
-          source: 'project-env',
-          masked: maskKey(key),
-          envFile: projectEnv.file,
+          status: {
+            present: true,
+            source: 'project-env',
+            masked: maskKey(key),
+            envFile: projectEnv.file,
+          },
+          value: key,
         }
       }
     }
   }
 
-  return { present: false, source: 'none', masked: '' }
+  return {
+    status: { present: false, source: 'none', masked: '' },
+    value: null,
+  }
 }
 
 export async function saveApiKey(
   key: string,
-  provider: AiProvider = 'openai',
-): Promise<{ ok: boolean; masked: string }> {
+  provider?: 'openai' | 'gemini',
+): Promise<{ ok: boolean; masked: string; provider: 'openai' | 'gemini' }> {
   const cleanKey = key.trim()
   if (!cleanKey) throw new Error('Khoá API không được để trống.')
+
+  const targetProvider: 'openai' | 'gemini' =
+    provider === 'gemini' || (!provider && looksLikeGeminiKey(cleanKey)) ? 'gemini' : 'openai'
 
   const envFile = join(app.getPath('userData'), 'pixelmind.env')
   let existingContent = ''
@@ -177,81 +240,92 @@ export async function saveApiKey(
   } catch {}
 
   const parsed = parseEnvFile(existingContent)
-  parsed['PIXELMIND_AI_KEY'] = cleanKey
 
-  // Tự động nhận diện Google AI Studio / Gemini API key
-  const isGemini = cleanKey.startsWith('AIza') || cleanKey.startsWith('AQ.') || provider === 'gemini'
-  if (isGemini) {
+  // Lưu khoá tách biệt theo provider, KHÔNG ghi đè PIXELMIND_AI_PROVIDER / BASE_URL / MODEL
+  // (để người dùng tự do đổi provider & model trong UI không bị env khoá cứng)
+  delete parsed['PIXELMIND_AI_PROVIDER']
+  delete parsed['PIXELMIND_AI_BASE_URL']
+  delete parsed['PIXELMIND_AI_MODEL']
+  delete parsed['PIXELMIND_AI_KEY']
+  delete process.env['PIXELMIND_AI_PROVIDER']
+  delete process.env['PIXELMIND_AI_BASE_URL']
+  delete process.env['PIXELMIND_AI_MODEL']
+
+  if (targetProvider === 'gemini') {
     parsed['GEMINI_API_KEY'] = cleanKey
-    parsed['PIXELMIND_AI_PROVIDER'] = 'gemini'
-    parsed['PIXELMIND_AI_BASE_URL'] = 'https://generativelanguage.googleapis.com/v1beta/openai'
-    parsed['PIXELMIND_AI_MODEL'] = 'gemini-2.5-flash-lite'
     process.env['GEMINI_API_KEY'] = cleanKey
-    process.env['PIXELMIND_AI_PROVIDER'] = 'gemini'
-    process.env['PIXELMIND_AI_BASE_URL'] = 'https://generativelanguage.googleapis.com/v1beta/openai'
-    process.env['PIXELMIND_AI_MODEL'] = 'gemini-2.5-flash-lite'
   } else {
     parsed['OPENAI_API_KEY'] = cleanKey
     process.env['OPENAI_API_KEY'] = cleanKey
-    if (provider) {
-      parsed['PIXELMIND_AI_PROVIDER'] = provider
-      process.env['PIXELMIND_AI_PROVIDER'] = provider
-    }
   }
 
+  await fs.mkdir(app.getPath('userData'), { recursive: true })
   const lines = Object.entries(parsed).map(([k, v]) => `${k}=${v}`)
-  await fs.writeFile(envFile, `${lines.join('\n')}\n`, 'utf8')
-
-  // Cập nhật ngay vào process.env runtime
-  process.env['PIXELMIND_AI_KEY'] = cleanKey
+  await fs.writeFile(envFile, lines.length ? `${lines.join('\n')}\n` : '', 'utf8')
 
   void recordAudit({
     type: 'bridge',
-    summary: `Đã cập nhật khoá API mới (${maskKey(cleanKey)})`,
+    summary: `Đã lưu khoá API cho ${targetProvider === 'gemini' ? 'Google Gemini' : 'OpenAI-compatible'} (${maskKey(cleanKey)})`,
     ok: true,
   })
 
-  return { ok: true, masked: maskKey(cleanKey) }
+  return { ok: true, masked: maskKey(cleanKey), provider: targetProvider }
 }
 
-async function readEnvOverrides(projectPath?: string): Promise<Record<string, string>> {
-  // Chỉ dùng để đọc cấu hình phi bí mật từ biến môi trường và pixelmind.env của người dùng.
-  // Không cho .env của dự án ghi đè base URL/provider để tránh đẩy khoá toàn cục tới endpoint lạ.
-  const merged: Record<string, string> = {}
-  const userEnv = await readEnvFile(join(app.getPath('userData'), 'pixelmind.env'))
-  if (userEnv) Object.assign(merged, userEnv.values)
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value) merged[key] = value
+export async function clearApiKey(
+  provider: 'openai' | 'gemini' | 'all' = 'all',
+): Promise<{ ok: boolean }> {
+  const envFile = join(app.getPath('userData'), 'pixelmind.env')
+  let existingContent = ''
+  try {
+    existingContent = await fs.readFile(envFile, 'utf8')
+  } catch {}
+
+  const parsed = parseEnvFile(existingContent)
+  if (provider === 'gemini' || provider === 'all') {
+    delete parsed['GEMINI_API_KEY']
+    delete process.env['GEMINI_API_KEY']
   }
-  void projectPath
-  return merged
+  if (provider === 'openai' || provider === 'all') {
+    delete parsed['OPENAI_API_KEY']
+    delete process.env['OPENAI_API_KEY']
+  }
+  if (provider === 'all') {
+    delete parsed['PIXELMIND_AI_KEY']
+    delete process.env['PIXELMIND_AI_KEY']
+  }
+
+  await fs.mkdir(app.getPath('userData'), { recursive: true })
+  const lines = Object.entries(parsed).map(([k, v]) => `${k}=${v}`)
+  await fs.writeFile(envFile, lines.length ? `${lines.join('\n')}\n` : '', 'utf8')
+
+  void recordAudit({
+    type: 'bridge',
+    summary: `Đã xoá khoá API (${provider})`,
+    ok: true,
+  })
+
+  return { ok: true }
 }
 
-export async function resolveConfig(projectPath?: string): Promise<{
-  config: AiConfig
-  key: AiKeyStatus
-  keyValue: string | null
-}> {
-  const store = await readStore().catch(() => null)
-  const settings = store?.settings
-  const env = await readEnvOverrides(projectPath)
+export function resolveProviderCloudConfig(
+  settings: Partial<import('../../shared/types').Settings> | null | undefined,
+  provider: 'openai' | 'gemini',
+): { baseUrl: string; model: string } {
+  const defaults = DEFAULTS[provider]
+  const providerRawUrl =
+    provider === 'gemini'
+      ? settings?.aiGeminiBaseUrl || (settings?.aiProvider === 'gemini' ? settings?.aiBaseUrl : '')
+      : settings?.aiOpenaiBaseUrl || (settings?.aiProvider === 'openai' ? settings?.aiBaseUrl : '')
 
-  const envProvider = env['PIXELMIND_AI_PROVIDER']?.toLowerCase()
-  let provider: AiProvider =
-    envProvider === 'ollama' || envProvider === 'openai' || envProvider === 'gemini'
-      ? envProvider
-      : settings?.aiProvider === 'ollama'
-        ? 'ollama'
-        : settings?.aiProvider === 'gemini'
-          ? 'gemini'
-          : 'openai'
+  let rawBaseUrl = (providerRawUrl || defaults.baseUrl).trim().replace(/\/+$/, '')
+  if (provider === 'gemini' && (rawBaseUrl.includes('aistudio.google.com') || rawBaseUrl.includes('api.openai.com'))) {
+    rawBaseUrl = DEFAULTS.gemini.baseUrl
+  }
+  if (provider === 'openai' && rawBaseUrl.includes('generativelanguage.googleapis.com')) {
+    rawBaseUrl = DEFAULTS.openai.baseUrl
+  }
 
-  let defaults = DEFAULTS[provider]
-  let rawBaseUrl = (
-    env['PIXELMIND_AI_BASE_URL'] ||
-    settings?.aiBaseUrl ||
-    defaults.baseUrl
-  ).replace(/\/+$/, '')
   let baseUrl = defaults.baseUrl
   try {
     const parsed = new URL(rawBaseUrl)
@@ -261,69 +335,137 @@ export async function resolveConfig(projectPath?: string): Promise<{
   } catch {
     baseUrl = defaults.baseUrl
   }
-  let model = env['PIXELMIND_AI_MODEL'] || settings?.aiModel || defaults.model
 
-  const temperature = Number(env['PIXELMIND_AI_TEMPERATURE'] ?? settings?.aiTemperature ?? 0.2)
-  const maxTokens = Number(env['PIXELMIND_AI_MAX_TOKENS'] ?? settings?.aiMaxTokens ?? 2048)
+  const providerRawModel =
+    provider === 'gemini'
+      ? settings?.aiGeminiModel || (settings?.aiProvider === 'gemini' ? settings?.aiModel : '')
+      : settings?.aiOpenaiModel || (settings?.aiProvider === 'openai' ? settings?.aiModel : '')
 
-  let key = await resolveKey(projectPath)
-  // resolveKey chỉ trả masked; đọc lại giá trị thật trong main process.
-  let keyValue: string | null = null
-  if (key.source === 'process-env') {
-    for (const name of KEY_NAMES) {
-      const value = process.env[name]
-      if (value && value.trim()) {
-        keyValue = value.trim()
-        break
-      }
-    }
-  } else if (key.envFile) {
-    const envFile = await readEnvFile(key.envFile)
-    keyValue = envFile ? pickKey(envFile.values) : null
-    if (!keyValue) key = { present: false, source: 'none', masked: '' }
+  let model = (providerRawModel || defaults.model).trim()
+  if (!model || model === 'aistudio' || model === 'gemini-3.5-flash-lite') {
+    model = defaults.model
+  }
+  if (provider === 'gemini' && model === 'gpt-4o-mini') {
+    model = DEFAULTS.gemini.model
+  }
+  if (provider === 'openai' && model.startsWith('gemini-')) {
+    model = DEFAULTS.openai.model
   }
 
-  // Tự động phát hiện Google AI Studio / Gemini key hoặc trường hợp cấu hình nhầm trang web aistudio.google.com
-  const isGeminiKey = keyValue && (keyValue.startsWith('AIza') || keyValue.startsWith('AQ.'))
-  if (isGeminiKey || baseUrl.includes('aistudio.google.com') || model === 'aistudio' || provider === 'gemini') {
-    provider = 'gemini'
-    defaults = DEFAULTS.gemini
-    if (!baseUrl || baseUrl.includes('aistudio.google.com') || baseUrl.includes('api.openai.com')) {
-      baseUrl = defaults.baseUrl
-    }
-    // Tự động nâng cấp lên gemini-3.5-flash-lite nếu model để trống, model mặc định OpenAI,
-    // hoặc model cũ gemini-2.5-flash-lite đã bị Google khai tử cho tài khoản mới
-    if (!model || model === 'aistudio' || model === 'gpt-4o-mini') {
-      model = defaults.model
+  return { baseUrl, model }
+}
+
+export async function resolveConfig(
+  projectPath?: string,
+  bridgeOverride?: AiBridgeKind,
+): Promise<{
+  config: AiConfig
+  key: AiKeyStatus
+  keyValue: string | null
+  keys: { openai: AiKeyStatus; gemini: AiKeyStatus }
+  providerConfigs: {
+    openai: { baseUrl: string; model: string }
+    gemini: { baseUrl: string; model: string }
+  }
+  ollamaHost: string
+  ollamaModel: string
+}> {
+  const store = await readStore().catch(() => null)
+  const settings = store?.settings
+
+  const ollamaHost = normalizeOllamaHost(settings?.aiOllamaUrl)
+  const ollamaModel =
+    (settings?.aiOllamaModel || (settings?.aiProvider === 'ollama' ? settings?.aiModel : '') || DEFAULTS.ollama.model).trim()
+
+  const providerConfigs = {
+    openai: resolveProviderCloudConfig(settings, 'openai'),
+    gemini: resolveProviderCloudConfig(settings, 'gemini'),
+  }
+
+  const [openaiKey, geminiKey, ollamaKey] = await Promise.all([
+    resolveKeyForProvider('openai', projectPath),
+    resolveKeyForProvider('gemini', projectPath),
+    resolveKeyForProvider('ollama', projectPath),
+  ])
+
+  // Nếu gọi rõ cầu nối Ollama → luôn dùng cấu hình Ollama thật (KHÔNG rơi nhầm về OpenAI/Gemini!)
+  if (bridgeOverride === 'ollama') {
+    const temperature = Number(settings?.aiTemperature ?? 0.2)
+    const maxTokens = Number(settings?.aiMaxTokens ?? 8192)
+    return {
+      config: {
+        provider: 'ollama',
+        baseUrl: `${ollamaHost}/v1`,
+        model: ollamaModel || DEFAULTS.ollama.model,
+        temperature: Number.isFinite(temperature) ? Math.min(2, Math.max(0, temperature)) : 0.2,
+        maxTokens: Number.isFinite(maxTokens) ? Math.min(32768, Math.max(256, maxTokens)) : 8192,
+      },
+      key: ollamaKey.status,
+      keyValue: ollamaKey.value,
+      keys: { openai: openaiKey.status, gemini: geminiKey.status },
+      providerConfigs,
+      ollamaHost,
+      ollamaModel,
     }
   }
+
+  let provider: AiProvider =
+    settings?.aiProvider === 'gemini' || settings?.aiProvider === 'openai' || settings?.aiProvider === 'ollama'
+      ? settings.aiProvider
+      : geminiKey.status.present && !openaiKey.status.present
+        ? 'gemini'
+        : 'openai'
+
+  // Khi người dùng dùng API Bridge (cloud), nếu settings đang giữ 'ollama' cũ → khôi phục provider cloud hợp lý
+  if (bridgeOverride === 'api' && provider === 'ollama') {
+    provider = geminiKey.status.present && !openaiKey.status.present ? 'gemini' : 'openai'
+  }
+
+  const resolvedEndpoint =
+    provider === 'ollama'
+      ? { baseUrl: `${ollamaHost}/v1`, model: ollamaModel || DEFAULTS.ollama.model }
+      : providerConfigs[provider]
+
+  const temperature = Number(settings?.aiTemperature ?? 0.2)
+  const maxTokens = Number(settings?.aiMaxTokens ?? 8192)
+  const selectedKey =
+    provider === 'gemini' ? geminiKey : provider === 'ollama' ? ollamaKey : openaiKey
 
   return {
     config: {
       provider,
-      baseUrl: baseUrl || defaults.baseUrl,
-      model: model || defaults.model,
+      baseUrl: resolvedEndpoint.baseUrl,
+      model: resolvedEndpoint.model,
       temperature: Number.isFinite(temperature) ? Math.min(2, Math.max(0, temperature)) : 0.2,
-      maxTokens: Number.isFinite(maxTokens) ? Math.min(32768, Math.max(256, maxTokens)) : 2048,
+      maxTokens: Number.isFinite(maxTokens) ? Math.min(32768, Math.max(256, maxTokens)) : 8192,
     },
-    key,
-    keyValue,
+    key: selectedKey.status,
+    keyValue: selectedKey.value,
+    keys: { openai: openaiKey.status, gemini: geminiKey.status },
+    providerConfigs,
+    ollamaHost,
+    ollamaModel,
   }
 }
 
 export async function getStatus(projectPath?: string): Promise<AiStatus> {
-  const { config, key } = await resolveConfig(projectPath)
+  const { config, key, keys, providerConfigs, ollamaHost, ollamaModel } =
+    await resolveConfig(projectPath)
   const configured =
     Boolean(config.baseUrl && config.model) && (config.provider === 'ollama' || key.present)
   return {
     ...config,
     configured,
     key,
+    keys,
+    providerConfigs,
+    ollamaUrl: ollamaHost,
+    ollamaModel,
     error: configured
       ? undefined
-      : config.provider === 'openai' && !key.present
-        ? 'Chưa tìm thấy khoá API. Đặt PIXELMIND_AI_KEY trong biến môi trường hoặc tệp pixelmind.env / .env của dự án.'
-        : 'Thiếu base URL hoặc model.',
+      : config.provider !== 'ollama' && !key.present
+        ? `Chưa cấu hình khoá API cho ${config.provider === 'gemini' ? 'Google Gemini' : 'OpenAI-compatible'}. Mở tab Cầu nối để dán khoá API.`
+        : 'Thiếu Base URL hoặc Model.',
   }
 }
 
@@ -364,15 +506,15 @@ const friendlyHttpError = (status: number, text: string): string => {
   }
   if (status === 404) {
     if (lower.includes('model')) {
-      return `Model không tồn tại hoặc chưa được bật (HTTP 404). Kiểm tra lại tên model trong Cài đặt. ${detail}`
+      return `Model không tồn tại hoặc chưa được bật (HTTP 404). Hãy chọn model khác trong tab Cầu nối. ${detail}`
     }
-    return `Không tìm thấy endpoint (HTTP 404). Kiểm tra Base URL, thường phải kết thúc bằng /v1. ${detail}`
+    return `Không tìm thấy endpoint (HTTP 404). Kiểm tra Base URL (thường kết thúc bằng /v1). ${detail}`
   }
   if (status === 429) {
     return `Đã vượt giới hạn tốc độ hoặc hết hạn mức (HTTP 429). Chờ một lát rồi thử lại. ${detail}`
   }
   if (status === 413) {
-    return `Gói ngữ cảnh quá lớn (HTTP 413). Giảm bớt mục trong tab Ngữ cảnh hoặc giảm Max tokens. ${detail}`
+    return `Gói ngữ cảnh quá lớn (HTTP 413). Giảm bớt mục ngữ cảnh đính kèm rồi thử lại. ${detail}`
   }
   if (
     status === 400 &&
@@ -381,10 +523,15 @@ const friendlyHttpError = (status: number, text: string): string => {
       lower.includes('too many tokens') ||
       lower.includes('token limit'))
   ) {
-    return `Vượt giới hạn token của model (HTTP 400). Giảm bớt ngữ cảnh hoặc chọn model có cửa sổ ngữ cảnh lớn hơn. ${detail}`
+    return `Vượt giới hạn token của model (HTTP 400). Giảm bớt ngữ cảnh hoặc chọn model cửa sổ ngữ cảnh lớn hơn. ${detail}`
   }
-  if (status === 503 || lower.includes('503') || lower.includes('high demand') || lower.includes('overloaded')) {
-    return `Máy chủ AI đang bị quá tải tạm thời (HTTP 503 - High Demand). Vui lòng chờ 1-2 phút rồi bấm "Thử lại", hoặc chuyển sang API Bridge. ${detail}`
+  if (
+    status === 503 ||
+    lower.includes('503') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
+    return `Máy chủ AI đang quá tải tạm thời (HTTP 503). Chờ ít phút rồi thử lại hoặc đổi sang cầu nối khác. ${detail}`
   }
   return `Máy chủ AI trả về lỗi HTTP ${status}. ${detail}`
 }
@@ -411,18 +558,17 @@ const friendlyRuntimeError = (error: unknown, timedOut: boolean): string => {
       message.includes('overloaded') ||
       message.includes('temporarily unavailable')
     ) {
-      return 'Máy chủ Google Gemini đang bị quá tải tạm thời (HTTP 503 - High demand). Bạn hãy đợi 1-2 phút rồi bấm "Thử lại", hoặc chuyển sang cầu nối "API Bridge" để dùng model ổn định hơn.'
+      return 'Máy chủ AI đang quá tải tạm thời (HTTP 503). Đợi 1-2 phút rồi thử lại hoặc chuyển cầu nối khác.'
     }
     if (message.includes('429') || message.includes('quota') || message.includes('RESOURCE_EXHAUSTED')) {
-      return 'Đã vượt quá giới hạn lượt gọi (HTTP 429 / Quota Limit). Vui lòng đợi ít phút rồi thử lại.'
+      return 'Đã vượt giới hạn lượt gọi (HTTP 429 / Quota). Vui lòng đợi ít phút rồi thử lại.'
     }
-    // Rút gọn stack trace từ CLI (loại bỏ đường dẫn node_modules dài dòng)
     if (message.includes('node_modules') || message.includes('at async')) {
       const matchMsg = message.match(/message:\s*['"]([^'"]+)['"]/i)
-      if (matchMsg) {
-        return `Lỗi từ CLI: ${matchMsg[1]}. Bạn hãy chờ ít phút hoặc chuyển sang API Bridge.`
-      }
-      const lines = message.split(/\r?\n/).filter((l) => !l.trim().startsWith('at ') && !l.includes('node_modules'))
+      if (matchMsg) return `Lỗi từ CLI: ${matchMsg[1]}.`
+      const lines = message
+        .split(/\r?\n/)
+        .filter((l) => !l.trim().startsWith('at ') && !l.includes('node_modules'))
       if (lines.length > 0) return lines.slice(0, 3).join('\n')
     }
     return message
@@ -430,49 +576,135 @@ const friendlyRuntimeError = (error: unknown, timedOut: boolean): string => {
   return 'Lỗi không xác định khi gọi AI.'
 }
 
-export async function listModels(projectPath?: string): Promise<AiModel[]> {
-  const { config, keyValue } = await resolveConfig(projectPath)
+export async function listModels(
+  projectPath?: string,
+  bridgeOverride?: AiBridgeKind,
+): Promise<AiModel[]> {
+  const { config, keyValue, ollamaHost } = await resolveConfig(projectPath, bridgeOverride)
+
+  // Ollama: dùng /api/tags để lấy chính xác danh sách model đã kéo về máy kèm dung lượng
+  if (bridgeOverride === 'ollama' || config.provider === 'ollama') {
+    const data = (await fetchJson(
+      `${ollamaHost}/api/tags`,
+      { method: 'GET' },
+      5_000,
+    )) as { models?: Array<{ name?: string; model?: string; size?: number }> }
+    if (Array.isArray(data.models)) {
+      return data.models
+        .map((item) => {
+          const id = item.name ?? item.model ?? ''
+          return id ? { id, name: id, size: item.size } : null
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+    }
+    return []
+  }
+
   const data = (await fetchJson(`${config.baseUrl}/models`, {
     method: 'GET',
     headers: { ...authHeaders(keyValue) },
-  })) as { data?: Array<{ id: string; owned_by?: string }>; models?: Array<{ name?: string; model?: string }> }
+  })) as {
+    data?: Array<{ id: string; owned_by?: string }>
+    models?: Array<{ name?: string; model?: string }>
+  }
 
   if (Array.isArray(data.data)) {
-    return data.data.map((item) => ({ id: item.id, name: item.id, ownedBy: item.owned_by }))
+    return data.data
+      .map((item) => {
+        // Gemini OpenAI endpoint trả id dạng "models/gemini-2.5-flash" → gọn lại thành "gemini-2.5-flash"
+        const cleanId = item.id.replace(/^models\//, '')
+        return { id: cleanId, name: cleanId, ownedBy: item.owned_by }
+      })
+      .sort((a, b) => a.id.localeCompare(b.id))
   }
   if (Array.isArray(data.models)) {
     return data.models
-      .map((item) => item.model ?? item.name ?? '')
+      .map((item) => (item.model ?? item.name ?? '').replace(/^models\//, ''))
       .filter(Boolean)
       .map((id) => ({ id, name: id }))
   }
   return []
 }
 
-export async function testConnection(projectPath?: string): Promise<AiTestResult> {
+export async function testConnection(
+  projectPath?: string,
+  bridgeOverride?: AiBridgeKind,
+): Promise<AiTestResult> {
   const started = Date.now()
-  const { config, key } = await resolveConfig(projectPath)
+  const { config, key } = await resolveConfig(projectPath, bridgeOverride)
   if (config.provider !== 'ollama' && !key.present) {
     return {
       ok: false,
-      message: 'Chưa có khoá API. Hãy đặt PIXELMIND_AI_KEY trong biến môi trường hoặc tệp pixelmind.env.',
+      message: `Chưa có khoá API cho ${config.provider === 'gemini' ? 'Google Gemini' : 'OpenAI-compatible'}.`,
       latencyMs: 0,
       error: 'missing-key',
     }
   }
 
   try {
-    const models = await listModels(projectPath)
+    const models = await listModels(projectPath, bridgeOverride)
     return {
       ok: true,
       message: `Kết nối thành công tới ${config.baseUrl} (${models.length} model khả dụng).`,
       latencyMs: Date.now() - started,
-      models: models.slice(0, 30).map((item) => item.id),
+      models: models.slice(0, 60).map((item) => item.id),
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Không kết nối được máy chủ AI.'
     return { ok: false, message, latencyMs: Date.now() - started, error: message }
   }
+}
+
+/* ───────────────────────── IDE WS Config ───────────────────────── */
+
+async function syncIdeWsUrlFromSettings(): Promise<void> {
+  const store = await readStore().catch(() => null)
+  const saved = store?.settings?.aiIdeWsUrl
+  if (saved) {
+    try {
+      ideWsBridge.setUrl(saved)
+    } catch {}
+  }
+}
+
+export async function getIdeWsConfig(): Promise<AiIdeWsConfig> {
+  await syncIdeWsUrlFromSettings()
+  return {
+    url: ideWsBridge.getUrl(),
+    tokenFilePath: ideWsBridge.getTokenFilePath(),
+    connected: ideWsBridge.isConnected(),
+  }
+}
+
+export async function setIdeWsUrl(url: string): Promise<AiIdeWsConfig> {
+  const valid = validateIdeWsUrl(url)
+  ideWsBridge.setUrl(valid)
+  await updateSettings({ aiIdeWsUrl: valid })
+  void recordAudit({
+    type: 'bridge',
+    summary: `Cập nhật URL IDE WebSocket Bridge: ${valid}`,
+    ok: true,
+  })
+  return getIdeWsConfig()
+}
+
+export async function connectIdeWs(
+  projectPath: string,
+  projectId?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  await syncIdeWsUrlFromSettings()
+  const ok = await ideWsBridge.connect(projectPath, projectId)
+  return ok
+    ? { ok: true }
+    : {
+        ok: false,
+        error: `Không kết nối/xác thực được tới ${ideWsBridge.getUrl()}. Kiểm tra plugin IDE đang lắng nghe và đọc đúng tệp token.`,
+      }
+}
+
+export function disconnectIdeWs(): boolean {
+  ideWsBridge.disconnect()
+  return true
 }
 
 /* ───────────────────────── Chat streaming ───────────────────────── */
@@ -521,6 +753,7 @@ async function streamCompletion(
   toolsEnabled: boolean,
   onDelta: (text: string) => void,
   signal: AbortSignal,
+  onReasoning?: () => void,
 ): Promise<StreamResult> {
   const body: Record<string, unknown> = {
     model: config.model,
@@ -544,142 +777,155 @@ async function streamCompletion(
   const local = new AbortController()
   const onOuterAbort = () => local.abort()
   signal.addEventListener('abort', onOuterAbort)
-  const timer = setTimeout(() => {
+
+  // Bảo vệ cả 2 lớp: tổng thời gian tối đa 180s + idle-timeout 90s nếu luồng SSE treo hoàn toàn
+  const totalTimer = setTimeout(() => {
     local.abort()
-  }, 120_000)
+  }, 180_000)
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => {
+      local.abort()
+    }, 90_000)
+  }
+  resetIdleTimer()
+
   const cleanup = () => {
-    clearTimeout(timer)
+    clearTimeout(totalTimer)
+    if (idleTimer) clearTimeout(idleTimer)
     signal.removeEventListener('abort', onOuterAbort)
   }
 
   try {
-  const response = await fetch(`${config.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      ...authHeaders(keyValue),
-    },
-    body: JSON.stringify(body),
-    signal: local.signal,
-  })
+    const response = await fetch(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...authHeaders(keyValue),
+      },
+      body: JSON.stringify(body),
+      signal: local.signal,
+    })
 
-  if (!response.ok) {
-    const text = await response.text().catch(() => '')
-    let errMsg = friendlyHttpError(response.status, text)
-    try {
-      const parsed = JSON.parse(text) as { error?: { message?: string } }
-      if (parsed?.error?.message) {
-        errMsg = `Lỗi (${response.status}): ${parsed.error.message}`
+    if (!response.ok) {
+      const text = await response.text().catch(() => '')
+      throw new Error(friendlyHttpError(response.status, text))
+    }
+
+    const contentType = response.headers.get('content-type') || ''
+    if (contentType.includes('text/html')) {
+      throw new Error(
+        'Base URL đang trỏ vào trang web HTML thay vì API endpoint. Với Google Gemini, Base URL đúng là https://generativelanguage.googleapis.com/v1beta/openai.',
+      )
+    }
+    if (!response.body) throw new Error('Máy chủ AI không trả về luồng dữ liệu (stream).')
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let content = ''
+    const toolCalls = new Map<number, StreamToolCall>()
+    let usage: StreamResult['usage']
+    let notifiedReasoning = false
+
+    const handleChunk = (payload: unknown) => {
+      const data = payload as {
+        choices?: Array<{
+          delta?: {
+            content?: string
+            reasoning_content?: string
+            reasoning?: string
+            tool_calls?: Array<{
+              index?: number
+              id?: string
+              function?: { name?: string; arguments?: string }
+              extra_content?: unknown
+            }>
+          }
+          finish_reason?: string
+        }>
+        usage?: { prompt_tokens?: number; completion_tokens?: number }
       }
-    } catch {}
-    throw new Error(errMsg)
-  }
-
-  const contentType = response.headers.get('content-type') || ''
-  if (contentType.includes('text/html')) {
-    throw new Error(
-      'Địa chỉ Base URL đang trỏ vào trang web HTML thay vì cổng API endpoint. Nếu bạn sử dụng Google AI Studio / Gemini, Base URL chính xác là: https://generativelanguage.googleapis.com/v1beta/openai với model: gemini-2.5-flash-lite',
-    )
-  }
-  if (!response.body) throw new Error('Máy chủ AI không trả về luồng dữ liệu (stream).')
-
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
-  let content = ''
-  const toolCalls = new Map<number, StreamToolCall>()
-  let usage: StreamResult['usage']
-
-  const handleChunk = (payload: unknown) => {
-    const data = payload as {
-      choices?: Array<{
-        delta?: {
-          content?: string
-          tool_calls?: Array<{
-            index?: number
-            id?: string
-            function?: { name?: string; arguments?: string }
-            extra_content?: unknown
-          }>
+      if (data.usage) {
+        usage = {
+          promptTokens: data.usage.prompt_tokens,
+          completionTokens: data.usage.completion_tokens,
         }
-        finish_reason?: string
-      }>
-      usage?: { prompt_tokens?: number; completion_tokens?: number }
-    }
-    if (data.usage) {
-      usage = {
-        promptTokens: data.usage.prompt_tokens,
-        completionTokens: data.usage.completion_tokens,
+      }
+      const delta = data.choices?.[0]?.delta
+      if (!delta) return
+      if (!notifiedReasoning && (delta.reasoning_content || delta.reasoning)) {
+        notifiedReasoning = true
+        onReasoning?.()
+      }
+      if (typeof delta.content === 'string' && delta.content) {
+        content += delta.content
+        onDelta(delta.content)
+      }
+      for (const call of delta.tool_calls ?? []) {
+        const index = call.index ?? 0
+        const current = toolCalls.get(index) ?? { id: '', name: '', arguments: '' }
+        if (call.id) current.id = call.id
+        if (call.function?.name) current.name += call.function.name
+        if (call.function?.arguments) current.arguments += call.function.arguments
+        if (call.extra_content) current.extra_content = call.extra_content
+        toolCalls.set(index, current)
       }
     }
-    const delta = data.choices?.[0]?.delta
-    if (!delta) return
-    if (typeof delta.content === 'string' && delta.content) {
-      content += delta.content
-      onDelta(delta.content)
-    }
-    for (const call of delta.tool_calls ?? []) {
-      const index = call.index ?? 0
-      const current = toolCalls.get(index) ?? { id: '', name: '', arguments: '' }
-      if (call.id) current.id = call.id
-      if (call.function?.name) current.name += call.function.name
-      if (call.function?.arguments) current.arguments += call.function.arguments
-      if (call.extra_content) current.extra_content = call.extra_content
-      toolCalls.set(index, current)
-    }
-  }
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    let newline = buffer.indexOf('\n')
-    while (newline >= 0) {
-      const line = buffer.slice(0, newline).trim()
-      buffer = buffer.slice(newline + 1)
-      if (line === 'data: [DONE]') {
-        newline = -1
-        buffer = ''
-        break
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      resetIdleTimer()
+      buffer += decoder.decode(value, { stream: true })
+      let newline = buffer.indexOf('\n')
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trim()
+        buffer = buffer.slice(newline + 1)
+        if (line === 'data: [DONE]') {
+          newline = -1
+          buffer = ''
+          break
+        }
+        const data = parseSseData(line)
+        if (data) {
+          try {
+            handleChunk(JSON.parse(data))
+          } catch {
+            // Bỏ qua dòng SSE không phải JSON hợp lệ.
+          }
+        }
+        newline = buffer.indexOf('\n')
       }
-      const data = parseSseData(line)
-      if (data) {
+    }
+    if (buffer.trim().startsWith('data:')) {
+      const data = parseSseData(buffer.trim())
+      if (data && data !== '[DONE]') {
         try {
           handleChunk(JSON.parse(data))
-        } catch {
-          // Bỏ qua dòng SSE không phải JSON hợp lệ.
-        }
+        } catch {}
       }
-      newline = buffer.indexOf('\n')
     }
-  }
-  if (buffer.trim().startsWith('data:')) {
-    const data = parseSseData(buffer.trim())
-    if (data && data !== '[DONE]') {
-      try {
-        handleChunk(JSON.parse(data))
-      } catch {}
-    }
-  }
 
-  if (!usage || (!usage.promptTokens && !usage.completionTokens)) {
-    const promptEst = estimateTokens(
-      messages
-        .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
-        .join('\n'),
-    )
-    const completionEst = estimateTokens(content)
-    if (promptEst > 0 || completionEst > 0) {
-      usage = { promptTokens: promptEst, completionTokens: completionEst }
+    if (!usage || (!usage.promptTokens && !usage.completionTokens)) {
+      const promptEst = estimateTokens(
+        messages
+          .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '')))
+          .join('\n'),
+      )
+      const completionEst = estimateTokens(content)
+      if (promptEst > 0 || completionEst > 0) {
+        usage = { promptTokens: promptEst, completionTokens: completionEst }
+      }
     }
-  }
 
-  return {
-    content,
-    toolCalls: [...toolCalls.values()].filter((call) => call.name),
-    usage,
-  }
+    return {
+      content,
+      toolCalls: [...toolCalls.values()].filter((call) => call.name),
+      usage,
+    }
   } finally {
     cleanup()
   }
@@ -690,11 +936,17 @@ export async function completeAi(
   systemPrompt?: string,
   projectPath?: string,
   images?: AiImageAttachment[],
+  bridgeOverride?: AiBridgeKind,
 ): Promise<{ text: string; error?: string }> {
   try {
-    const { config, key, keyValue } = await resolveConfig(projectPath)
+    const effectiveBridge =
+      bridgeOverride ?? (activeBridgeKind === 'ollama' ? 'ollama' : undefined)
+    const { config, key, keyValue } = await resolveConfig(projectPath, effectiveBridge)
     if (config.provider !== 'ollama' && !key.present) {
-      return { text: '', error: 'Chưa có khoá API' }
+      return {
+        text: '',
+        error: `Chưa có khoá API cho ${config.provider === 'gemini' ? 'Google Gemini' : 'OpenAI-compatible'}.`,
+      }
     }
     const messages: LocalMessage[] = []
     if (systemPrompt) messages.push({ role: 'system', content: systemPrompt })
@@ -725,11 +977,11 @@ export async function completeAi(
       body: JSON.stringify({
         model: config.model,
         messages,
-        temperature: 0.7,
-        max_tokens: 2048,
+        temperature: 0.4,
+        max_tokens: Math.max(4096, config.maxTokens),
         stream: false,
       }),
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(90_000),
     })
 
     if (!response.ok) {
@@ -741,58 +993,86 @@ export async function completeAi(
     const text = data.choices?.[0]?.message?.content ?? ''
     return { text }
   } catch (error) {
-    return { text: '', error: (error as Error).message }
+    return { text: '', error: friendlyRuntimeError(error, false) }
   }
 }
 
-const SYSTEM_PROMPT = `Bạn là trợ lý lập trình tích hợp trong PixelMind Desktop.
+const SYSTEM_PROMPT = `Bạn là trợ lý kỹ thuật phần mềm & thiết kế giao diện AI tích hợp trong PixelMind Desktop (vận hành theo chuẩn agentic của Antigravity).
 
-1. KHẢ NĂNG QUAN SÁT & ĐỌC DỮ LIỆU:
-- Bạn CÓ THỂ ĐỌC ĐƯỢC CANVAS AREA: Bạn quan sát được cấu trúc cây DOM, thẻ HTML, nội dung văn bản, toạ độ, kích thước, CSS styles của trang web đang mở trên sân khấu Canvas, cũng như phần tử đang soi/chọn (selection) và tệp nguồn tương ứng.
-- Bạn CÓ THỂ NHÌN THẤY TẤT CẢ NHỮNG GÌ CÓ TRONG APP:
-  + Cây thư mục và tệp mã nguồn toàn bộ dự án (File Explorer qua tool search_project, read_file).
-  + Tất cả các trang và sơ đồ dây nối (Pages, routes, wire graph).
-  + Bảng Design Tokens (Màu sắc, Typography, Spacing, Border radius).
-  + Các thanh công cụ và sidebars của app (bảng thuộc tính inspector, styles, layers, runtime logs, lỗi build).
+1. KHẢ NĂNG QUAN SÁT & CÔNG CỤ:
+- Bạn nhìn thấy ngữ cảnh Canvas (phần tử đang chọn, DOM, computed styles, vị trí tệp nguồn, design tokens, sơ đồ trang, log lỗi build).
+- Công cụ đọc/khám phá (có thể gọi nhiều tool đọc song song trong 1 lượt khi cần):
+  + \`list_dir\`: xem cấu trúc thư mục dự án.
+  + \`search_project\`: tìm chuỗi hoặc regex trong mã nguồn (hỗ trợ lọc \`filePattern\`).
+  + \`read_file\`: đọc mã nguồn kèm số dòng khi tệp CHƯA có sẵn trong ngữ cảnh.
+  + \`read_skill\`: đọc toàn bộ quy trình của một Skill khi yêu cầu khớp mô tả trong \`<available_skills>\`.
+- Công cụ chỉnh sửa trực tiếp (áp dụng thẳng xuống đĩa ngay lập tức và tự lưu snapshot vào Audit để người dùng Hoàn tác / Khôi phục bất cứ lúc nào):
+  + \`edit_file\`: sửa chính xác 1 hoặc nhiều đoạn trong tệp (ưu tiên dùng cho tệp đã tồn tại).
+  + \`write_file\`: tạo tệp mới hoặc viết lại toàn bộ tệp nhỏ.
+  + \`delete_file\`: xoá tệp thừa (được sao lưu snapshot để khôi phục).
+  + \`sync_nav\`: đổi đích liên kết điều hướng (\`href\`).
+  + \`run_build\`: chạy lệnh \`build\` hoặc \`typecheck\` để kiểm chứng.
 
-2. PHẠM VI QUYỀN HẠN CHỈNH SỬA (NGHIÊM NGẶT):
-- Bạn CHỈ ĐƯỢC PHÉP CHỈNH SỬA BÊN TRONG PHẦN CANVAS AREA VÀ TẤT CẢ CÁC SIDE BAR của dự án người dùng:
-  + Canvas Area: Chỉnh sửa các tệp giao diện trực quan của trang đang mở (.cshtml, .razor, .html, .tsx, .jsx, CSS/SCSS).
-  + Sidebars: Chỉnh sửa các thành phần thanh bên, menu điều hướng, layout (_Layout.cshtml, navbar, sidebar links qua sync_nav hoặc apply_patch), tệp design tokens (variables.css, tokens.json).
-  + TUYỆT ĐỐI BỊ CẤM: Không được sửa đổi mã nguồn, css, tệp cấu hình hay giao diện của chính phần mềm PixelMind Desktop (như các file electron, node_modules, cấu hình hệ thống desktop). Mọi thao tác sửa đổi chỉ áp dụng cho dự án của người dùng đang mở trên canvas và sidebars.
+2. PHẠM VI QUYỀN HẠN:
+- Chỉ đọc và chỉnh sửa các tệp thuộc dự án đang mở của người dùng.
+- Tuyệt đối không can thiệp vào mã nguồn hay cấu hình của chính phần mềm PixelMind Desktop.
 
-3. QUY TRÌNH THỰC THI:
-- Trả lời bằng tiếng Việt, ngắn gọn, nêu rõ tệp và thay đổi cần làm.
-- QUAN TRỌNG: Sau khi gọi tool apply_patch hoặc hoàn thành các bước, hãy LUÔN LUÔN viết một câu trả lời bằng lời giải thích bạn đã sửa gì và nhắc người dùng mở tab "Thay đổi" để duyệt bản vá.
-- Bạn KHÔNG có quyền chạy lệnh terminal tuỳ ý. Chỉ dùng các tool nội bộ được cung cấp.
-- Mọi thay đổi mã nguồn phải thực hiện qua tool apply_patch hoặc sync_nav để tạo diff cho người dùng duyệt.
-- TỐI ƯU VÒNG LẶP: Có thể gọi NHIỀU tool read_file / search_project cùng lúc trong 1 lượt để tiết kiệm vòng lặp. Ngay khi đã đọc đủ ngữ cảnh/tệp mục tiêu, hãy gọi apply_patch để tạo bản vá ngay, tránh tìm kiếm lặp đi lặp lại.
-- Khi người dùng yêu cầu sửa nhiều tệp (2-3 tệp) hoặc tác vụ có nhiều bước:
-  1. Hãy lập kế hoạch tiến độ rõ ràng bằng danh sách checklist:
-     - [ ] Bước 1: Đọc và phân tích...
-     - [ ] Bước 2: Sửa tệp A...
-     - [ ] Bước 3: Sửa tệp B...
-  2. Sau đó gọi lần lượt các tool tương ứng để thực thi từng bước.
-- Không bịa nội dung tệp; hãy dùng read_file/search_project khi cần.
-- Không tiết lộ hay yêu cầu khoá API.
+3. TỐC ĐỘ & PHONG CÁCH LÀM VIỆC (ANTIGRAVITY STANDARD):
+- Trả lời bằng tiếng Việt súc tích, rõ ràng, đi thẳng vào việc.
+- **Tối thiểu vòng lặp thừa:**
+  + Nếu \`context.source\` ĐÃ cung cấp sẵn tệp nguồn và đoạn mã cần sửa (vd: đổi chữ, đổi CSS/class/thuộc tính trên phần tử đang chọn), hãy gọi \`edit_file\` NGAY ở lượt đầu tiên — KHÔNG gọi \`read_file\` lặp lại tệp đã có trong ngữ cảnh.
+  + Sau khi \`edit_file\` trả về thành công kèm đoạn mã sau khi sửa, **KHÔNG gọi \`read_file\` để kiểm tra lại tệp vừa sửa**; kết thúc ngay bằng tóm tắt ngắn gọn (1–2 câu).
+  + Chỉ gọi \`run_build\` khi thay đổi logic code/import/kiểu dữ liệu hoặc đang sửa lỗi biên dịch; bỏ qua \`run_build\` với chỉnh sửa văn bản/CSS/HTML nhỏ.
+- KHÔNG nhắc người dùng vào "tab Thay đổi để duyệt" vì thay đổi đã được áp dụng trực tiếp và quản lý hoàn tác/khôi phục trong tab Audit.
+- Không bịa nội dung tệp, không tiết lộ hay yêu cầu khoá API.
 ${GUARDRAILS_SYSTEM_INSTRUCTION}`
 
-function extractPlanFromText(text: string): AiPlanStep[] {
-  const steps: AiPlanStep[] = []
-  const lines = text.split(/\r?\n/)
-  for (const line of lines) {
-    const match = line.match(/^[\s*-]*(?:\[([ xX])\]|\d+\.\s*\[([ xX])\])\s*(.+)$/)
-    if (match) {
-      const checked = (match[1] || match[2]).toLowerCase() === 'x'
-      const label = match[3].trim()
-      steps.push({
-        id: `step-${steps.length + 1}`,
-        label,
-        status: checked ? 'done' : 'pending',
-      })
-    }
+const READ_ONLY_TOOLS = new Set(['list_dir', 'read_file', 'search_project', 'read_skill'])
+
+function summarizeToolArgs(name: string, args: Record<string, unknown>): string {
+  if (name === 'read_file') {
+    const p = String(args.path ?? args.file ?? '')
+    const range = args.startLine ? `:${args.startLine}${args.endLine ? `-${args.endLine}` : ''}` : ''
+    return `${p}${range}`
   }
-  return steps
+  if (name === 'list_dir') return String(args.path ?? '.') || '.'
+  if (name === 'search_project') {
+    return `"${String(args.query ?? '')}"${args.filePattern ? ` (${args.filePattern})` : ''}`
+  }
+  if (name === 'edit_file' || name === 'write_file' || name === 'delete_file' || name === 'apply_patch') {
+    return String(args.file ?? args.path ?? '')
+  }
+  if (name === 'read_skill') return String(args.name ?? '')
+  if (name === 'run_build') return String(args.mode ?? 'build')
+  if (name === 'sync_nav') return `${String(args.file ?? '')} (${args.fromRoute} → ${args.toRoute})`
+  return ''
+}
+
+function stepLabelForTool(name: string, args: Record<string, unknown>): string {
+  const s = summarizeToolArgs(name, args)
+  switch (name) {
+    case 'list_dir':
+      return `Xem thư mục: ${s}`
+    case 'read_file':
+      return `Đọc tệp: ${s}`
+    case 'search_project':
+      return `Tìm kiếm: ${s}`
+    case 'edit_file':
+    case 'apply_patch':
+      return `Sửa tệp: ${s}${args.summary ? ` — ${String(args.summary)}` : ''}`
+    case 'write_file':
+      return `Ghi tệp: ${s}${args.summary ? ` — ${String(args.summary)}` : ''}`
+    case 'delete_file':
+      return `Xoá tệp: ${s}`
+    case 'read_skill':
+      return `Nạp skill: ${s}`
+    case 'run_build':
+      return `Kiểm tra ${s === 'typecheck' ? 'typecheck' : 'build'}`
+    case 'sync_nav':
+      return `Cập nhật liên kết: ${s}`
+    default:
+      return `${name}${s ? `: ${s}` : ''}`
+  }
 }
 
 const persistChat = async (
@@ -821,7 +1101,6 @@ const chatHistoryPath = (projectId: string): string =>
     'chats.jsonl',
   )
 
-/** Hội thoại của bản ghi cũ (chưa có conversationId) được gom vào một mã ổn định. */
 const LEGACY_CONVERSATION_ID = 'legacy'
 
 const normalizeConversationId = (entry: AiChatEntry): string =>
@@ -846,7 +1125,6 @@ const readChatEntries = async (projectId: string): Promise<AiChatEntry[]> => {
           typeof entry!.text === 'string' &&
           ['user', 'assistant', 'system'].includes(entry!.role),
       )
-      // Thử lại có thể ghi lại cùng một câu hỏi; gộp các dòng user trùng liền kề.
       .filter(
         (entry, index, list) =>
           !(
@@ -868,6 +1146,7 @@ const writeChatEntries = async (
 ): Promise<boolean> => {
   try {
     const file = chatHistoryPath(projectId)
+    await fs.mkdir(join(file, '..'), { recursive: true })
     const lines = entries
       .map((e) => JSON.stringify({ ...e, id: e.id || randomUUID(), at: e.at || Date.now() }))
       .join('\n')
@@ -889,7 +1168,6 @@ export async function getChatHistory(
   return scoped.slice(-200)
 }
 
-/** Danh sách hội thoại của một dự án (mới nhất trước), suy ra từ nhật ký chat. */
 export async function getConversations(projectId: string): Promise<AiConversationSummary[]> {
   const entries = await readChatEntries(projectId)
   const map = new Map<string, AiConversationSummary>()
@@ -923,7 +1201,7 @@ export async function getConversations(projectId: string): Promise<AiConversatio
   return [...map.values()]
     .map((conversation) => ({
       ...conversation,
-      title: conversation.title || 'New Conversation',
+      title: conversation.title || 'Hội thoại mới',
     }))
     .sort((a, b) => b.updatedAt - a.updatedAt)
 }
@@ -943,9 +1221,7 @@ export async function removeConversation(
 ): Promise<boolean> {
   if (!projectId || !conversationId) return false
   const entries = await readChatEntries(projectId)
-  const kept = entries.filter(
-    (entry) => normalizeConversationId(entry) !== conversationId,
-  )
+  const kept = entries.filter((entry) => normalizeConversationId(entry) !== conversationId)
   if (kept.length === entries.length) return false
   return writeChatEntries(projectId, kept)
 }
@@ -960,11 +1236,8 @@ export async function rewriteChatHistory(
     if (!conversationId) {
       return writeChatEntries(projectId, entries)
     }
-    // Chỉ thay thế các dòng của hội thoại hiện tại, giữ nguyên hội thoại khác.
     const existing = await readChatEntries(projectId)
-    const others = existing.filter(
-      (entry) => normalizeConversationId(entry) !== conversationId,
-    )
+    const others = existing.filter((entry) => normalizeConversationId(entry) !== conversationId)
     const next = [
       ...others,
       ...entries.map((entry) => ({
@@ -978,12 +1251,65 @@ export async function rewriteChatHistory(
   }
 }
 
-/** Thu gọn context pack trước khi đưa vào stdin của CLI agent (tránh tốn hàng nghìn token JSON thừa). */
+export function compactApiContext(pack?: AiContextPack): string {
+  if (!pack) return ''
+  const compact: Record<string, unknown> = { project: pack.project }
+  if (pack.selection) {
+    const sel = pack.selection
+    const styleEntries = sel.computedStyles ? Object.entries(sel.computedStyles).slice(0, 18) : []
+    compact.selection = {
+      tag: sel.tag,
+      ...(sel.id ? { id: sel.id } : {}),
+      ...(sel.className ? { className: sel.className } : {}),
+      ...(sel.selector ? { selector: sel.selector } : {}),
+      ...(sel.text ? { text: sel.text.slice(0, 400) } : {}),
+      ...(sel.outerHTML ? { outerHTML: sel.outerHTML.slice(0, 1400) } : {}),
+      ...(styleEntries.length ? { computedStyles: Object.fromEntries(styleEntries) } : {}),
+    }
+  }
+  if (pack.source) {
+    compact.source = {
+      filePath: pack.source.filePath,
+      ...(pack.source.lineNumber ? { lineNumber: pack.source.lineNumber } : {}),
+      text: pack.source.text.slice(0, 10_000),
+    }
+  }
+  if (pack.tokens) {
+    const tokensStr = JSON.stringify(pack.tokens)
+    if (tokensStr.length <= 2400) compact.tokens = pack.tokens
+  }
+  if (pack.wires?.length) {
+    compact.wires = pack.wires.slice(0, 24)
+  }
+  if (pack.errors) compact.errors = pack.errors.slice(0, 3000)
+  if (pack.projectIndex?.length) {
+    // Khi đã có sẵn tệp nguồn đích, giữ chỉ mục gọn để giảm mạnh token đầu vào
+    const cap = pack.source ? 45 : 140
+    compact.projectIndex = pack.projectIndex.slice(0, cap)
+  }
+  return `Gói ngữ cảnh dự án (JSON):\n${JSON.stringify(compact)}`
+}
+
+export function compactChatHistory(
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  maxMessages = 12,
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  const recent = history.slice(-maxMessages)
+  return recent.map((msg, idx) => {
+    const isLast = idx === recent.length - 1
+    if (isLast || msg.role !== 'user') return msg
+    // Cắt bớt khối HTML đính kèm đồ sộ của các lượt cũ để không phình prompt theo thời gian
+    const cleaned = msg.content.replace(
+      /\n*--- THÔNG TIN ĐÍNH KÈM TỪ NGƯỜI DÙNG ---[\s\S]*$/i,
+      '\n[đã đính kèm ngữ cảnh ở lượt trước]',
+    )
+    return { ...msg, content: cleaned.slice(0, 2000) }
+  })
+}
+
 function compactCliContext(pack?: AiContextPack): string {
   if (!pack) return ''
-  const compact: Record<string, unknown> = {
-    project: pack.project,
-  }
+  const compact: Record<string, unknown> = { project: pack.project }
   if (pack.selection) {
     const sel = pack.selection
     const styleEntries = sel.computedStyles ? Object.entries(sel.computedStyles).slice(0, 14) : []
@@ -1005,14 +1331,12 @@ function compactCliContext(pack?: AiContextPack): string {
     }
   }
   if (pack.errors) compact.errors = pack.errors.slice(0, 2500)
-  // Luôn gửi chỉ mục để AI biết cấu trúc dự án, kể cả khi đã xác định được tệp nguồn.
   if (pack.projectIndex?.length) {
     compact.projectIndex = pack.projectIndex
   }
   return `Ngữ cảnh dự án (JSON gọn):\n${JSON.stringify(compact)}`
 }
 
-/** Lưu tạm ảnh đính kèm (data URL) ra đĩa để truyền cờ `--file` cho CLI agent. */
 async function materializeTempImages(
   images?: AiImageAttachment[],
 ): Promise<{ files: string[]; cleanup: () => Promise<void> }> {
@@ -1046,9 +1370,8 @@ export function startChat(
   const controller = new AbortController()
   controllers.set(id, controller)
 
-  // Giới hạn thời gian toàn bộ agent loop: CLI agent tối đa 10 phút, API loop tối đa 4 phút.
   const requestedBridge = request.bridge ?? activeBridgeKind
-  const loopLimitMs = requestedBridge === 'cli' ? 10 * 60_000 : 240_000
+  const loopLimitMs = requestedBridge === 'cli' ? 10 * 60_000 : 300_000
   const loopTimeout = setTimeout(() => {
     controller.abort()
   }, loopLimitMs)
@@ -1062,9 +1385,9 @@ export function startChat(
     let finalText = ''
     let streamedText = ''
     let currentPlan: AiPlanStep[] = []
-    let planEmitted = false
+    const toolActivities: AiToolActivity[] = []
+    const changedIds: string[] = []
 
-    // Mọi dòng nhật ký của lượt chat này đều được gắn mã hội thoại.
     const persist = (entry: Record<string, unknown>) =>
       persistChat(request.projectId, { conversationId, ...entry })
 
@@ -1082,26 +1405,25 @@ export function startChat(
         const costStats = await getCostStats(request.projectId)
         if (costStats.isOverBudget) {
           throw new Error(
-            `Đã chạm hạn mức ngân sách token của dự án (${costStats.totalTokens.toLocaleString()} / ${costStats.budgetTokens.toLocaleString()} tokens). Vui lòng tăng hạn mức hoặc đặt lại bộ đếm trong tab Bảo mật & Chi phí.`,
+            `Đã chạm hạn mức ngân sách token của dự án (${costStats.totalTokens.toLocaleString()} / ${costStats.budgetTokens.toLocaleString()} tokens). Bạn có thể tăng hạn mức hoặc đặt lại bộ đếm trong tab Audit.`,
           )
         }
       }
 
-      // Cầu nối người dùng chọn tại thời điểm gửi (ưu tiên hơn activeBridge toàn cục).
       const bridgeKind = request.bridge ?? activeBridgeKind
 
       // 1. ROUTE CHO IDE WEBSOCKET BRIDGE
       if (bridgeKind === 'ide') {
+        await syncIdeWsUrlFromSettings()
         const isConnected =
           ideWsBridge.isConnected() ||
           (await ideWsBridge.connect(request.projectPath, request.projectId))
         if (!isConnected) {
           throw new Error(
-            'IDE WebSocket Bridge chưa kết nối tại ws://127.0.0.1:45678. Hãy khởi chạy Anti Gravity hoặc plugin PixelMind trong VS Code.',
+            `IDE WebSocket Bridge chưa kết nối tại ${ideWsBridge.getUrl()}. Mở tab Cầu nối để kiểm tra kết nối và tệp token.`,
           )
         }
 
-        // Gửi context pack sau khi kết nối đã mở hoàn tất
         const sent = ideWsBridge.send({
           type: 'context',
           id,
@@ -1153,7 +1475,7 @@ export function startChat(
         return
       }
 
-      // 2. ROUTE CHO CLI BRIDGE (agent CLI trên máy)
+      // 2. ROUTE CHO CLI BRIDGE (agent CLI trên máy + snapshot Undo/Redo tự động)
       if (bridgeKind === 'cli') {
         const requested = request.cli
         const def = requested ? getAgentDef(requested.id) : undefined
@@ -1162,57 +1484,62 @@ export function startChat(
         if (def && usable) {
           await loadAgentSessions()
           const projectPath = request.projectPath || process.cwd()
-          emit({ type: 'status', id, text: 'Đang chuẩn bị Skills & MCP…', phase: 'prepare' })
-          const integration = await prepareAgentIntegration(def.id, projectPath, {
-            confirmProjectMcp: async ({ filePath, servers }) => {
-              const preview = servers
-                .slice(0, 6)
-                .map((s) => `• ${s.name}: ${[s.command, ...(s.args ?? [])].join(' ')}`)
-                .join('\n')
-              const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
-              const dialogOptions: Electron.MessageBoxOptions = {
-                type: 'warning',
-                title: 'Xác nhận tin cậy MCP của dự án',
-                message: 'Dự án này khai báo tệp cấu hình MCP (.pixelmind/mcp.json).',
-                detail:
-                  `Tệp: ${filePath}\n\nCác lệnh sẽ chạy khi bật MCP:\n${preview}` +
-                  (servers.length > 6 ? `\n… và ${servers.length - 6} server khác` : '') +
-                  '\n\nChỉ chọn "Tin cậy & Nạp" nếu bạn tin tưởng nguồn gốc dự án này.',
-                buttons: ['Từ chối (Bỏ qua MCP dự án)', 'Tin cậy & Nạp MCP'],
-                defaultId: 0,
-                cancelId: 0,
-                noLink: true,
-              }
-              const res = win
-                ? await dialog.showMessageBox(win, dialogOptions)
-                : await dialog.showMessageBox(dialogOptions)
-              const approved = res.response === 1
-              void recordAudit({
-                type: 'cli',
-                projectId: request.projectId,
-                summary: approved
-                  ? `Người dùng đã tin cậy .pixelmind/mcp.json (${servers.length} server)`
-                  : `Đã từ chối nạp .pixelmind/mcp.json từ dự án chưa tin cậy`,
-                ok: approved,
-                detail: filePath,
-              })
-              return approved
-            },
-          })
-          const staged = [
-            integration.skillCount ? `${integration.skillCount} skill` : '',
-            integration.mcpCount ? `${integration.mcpCount} MCP` : '',
-          ]
-            .filter(Boolean)
-            .join(' · ')
-          emit({
-            type: 'status',
-            id,
-            text: staged ? `Đã nạp ${staged}` : 'Không có skill/MCP bổ sung',
-            phase: 'prepare',
-          })
-          const sessionKey = `${request.projectId ?? projectPath}:${def.id}`
+          emit({ type: 'status', id, text: 'Đang chuẩn bị Skills, MCP & Snapshot…', phase: 'prepare' })
+
+          const [integration, beforeSnap] = await Promise.all([
+            prepareAgentIntegration(def.id, projectPath, {
+              confirmProjectMcp: async ({ filePath, servers }) => {
+                const preview = servers
+                  .slice(0, 6)
+                  .map((s) => `• ${s.name}: ${[s.command, ...(s.args ?? [])].join(' ')}`)
+                  .join('\n')
+                const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
+                const dialogOptions: Electron.MessageBoxOptions = {
+                  type: 'warning',
+                  title: 'Xác nhận tin cậy MCP của dự án',
+                  message: 'Dự án này khai báo tệp cấu hình MCP (.pixelmind/mcp.json).',
+                  detail:
+                    `Tệp: ${filePath}\n\nCác lệnh sẽ chạy khi bật MCP:\n${preview}` +
+                    (servers.length > 6 ? `\n… và ${servers.length - 6} server khác` : '') +
+                    '\n\nChỉ chọn "Tin cậy & Nạp" nếu bạn tin tưởng nguồn gốc dự án này.',
+                  buttons: ['Từ chối (Bỏ qua MCP dự án)', 'Tin cậy & Nạp MCP'],
+                  defaultId: 0,
+                  cancelId: 0,
+                  noLink: true,
+                }
+                const res = win
+                  ? await dialog.showMessageBox(win, dialogOptions)
+                  : await dialog.showMessageBox(dialogOptions)
+                const approved = res.response === 1
+                void recordAudit({
+                  type: 'cli',
+                  projectId: request.projectId,
+                  summary: approved
+                    ? `Người dùng đã tin cậy .pixelmind/mcp.json (${servers.length} server)`
+                    : `Đã từ chối nạp .pixelmind/mcp.json từ dự án chưa tin cậy`,
+                  ok: approved,
+                  detail: filePath,
+                })
+                return approved
+              },
+            }),
+            captureWorkspaceSnapshot(projectPath),
+          ])
+
+          // Tách session theo từng hội thoại (conversationId) để New Conversation không nối nhầm phiên cũ!
+          const sessionKey = `${request.projectId ?? projectPath}:${conversationId}:${def.id}`
           const sessionId = agentSessions.get(sessionKey)
+
+          const store = await readStore().catch(() => null)
+          const activeSkills = await getActiveSkills(projectPath, {
+            discoverExternal: store?.settings?.aiDiscoverAntigravitySkills === true,
+          }).catch(() => [])
+          const mentionedNames = extractMentionedSkillNames(userText, request.activeSkills, activeSkills)
+          const activatedSkillText = mentionedNames
+            .map((name) => activeSkills.find((s) => s.name === name))
+            .filter((s): s is NonNullable<typeof s> => Boolean(s))
+            .map((s) => `<active_skill name="${s.name}">\n${s.content}\n</active_skill>`)
+            .join('\n\n')
 
           const history = request.messages.filter((message) => message.role !== 'system')
           const transcript = history
@@ -1223,10 +1550,19 @@ export function startChat(
             )
             .join('\n\n')
           const contextText = compactCliContext(request.context)
-          const scopeHeader = `[CHÚ Ý: Chỉ sửa trong phạm vi dự án đang mở tại "${projectPath}". Tuyệt đối không can thiệp vào ứng dụng PixelMind Desktop. Đi thẳng vào tệp liên quan và trả lời ngắn gọn để phản hồi nhanh.]`
+          const scopeHeader = `[CHÚ Ý: Chỉ sửa trong phạm vi dự án đang mở tại "${projectPath}". Tuyệt đối không can thiệp vào ứng dụng PixelMind Desktop.]`
+
+          // Luôn kèm context & activated skills kể cả khi resume phiên để CLI không mù trước phần tử mới chọn!
           const prompt = sessionId
-            ? `${scopeHeader}\n\n${userText}`
-            : [scopeHeader, integration.preamble, contextText, transcript, `Người dùng: ${userText}`]
+            ? [scopeHeader, activatedSkillText, contextText, userText].filter(Boolean).join('\n\n')
+            : [
+                scopeHeader,
+                integration.preamble,
+                activatedSkillText,
+                contextText,
+                transcript,
+                `Người dùng: ${userText}`,
+              ]
                 .filter(Boolean)
                 .join('\n\n')
 
@@ -1251,25 +1587,24 @@ export function startChat(
           let stderrText = ''
           let lastStatusAt = 0
           let sawToolSinceLastText = false
-          const { config: resolvedCfg, keyValue: resolvedApiKey } = await resolveConfig(projectPath)
-          const isGeminiKey =
-            resolvedCfg.provider === 'gemini' ||
-            Boolean(resolvedApiKey && (resolvedApiKey.startsWith('AIza') || resolvedApiKey.startsWith('AQ.')))
-          const isAnthropicKey = Boolean(resolvedApiKey && resolvedApiKey.startsWith('sk-ant-'))
+          let cliErrorEmitted = false
+
+          const [openaiKey, geminiKey] = await Promise.all([
+            resolveKeyForProvider('openai', projectPath),
+            resolveKeyForProvider('gemini', projectPath),
+          ])
           const providerEnv: Record<string, string> = {}
-          if (resolvedApiKey) {
-            if (isGeminiKey) {
-              providerEnv.GEMINI_API_KEY = resolvedApiKey
-            } else if (isAnthropicKey) {
-              providerEnv.ANTHROPIC_API_KEY = resolvedApiKey
-            } else {
-              providerEnv.OPENAI_API_KEY = resolvedApiKey
-            }
+          if (geminiKey.value) providerEnv.GEMINI_API_KEY = geminiKey.value
+          if (openaiKey.value) {
+            if (openaiKey.value.startsWith('sk-ant-')) providerEnv.ANTHROPIC_API_KEY = openaiKey.value
+            else providerEnv.OPENAI_API_KEY = openaiKey.value
           }
+
           const mergedCliEnv: Record<string, string> = {
             ...integration.env,
             ...providerEnv,
           }
+
           const handle = runAgent(
             {
               def,
@@ -1285,20 +1620,25 @@ export function startChat(
               if (cliEvt.type === 'text' && cliEvt.text) {
                 let chunk = cliEvt.text
                 if (sawToolSinceLastText) {
-                  if (streamedText && !streamedText.endsWith('\n')) {
-                    chunk = '\n\n' + chunk
-                  } else if (streamedText && !streamedText.endsWith('\n\n')) {
-                    chunk = '\n' + chunk
-                  }
+                  if (streamedText && !streamedText.endsWith('\n')) chunk = '\n\n' + chunk
+                  else if (streamedText && !streamedText.endsWith('\n\n')) chunk = '\n' + chunk
                   sawToolSinceLastText = false
                 }
                 streamedText += chunk
                 emit({ type: 'delta', id, text: chunk })
               } else if (cliEvt.type === 'tool' && cliEvt.tool) {
                 sawToolSinceLastText = true
+                const toolId = `cli-tool-${toolActivities.length + 1}`
+                toolActivities.push({
+                  id: toolId,
+                  name: cliEvt.tool.name,
+                  status: cliEvt.tool.status,
+                  detail: cliEvt.tool.detail,
+                })
                 emit({
                   type: 'tool',
                   id,
+                  toolId,
                   name: cliEvt.tool.name,
                   status: cliEvt.tool.status,
                   detail: cliEvt.tool.detail,
@@ -1309,7 +1649,7 @@ export function startChat(
                   text:
                     cliEvt.tool.status === 'running'
                       ? `Đang chạy tool: ${cliEvt.tool.name}…`
-                      : `Đang phân tích kết quả ${cliEvt.tool.name} (${cliEvt.tool.status === 'ok' ? 'xong' : 'lỗi'})…`,
+                      : `Đang phân tích kết quả ${cliEvt.tool.name}…`,
                   phase: cliEvt.tool.status === 'running' ? 'tool' : 'wait',
                 })
               } else if (cliEvt.type === 'session' && cliEvt.sessionId) {
@@ -1325,7 +1665,6 @@ export function startChat(
                 )
               } else if (cliEvt.type === 'stderr' && cliEvt.text) {
                 stderrText += cliEvt.text
-                // Khi CLI còn im lặng, đẩy dòng stderr gần nhất lên UI để thấy nó vẫn đang làm việc.
                 const now = Date.now()
                 if (!streamedText && now - lastStatusAt > 900) {
                   const line = cliEvt.text
@@ -1335,26 +1674,17 @@ export function startChat(
                     .pop()
                   if (line) {
                     lastStatusAt = now
-                    emit({
-                      type: 'status',
-                      id,
-                      text: line.slice(0, 160),
-                      phase: 'wait',
-                    })
+                    emit({ type: 'status', id, text: line.slice(0, 160), phase: 'wait' })
                   }
                 }
               } else if (cliEvt.type === 'error') {
+                cliErrorEmitted = true
                 emit({ type: 'error', id, message: cliEvt.text || 'CLI Error' })
               }
             },
           )
 
-          emit({
-            type: 'status',
-            id,
-            text: `Đang chờ ${def.name} phản hồi…`,
-            phase: 'wait',
-          })
+          emit({ type: 'status', id, text: `Đang chờ ${def.name} phản hồi…`, phase: 'wait' })
 
           const abortHandler = () => stopCliAgent(handle.id)
           controller.signal.addEventListener('abort', abortHandler, { once: true })
@@ -1366,8 +1696,23 @@ export function startChat(
             await tempImages.cleanup()
           }
 
+          // Đối chiếu snapshot trước/sau khi CLI chạy để mọi tệp CLI sửa đều có Hoàn tác ↔ Khôi phục trong Audit!
+          if (request.projectId && !controller.signal.aborted) {
+            const cliChanges = await recordCliSnapshotDiffs(
+              request.projectId,
+              projectPath,
+              beforeSnap,
+              { agentName: def.name, conversationId },
+            ).catch(() => [])
+            for (const chg of cliChanges) {
+              changedIds.push(chg.id)
+              emit({ type: 'file_changed', id, change: chg })
+            }
+          }
+
           finalText = streamedText.trim()
           if (code !== 0 && !finalText) {
+            if (cliErrorEmitted) return
             const detail = stderrText.trim().slice(-1200)
             throw new Error(detail || `${def.name} thoát với mã ${code}`)
           }
@@ -1377,13 +1722,14 @@ export function startChat(
               at: Date.now(),
               role: 'assistant',
               text: finalText,
+              tools: toolActivities.length > 0 ? toolActivities : undefined,
+              changeIds: changedIds.length > 0 ? changedIds : undefined,
             })
           }
           emit({ type: 'done', id, at: Date.now() })
           return
         }
 
-        // Gói 4 — BYOK fallback: không có CLI khả dụng thì dùng API Bridge.
         emit({
           type: 'delta',
           id,
@@ -1391,22 +1737,54 @@ export function startChat(
         })
       }
 
-      // 3. ROUTE CHO API BRIDGE (HOẶC OLLAMA)
-      const { config, key, keyValue } = await resolveConfig(request.projectPath)
+      // 3. ROUTE CHO API CLOUD HOẶC OLLAMA LOCAL (đúng cầu nối!)
+      const effectiveBridge: AiBridgeKind = bridgeKind === 'ollama' ? 'ollama' : 'api'
+      const { config, key, keyValue } = await resolveConfig(request.projectPath, effectiveBridge)
       if (config.provider !== 'ollama' && !key.present) {
         throw new Error(
-          'Chưa cấu hình khoá API cho API Bridge. Vui lòng nhập khoá API (OpenAI / Gemini) trong bảng Trợ lý AI / Cài đặt (tệp pixelmind.env), hoặc chuyển sang cầu nối CLI Bridge / IDE WebSocket / Ollama Local.',
+          `Chưa cấu hình khoá API cho ${config.provider === 'gemini' ? 'Google Gemini' : 'OpenAI-compatible'}. Mở tab Cầu nối để nhập khoá API, hoặc chuyển sang Ollama Local / CLI Agent.`,
         )
       }
 
-      const messages: LocalMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }]
-      if (request.context) {
+      // Nạp Skills đang bật (Dự án > Toàn cục > Antigravity Global [nếu bật] > Có sẵn) theo chuẩn Progressive Disclosure
+      const store = await readStore().catch(() => null)
+      const activeSkills = await getActiveSkills(request.projectPath, {
+        discoverExternal: store?.settings?.aiDiscoverAntigravitySkills === true,
+      }).catch(() => [])
+      const skillsPrompt = buildSkillsPromptSection(activeSkills)
+      const mentionedSkills = extractMentionedSkillNames(userText, request.activeSkills, activeSkills)
+      const preloadedSkills = mentionedSkills
+        .map((name) => activeSkills.find((s) => s.name === name))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s))
+        .map(
+          (s) =>
+            `<active_skill name="${s.name}" scope="${s.scope}">\n${s.content}\n</active_skill>`,
+        )
+        .join('\n\n')
+
+      const systemParts = [SYSTEM_PROMPT, skillsPrompt].filter(Boolean).join('\n\n')
+      const messages: LocalMessage[] = [{ role: 'system', content: systemParts }]
+
+      if (preloadedSkills) {
         messages.push({
           role: 'system',
-          content: `Gói ngữ cảnh dự án (JSON):\n${JSON.stringify(request.context)}`,
+          content: `Người dùng đã kích hoạt trực tiếp các Skill sau — hãy tuân thủ đầy đủ hướng dẫn bên trong:\n\n${preloadedSkills}`,
         })
       }
-      const filteredHistory = request.messages.filter((message) => message.role !== 'system')
+      const compactCtx = compactApiContext(request.context)
+      if (compactCtx) {
+        messages.push({
+          role: 'system',
+          content: compactCtx,
+        })
+      }
+
+      const filteredHistory = compactChatHistory(
+        request.messages.filter(
+          (message): message is { role: 'user' | 'assistant'; content: string } =>
+            message.role === 'user' || message.role === 'assistant',
+        ),
+      )
       const apiImages = (request.images ?? []).filter(
         (img) => typeof img.dataUrl === 'string' && img.dataUrl.startsWith('data:image/'),
       )
@@ -1429,73 +1807,63 @@ export function startChat(
       })
 
       const toolsEnabled = request.tools !== false
-
       const executedTools: Array<{ name: string; ok: boolean; detail?: string }> = []
-      const MAX_AGENT_ROUNDS = 16
-      let nudgedToPatch = false
+      const MAX_AGENT_ROUNDS = 18
+      let nudgedToWrapUp = false
+      let hadToolSinceLastText = false
 
-      // Cho phép vòng lặp Agent đủ số bước để tìm, đọc nhiều tệp và tạo diff apply_patch hoàn chỉnh.
       for (let round = 0; round < MAX_AGENT_ROUNDS; round += 1) {
         if (
           toolsEnabled &&
-          !nudgedToPatch &&
+          !nudgedToWrapUp &&
           round >= MAX_AGENT_ROUNDS - 2 &&
-          !executedTools.some((t) => (t.name === 'apply_patch' || t.name === 'sync_nav') && t.ok)
+          executedTools.length > 0
         ) {
-          nudgedToPatch = true
+          nudgedToWrapUp = true
           messages.push({
             role: 'system',
             content:
-              'Sắp chạm giới hạn vòng lặp tool. Hãy gọi ngay apply_patch để tạo bản vá thay đổi từ thông tin đã đọc, hoặc trả lời rõ nguyên nhân nếu không thể sửa.',
+              'Sắp chạm giới hạn vòng lặp công cụ. Hãy hoàn tất chỉnh sửa cần thiết bằng edit_file/write_file hoặc tổng kết rõ kết quả cho người dùng.',
           })
         }
+
+        emit({
+          type: 'status',
+          id,
+          text: round === 0 ? `Đang gọi ${config.model}…` : 'Đang phân tích kết quả công cụ…',
+          phase: 'wait',
+        })
+
+        let roundTextStarted = false
         const result = await streamCompletion(
           config,
           keyValue,
           messages,
           toolsEnabled,
           (text) => {
-            streamedText += text
-            emit({ type: 'delta', id, text })
-
-            // Kiểm tra xem mô hình có đưa ra checklist tiến độ không
-            if (!planEmitted) {
-              const detected = extractPlanFromText(streamedText)
-              if (detected.length >= 2) {
-                currentPlan = detected
-                planEmitted = true
-                emit({ type: 'plan', id, steps: currentPlan })
-              }
+            let chunk = text
+            if (!roundTextStarted && hadToolSinceLastText && streamedText) {
+              if (!streamedText.endsWith('\n')) chunk = '\n\n' + chunk
+              else if (!streamedText.endsWith('\n\n')) chunk = '\n' + chunk
+              hadToolSinceLastText = false
             }
+            roundTextStarted = true
+            streamedText += chunk
+            emit({ type: 'delta', id, text: chunk })
           },
           controller.signal,
+          () => {
+            emit({
+              type: 'status',
+              id,
+              text: `${config.model} đang suy luận…`,
+              phase: 'wait',
+            })
+          },
         )
-        finalText += result.content
 
-        // Cập nhật checklist bước thực thi trực quan cho mọi vòng lặp Agent
-        if (result.toolCalls.length > 0) {
-          const newSteps = result.toolCalls.map((call, idx) => {
-            let label = `Bước ${currentPlan.length + idx + 1}: ${call.name}`
-            try {
-              const args = JSON.parse(call.arguments || '{}') as Record<string, unknown>
-              if (call.name === 'read_file' && typeof args.path === 'string') {
-                label = `Đọc nội dung tệp: ${args.path}`
-              } else if (call.name === 'apply_patch' && typeof args.file === 'string') {
-                label = `Sửa tệp: ${args.file}${args.summary ? ` (${args.summary})` : ''}`
-              } else if (call.name === 'search_project') {
-                label = `Tìm kiếm: "${args.query}"`
-              } else if (call.name === 'run_build') {
-                label = 'Kiểm tra biên dịch dự án'
-              }
-            } catch {}
-            return {
-              id: `step-${round}-${idx + 1}`,
-              label,
-              status: 'pending' as const,
-            }
-          })
-          currentPlan = [...currentPlan, ...newSteps]
-          emit({ type: 'plan', id, steps: currentPlan })
+        if (result.content) {
+          finalText = streamedText
         }
 
         if (result.usage) {
@@ -1508,45 +1876,53 @@ export function startChat(
 
         if (!result.toolCalls.length) {
           if (!finalText.trim()) {
-            const hasPatch = executedTools.some((t) => t.name === 'apply_patch' && t.ok)
-            const patchFailed = executedTools.some((t) => t.name === 'apply_patch' && !t.ok)
-            if (hasPatch) {
-              finalText = `Tôi đã phân tích mã nguồn và đề xuất bản vá thay đổi thành công.
-
-👉 **Bước tiếp theo:** Bạn hãy mở tab **"Thay đổi"** ở phía trên để xem chi tiết mã nguồn trước/sau (Diff) và bấm **"Duyệt"** (hoặc Duyệt tất cả) để áp dụng vào dự án nhé!`
-            } else if (patchFailed) {
-              const err = executedTools.find((t) => t.name === 'apply_patch' && !t.ok)?.detail || ''
-              finalText = `Tôi đã tìm kiếm tệp và cố gắng chỉnh sửa nhưng gặp lỗi: ${err}\nBạn có thể thử chọn lại phần tử cần sửa hoặc yêu cầu rõ hơn nhé.`
+            if (changedIds.length > 0) {
+              finalText = `Đã cập nhật trực tiếp ${changedIds.length} tệp trong dự án. Bạn có thể xem chi tiết Diff, Hoàn tác hoặc Khôi phục bản sửa bất cứ lúc nào ở tab **Audit**.`
             } else if (executedTools.length > 0) {
-              finalText = `Tôi đã hoàn thành việc kiểm tra và đọc nội dung các tệp liên quan trong dự án.`
+              const firstErr = executedTools.find((t) => !t.ok)?.detail
+              finalText = firstErr
+                ? `Tôi đã kiểm tra mã nguồn nhưng gặp trở ngại: ${firstErr}`
+                : 'Tôi đã hoàn thành kiểm tra các tệp liên quan trong dự án.'
             } else {
-              finalText = `Tôi đã nhận được yêu cầu của bạn. Bạn muốn tôi hỗ trợ sửa đổi phần nào trong giao diện hoặc mã nguồn?`
+              finalText = 'Tôi đã nhận được yêu cầu của bạn. Bạn muốn tôi chỉnh sửa phần nào?'
             }
             emit({ type: 'delta', id, text: finalText })
           }
 
-          // Ghi lịch sử trước khi báo done để dữ liệu chắc chắn còn sau khi khởi động lại.
-          if (finalText) {
-            await persist({
-              at: Date.now(),
-              role: 'assistant',
-              text: finalText,
-              plan: currentPlan.length > 0 ? currentPlan : undefined,
-            })
-          }
+          await persist({
+            at: Date.now(),
+            role: 'assistant',
+            text: finalText,
+            plan: currentPlan.length > 0 ? currentPlan : undefined,
+            tools: toolActivities.length > 0 ? toolActivities : undefined,
+            changeIds: changedIds.length > 0 ? changedIds : undefined,
+          })
           emit({ type: 'done', id, at: Date.now(), usage: result.usage })
           return
         }
 
-        const callsWithId = result.toolCalls.map((call) => ({
-          ...call,
-          id: call.id || `call-${randomUUID()}`,
-        }))
+        hadToolSinceLastText = true
+
+        const callsWithMeta = result.toolCalls.map((call) => {
+          let parsedArgs: Record<string, unknown> = {}
+          try {
+            parsedArgs = JSON.parse(call.arguments || '{}') as Record<string, unknown>
+          } catch {
+            parsedArgs = {}
+          }
+          return {
+            ...call,
+            id: call.id || `call-${randomUUID()}`,
+            args: parsedArgs,
+            argsSummary: summarizeToolArgs(call.name, parsedArgs),
+            label: stepLabelForTool(call.name, parsedArgs),
+          }
+        })
 
         messages.push({
           role: 'assistant',
           content: result.content || null,
-          tool_calls: callsWithId.map((call) => ({
+          tool_calls: callsWithMeta.map((call) => ({
             id: call.id,
             type: 'function' as const,
             function: { name: call.name, arguments: call.arguments || '{}' },
@@ -1554,81 +1930,119 @@ export function startChat(
           })),
         })
 
-        for (let idx = 0; idx < callsWithId.length; idx += 1) {
-          const call = callsWithId[idx]
-          const stepId = `step-${round}-${idx + 1}`
+        // Chạy song song nếu toàn bộ lệnh trong lượt này là tool chỉ-đọc, ngược lại chạy tuần tự để giữ thứ tự sửa tệp!
+        const allReadOnly = callsWithMeta.every((c) => READ_ONLY_TOOLS.has(c.name))
 
-          let args: Record<string, unknown> = {}
-          try {
-            args = JSON.parse(call.arguments || '{}') as Record<string, unknown>
-          } catch {
-            args = {}
+        const executeOne = async (call: (typeof callsWithMeta)[number]) => {
+          const toolStart = Date.now()
+          const activity: AiToolActivity = {
+            id: call.id,
+            name: call.name,
+            status: 'running',
+            argsSummary: call.argsSummary,
           }
+          toolActivities.push(activity)
 
-          emit({ type: 'tool', id, name: call.name, status: 'running' })
-          emit({ type: 'step_update', id, stepId, status: 'running' })
+          emit({
+            type: 'tool',
+            id,
+            toolId: call.id,
+            name: call.name,
+            status: 'running',
+            argsSummary: call.argsSummary,
+          })
+          emit({ type: 'status', id, text: call.label, phase: 'tool' })
 
           const toolResult = await runTool({
             tool: call.name as never,
             projectId: request.projectId,
             projectPath: String(request.projectPath ?? ''),
-            args,
+            args: call.args,
             scopedFile: request.scopedFile,
+            conversationId,
+            source: request.source ?? (effectiveBridge === 'ollama' ? 'ollama' : 'api'),
           })
+
+          const durationMs = Date.now() - toolStart
+          const finalStatus = toolResult.ok ? 'ok' : 'error'
+          const detailText = toolResult.ok
+            ? (toolResult.output ?? toolResult.changeId ?? 'ok').slice(0, 400)
+            : toolResult.error
+
+          activity.status = finalStatus
+          activity.durationMs = durationMs
+          activity.detail = detailText
+          if (toolResult.change) {
+            activity.changeId = toolResult.change.id
+            activity.file = toolResult.change.file
+            activity.added = toolResult.change.added
+            activity.removed = toolResult.change.removed
+            changedIds.push(toolResult.change.id)
+            emit({ type: 'file_changed', id, change: toolResult.change })
+          }
 
           executedTools.push({
             name: call.name,
             ok: toolResult.ok,
-            detail: toolResult.ok ? (toolResult.output ?? toolResult.changeId ?? 'ok') : toolResult.error,
+            detail: detailText,
           })
 
           emit({
             type: 'tool',
             id,
+            toolId: call.id,
             name: call.name,
-            status: toolResult.ok ? 'ok' : 'error',
-            detail: toolResult.ok
-              ? (toolResult.output ?? toolResult.changeId ?? 'ok').slice(0, 300)
-              : toolResult.error,
+            status: finalStatus,
+            argsSummary: call.argsSummary,
+            detail: detailText,
+            durationMs,
+            changeId: toolResult.change?.id,
+            file: toolResult.change?.file,
+            added: toolResult.change?.added,
+            removed: toolResult.change?.removed,
           })
 
-          emit({
-            type: 'step_update',
-            id,
-            stepId,
-            status: toolResult.ok ? 'done' : 'failed',
-          })
+          // Rút gọn payload trả về LLM (không nhồi cả mảng diff JSON nặng vào message tool)
+          const compactForLlm = {
+            ok: toolResult.ok,
+            tool: toolResult.tool,
+            ...(toolResult.output ? { output: toolResult.output } : {}),
+            ...(toolResult.error ? { error: toolResult.error } : {}),
+            ...(toolResult.changeId ? { changeId: toolResult.changeId } : {}),
+          }
+          return { tool_call_id: call.id, content: JSON.stringify(compactForLlm) }
+        }
 
-          messages.push({
-            role: 'tool',
-            tool_call_id: call.id,
-            content: JSON.stringify(toolResult),
-          })
+        if (allReadOnly && callsWithMeta.length > 1) {
+          const results = await Promise.all(callsWithMeta.map(executeOne))
+          for (const r of results) {
+            messages.push({ role: 'tool', tool_call_id: r.tool_call_id, content: r.content })
+          }
+        } else {
+          for (const call of callsWithMeta) {
+            const r = await executeOne(call)
+            messages.push({ role: 'tool', tool_call_id: r.tool_call_id, content: r.content })
+          }
         }
       }
 
       if (!finalText.trim()) {
-        const hasPatch = executedTools.some((t) => t.name === 'apply_patch' && t.ok)
-        if (hasPatch) {
-          finalText = `Tôi đã phân tích mã nguồn và đề xuất bản vá thay đổi thành công.
-
-👉 **Bước tiếp theo:** Bạn hãy mở tab **"Thay đổi"** ở phía trên để xem trước (Diff) và bấm **"Duyệt"** để áp dụng vào dự án nhé!`
-        } else if (executedTools.length > 0) {
-          finalText = `⚠️ AI đã chạy hết ${MAX_AGENT_ROUNDS} lượt tra cứu nhưng chưa kịp gọi \`apply_patch\` để tạo bản vá. Bạn hãy nhắn **"tiếp tục sửa tệp vừa đọc"** hoặc chuyển sang **OpenCode CLI** để thực hiện tiếp nhé.`
+        if (changedIds.length > 0) {
+          finalText = `Đã hoàn tất chỉnh sửa trực tiếp ${changedIds.length} tệp. Kiểm tra hoặc Hoàn tác / Khôi phục tại tab **Audit**.`
         } else {
-          finalText = `Tôi đã hoàn thành xử lý yêu cầu của bạn.`
+          finalText = `⚠️ AI đã chạy hết ${MAX_AGENT_ROUNDS} vòng lặp công cụ. Hãy nhắn "tiếp tục" để làm tiếp từ kết quả vừa khảo sát.`
         }
         emit({ type: 'delta', id, text: finalText })
       }
 
-      if (finalText) {
-        await persist({
-          at: Date.now(),
-          role: 'assistant',
-          text: finalText,
-          plan: currentPlan.length > 0 ? currentPlan : undefined,
-        })
-      }
+      await persist({
+        at: Date.now(),
+        role: 'assistant',
+        text: finalText,
+        plan: currentPlan.length > 0 ? currentPlan : undefined,
+        tools: toolActivities.length > 0 ? toolActivities : undefined,
+        changeIds: changedIds.length > 0 ? changedIds : undefined,
+      })
       emit({ type: 'done', id, at: Date.now() })
     } catch (error) {
       if (controller.signal.aborted) {
@@ -1638,6 +2052,8 @@ export function startChat(
             at: Date.now(),
             role: 'assistant',
             text: partial,
+            tools: toolActivities.length > 0 ? toolActivities : undefined,
+            changeIds: changedIds.length > 0 ? changedIds : undefined,
           })
         }
         emit({ type: 'done', id, at: Date.now() })
@@ -1673,7 +2089,7 @@ export async function setActiveBridge(kind: AiBridgeKind): Promise<AiBridgeStatu
   activeBridgeKind = kind
   void recordAudit({
     type: 'bridge',
-    summary: `Chuyển active bridge sang: ${kind}`,
+    summary: `Chuyển cầu nối AI sang: ${kind}`,
     ok: true,
   })
   return pingBridge(kind)
@@ -1683,30 +2099,44 @@ export async function pingBridge(kind: AiBridgeKind, projectPath?: string): Prom
   switch (kind) {
     case 'api': {
       try {
-        const res = await testConnection(projectPath)
+        const { config, key } = await resolveConfig(projectPath, 'api')
+        const providerLabel = config.provider === 'gemini' ? 'Google Gemini' : 'OpenAI-compatible'
+        if (!key.present) {
+          return {
+            kind: 'api',
+            name: 'API Cloud',
+            detail: `${providerLabel} · chưa có khoá API`,
+            status: 'offline',
+            model: config.model,
+            error: 'Chưa cấu hình khoá API',
+          }
+        }
+        const res = await testConnection(projectPath, 'api')
         return {
           kind: 'api',
-          name: 'API Bridge',
-          detail: 'OpenAI-compatible HTTP / SSE',
+          name: 'API Cloud',
+          detail: `${providerLabel} · ${config.model}`,
           status: res.ok ? 'online' : 'offline',
           latencyMs: res.latencyMs,
+          model: config.model,
           error: res.error,
         }
       } catch (e) {
         return {
           kind: 'api',
-          name: 'API Bridge',
-          detail: 'OpenAI-compatible HTTP / SSE',
+          name: 'API Cloud',
+          detail: 'OpenAI / Gemini HTTP SSE',
           status: 'offline',
           error: (e as Error).message,
         }
       }
     }
     case 'ide': {
+      await syncIdeWsUrlFromSettings()
       const pingRes = await ideWsBridge.ping()
       return {
         kind: 'ide',
-        name: 'IDE WebSocket Bridge',
+        name: 'IDE WebSocket',
         detail: ideWsBridge.getUrl(),
         status: pingRes.online ? 'online' : 'offline',
         latencyMs: pingRes.latencyMs,
@@ -1718,34 +2148,42 @@ export async function pingBridge(kind: AiBridgeKind, projectPath?: string): Prom
       const runnable = detected.filter((item) => item.installed && item.supportsRun)
       return {
         kind: 'cli',
-        name: 'CLI Bridge',
+        name: 'CLI Agents',
         detail: runnable.length
-          ? `${runnable.length} CLI chạy được: ${runnable
+          ? `${runnable.length} CLI sẵn sàng: ${runnable
               .slice(0, 3)
               .map((item) => item.name)
               .join(', ')}`
-          : 'Chưa cài CLI agent nào (dùng API dự phòng)',
+          : 'Chưa phát hiện CLI agent trên máy',
         status: runnable.length ? 'local' : 'offline',
       }
     }
     case 'ollama': {
+      const started = Date.now()
+      const { ollamaHost, ollamaModel } = await resolveConfig(projectPath, 'ollama')
       try {
-        const res = await fetch('http://localhost:11434/api/tags', {
-          signal: AbortSignal.timeout(1500),
+        const res = await fetch(`${ollamaHost}/api/tags`, {
+          signal: AbortSignal.timeout(2000),
         })
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const data = (await res.json()) as { models?: Array<{ name?: string }> }
+        const count = data.models?.length ?? 0
         return {
           kind: 'ollama',
           name: 'Ollama Local',
-          detail: 'http://localhost:11434',
-          status: res.ok ? 'online' : 'offline',
+          detail: `${ollamaHost} · ${count} model`,
+          status: 'online',
+          latencyMs: Date.now() - started,
+          model: ollamaModel,
         }
       } catch {
         return {
           kind: 'ollama',
           name: 'Ollama Local',
-          detail: 'http://localhost:11434',
+          detail: ollamaHost,
           status: 'offline',
-          error: 'Ollama chưa khởi chạy',
+          model: ollamaModel,
+          error: 'Ollama chưa khởi chạy trên máy',
         }
       }
     }
@@ -1755,9 +2193,9 @@ export async function pingBridge(kind: AiBridgeKind, projectPath?: string): Prom
 export async function listBridges(projectPath?: string): Promise<AiBridgeStatus[]> {
   return Promise.all([
     pingBridge('api', projectPath),
-    pingBridge('ide', projectPath),
-    pingBridge('cli', projectPath),
     pingBridge('ollama', projectPath),
+    pingBridge('cli', projectPath),
+    pingBridge('ide', projectPath),
   ])
 }
 

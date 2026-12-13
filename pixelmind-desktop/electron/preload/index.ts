@@ -56,6 +56,7 @@ import type {
   ToolboxWriteResult,
 } from '../../shared/toolbox'
 import type {
+  AiApplyChangeRequest,
   AiBridgeKind,
   AiChatEntry,
   AiChatEvent,
@@ -63,7 +64,8 @@ import type {
   AiCliEvent,
   AiCliRunRequest,
   AiContextRequest,
-  AiProposeChangeRequest,
+  AiMcpServerConfig,
+  AiSkillSaveRequest,
   AiToolCallRequest,
 } from '../../shared/ai'
 
@@ -302,7 +304,20 @@ const api: PixelMindApi = {
       id?: string
       selector?: string
       domPath?: string
+      occurrenceIndex?: number
     }) => ipcRenderer.invoke('inspect:locate-source', payload),
+    locateRelatedSources: (payload: {
+      projectPath: string
+      textSnippet?: string
+      tagName?: string
+      className?: string
+      currentPath?: string
+      id?: string
+      selector?: string
+      domPath?: string
+      outerHTML?: string
+      occurrenceIndex?: number
+    }) => ipcRenderer.invoke('inspect:locate-related-sources', payload),
     syncCode: (payload: {
       fullPath: string
       oldText?: string
@@ -484,13 +499,16 @@ const api: PixelMindApi = {
   },
   ai: {
     status: (projectPath?: string) => ipcRenderer.invoke('ai:status', projectPath),
-    models: (projectPath?: string) => ipcRenderer.invoke('ai:models', projectPath),
-    test: (projectPath?: string) => ipcRenderer.invoke('ai:test', projectPath),
+    models: (projectPath?: string, bridge?: AiBridgeKind) =>
+      ipcRenderer.invoke('ai:models', projectPath, bridge),
+    test: (projectPath?: string, bridge?: AiBridgeKind) =>
+      ipcRenderer.invoke('ai:test', projectPath, bridge),
     chat: (request: AiChatStartRequest) => ipcRenderer.invoke('ai:chat:start', request),
     complete: (payload: {
       prompt: string
       system?: string
       projectPath?: string
+      bridge?: AiBridgeKind
       images?: Array<{ name: string; dataUrl: string }>
     }) => ipcRenderer.invoke('ai:complete', payload),
     cancel: (id: string) => ipcRenderer.invoke('ai:cancel', id),
@@ -513,13 +531,11 @@ const api: PixelMindApi = {
     context: (request: AiContextRequest) => ipcRenderer.invoke('ai:context', request),
     changes: {
       list: (projectId: string) => ipcRenderer.invoke('ai:changes:list', projectId),
-      propose: (request: AiProposeChangeRequest) => ipcRenderer.invoke('ai:changes:propose', request),
-      accept: (projectId: string, changeId: string) =>
-        ipcRenderer.invoke('ai:changes:accept', projectId, changeId),
-      reject: (projectId: string, changeId: string) =>
-        ipcRenderer.invoke('ai:changes:reject', projectId, changeId),
-      undo: (projectId: string, changeId: string) =>
-        ipcRenderer.invoke('ai:changes:undo', projectId, changeId),
+      apply: (request: AiApplyChangeRequest) => ipcRenderer.invoke('ai:changes:apply', request),
+      undo: (projectId: string, changeId: string, force?: boolean) =>
+        ipcRenderer.invoke('ai:changes:undo', projectId, changeId, force),
+      redo: (projectId: string, changeId: string, force?: boolean) =>
+        ipcRenderer.invoke('ai:changes:redo', projectId, changeId, force),
       diffStats: (projectPath: string) => ipcRenderer.invoke('ai:changes:diff-stats', projectPath),
       gitRevert: (projectPath: string, files?: string[]) =>
         ipcRenderer.invoke('ai:changes:git-revert', projectPath, files),
@@ -529,9 +545,28 @@ const api: PixelMindApi = {
       run: (request: AiToolCallRequest) => ipcRenderer.invoke('ai:tools:run', request),
       logs: (projectId?: string) => ipcRenderer.invoke('ai:tools:logs', projectId),
     },
+    skills: {
+      list: (projectPath?: string) => ipcRenderer.invoke('ai:skills:list', projectPath),
+      save: (request: AiSkillSaveRequest) => ipcRenderer.invoke('ai:skills:save', request),
+      toggle: (id: string, enabled: boolean, projectPath?: string) =>
+        ipcRenderer.invoke('ai:skills:toggle', id, enabled, projectPath),
+      remove: (scope: 'project' | 'global', name: string, projectPath?: string) =>
+        ipcRenderer.invoke('ai:skills:remove', scope, name, projectPath),
+      importFile: (scope: 'project' | 'global', projectPath?: string) =>
+        ipcRenderer.invoke('ai:skills:import', scope, projectPath),
+      openFolder: (scope: 'project' | 'global', projectPath?: string) =>
+        ipcRenderer.invoke('ai:skills:open-folder', scope, projectPath),
+    },
+    mcp: {
+      list: (projectPath?: string) => ipcRenderer.invoke('ai:mcp:list', projectPath),
+      save: (scope: 'global' | 'project', servers: AiMcpServerConfig[], projectPath?: string) =>
+        ipcRenderer.invoke('ai:mcp:save', scope, servers, projectPath),
+    },
     killSwitch: () => ipcRenderer.invoke('ai:kill-switch'),
-    saveKey: (key: string, provider?: string) =>
+    saveKey: (key: string, provider?: 'openai' | 'gemini') =>
       ipcRenderer.invoke('ai:key:save', key, provider),
+    clearKey: (provider?: 'openai' | 'gemini' | 'all') =>
+      ipcRenderer.invoke('ai:key:clear', provider),
     bridges: {
       getActive: () => ipcRenderer.invoke('ai:bridges:getActive'),
       setActive: (kind: AiBridgeKind) => ipcRenderer.invoke('ai:bridges:setActive', kind),
@@ -563,6 +598,11 @@ const api: PixelMindApi = {
     ws: {
       send: (message: unknown) => ipcRenderer.invoke('ai:ws:send', message),
       status: () => ipcRenderer.invoke('ai:ws:status'),
+      getConfig: () => ipcRenderer.invoke('ai:ws:config'),
+      setUrl: (url: string) => ipcRenderer.invoke('ai:ws:set-url', url),
+      connect: (projectPath: string, projectId?: string) =>
+        ipcRenderer.invoke('ai:ws:connect', projectPath, projectId),
+      disconnect: () => ipcRenderer.invoke('ai:ws:disconnect'),
     },
   },
   window: {

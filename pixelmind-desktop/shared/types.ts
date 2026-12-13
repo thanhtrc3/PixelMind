@@ -33,8 +33,16 @@ export interface Settings {
   aiProvider?: 'openai' | 'ollama' | 'gemini'
   aiBaseUrl?: string
   aiModel?: string
+  aiOpenaiBaseUrl?: string
+  aiOpenaiModel?: string
+  aiGeminiBaseUrl?: string
+  aiGeminiModel?: string
   aiTemperature?: number
   aiMaxTokens?: number
+  aiOllamaUrl?: string
+  aiOllamaModel?: string
+  aiIdeWsUrl?: string
+  aiDiscoverAntigravitySkills?: boolean
 
   // Triển khai / Deploy (D1-26)
   deployProvider?: 'vercel' | 'netlify' | 'custom'
@@ -442,6 +450,22 @@ export interface ProjectStat {
   totalSize: number
 }
 
+export interface CodeLineRange {
+  startLine: number
+  endLine: number
+  label?: string
+}
+
+export interface RelatedSourceFile {
+  kind: 'html' | 'css' | 'js' | 'other'
+  badge: string
+  filePath: string
+  fullPath: string
+  lineNumber: number
+  ranges: CodeLineRange[]
+  detail?: string
+}
+
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'dark',
   accent: '#6d5df5',
@@ -470,7 +494,8 @@ export const DEFAULT_SETTINGS: Settings = {
   aiBaseUrl: 'https://api.openai.com/v1',
   aiModel: 'gpt-4o-mini',
   aiTemperature: 0.2,
-  aiMaxTokens: 2048,
+  aiMaxTokens: 8192,
+  aiDiscoverAntigravitySkills: false,
   deployProvider: 'vercel',
   deployCommand: '',
   deployTokenEnv: 'VERCEL_TOKEN',

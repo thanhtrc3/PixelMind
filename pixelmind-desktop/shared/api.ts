@@ -282,7 +282,20 @@ export interface PixelMindApi {
       id?: string
       selector?: string
       domPath?: string
+      occurrenceIndex?: number
     }): Promise<{ filePath: string; fullPath: string; lineNumber: number; lineContent: string } | null>
+    locateRelatedSources(payload: {
+      projectPath: string
+      textSnippet?: string
+      tagName?: string
+      className?: string
+      currentPath?: string
+      id?: string
+      selector?: string
+      domPath?: string
+      outerHTML?: string
+      occurrenceIndex?: number
+    }): Promise<import('./types').RelatedSourceFile[]>
     syncCode(payload: {
       fullPath: string
       oldText?: string

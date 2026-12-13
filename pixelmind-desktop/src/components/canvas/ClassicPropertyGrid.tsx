@@ -1,6 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight, Pipette, RotateCcw, Search, X } from 'lucide-react'
+import {
+  AlignCenter,
+  AlignJustify,
+  AlignLeft,
+  AlignRight,
+  ChevronDown,
+  ChevronRight,
+  Pipette,
+  RotateCcw,
+  Search,
+  X,
+} from 'lucide-react'
 import { PSEUDO_STATES, type PseudoStateKey } from '../../lib/pseudoStates'
+import {
+  buildContentAlignStyles,
+  buildTextAlignStyles,
+  readCurrentContentAlign,
+  type ContentAlignH,
+  type ContentAlignV,
+  type TextAlignMode,
+} from '../../lib/elementAlignment'
 import type { RealElementInfo } from '../CanvasArea'
 
 export interface ClassicPropertyGridProps {
@@ -12,6 +31,8 @@ export interface ClassicPropertyGridProps {
   isLocatingSource?: boolean
   focusKey?: { seq: number; key: string } | null
   onApplyStyle: (styles: Record<string, string>, description?: string) => void
+  onApplyContentAlign?: (target: { horizontal?: ContentAlignH; vertical?: ContentAlignV }) => void
+  onApplyTextAlign?: (align: TextAlignMode) => void
   onApplyText: (text: string) => void
   onChangePseudoState: (state: PseudoStateKey) => void
   onPickColor?: (prop: 'color' | 'backgroundColor' | 'borderColor') => void
@@ -19,7 +40,15 @@ export interface ClassicPropertyGridProps {
   onOpenCodeTab: () => void
 }
 
-type FieldKind = 'text' | 'color' | 'select' | 'readonly-action' | 'pseudo' | 'element-text'
+type FieldKind =
+  | 'text'
+  | 'color'
+  | 'select'
+  | 'readonly-action'
+  | 'pseudo'
+  | 'element-text'
+  | 'text-align'
+  | 'content-align'
 
 interface PropertyRowDef {
   key: string
@@ -140,9 +169,8 @@ const PROPERTY_GROUPS: PropertyGroupDef[] = [
         key: 'textAlign',
         label: 'textAlign',
         cssName: 'text-align',
-        description: 'Căn lề văn bản theo chiều ngang.',
-        kind: 'select',
-        options: ['left', 'center', 'right', 'justify', 'start'],
+        description: 'Căn ngang văn bản bên trong phần tử (Trái / Giữa / Phải / Đều).',
+        kind: 'text-align',
       },
       {
         key: 'lineHeight',
@@ -211,9 +239,16 @@ const PROPERTY_GROUPS: PropertyGroupDef[] = [
   },
   {
     id: 'layout',
-    title: 'Bố cục (Layout)',
-    defaultOpen: false,
+    title: 'Bố cục & Căn nội dung',
+    defaultOpen: true,
     rows: [
+      {
+        key: 'contentAlign',
+        label: 'căn nội dung',
+        cssName: 'align-items / justify-content / text-align',
+        description: 'Căn chữ và phần tử con bên trong theo lưới 9 vị trí (chuẩn Figma & NetBeans).',
+        kind: 'content-align',
+      },
       {
         key: 'display',
         label: 'display',
@@ -247,6 +282,14 @@ const PROPERTY_GROUPS: PropertyGroupDef[] = [
         options: ['normal', 'stretch', 'flex-start', 'center', 'flex-end', 'baseline'],
       },
       {
+        key: 'justifyItems',
+        label: 'justifyItems',
+        cssName: 'justify-items',
+        description: 'Căn ngang các phần tử con trong ô CSS Grid.',
+        kind: 'select',
+        options: ['stretch', 'start', 'center', 'end'],
+      },
+      {
         key: 'gap',
         label: 'gap',
         cssName: 'gap',
@@ -261,6 +304,22 @@ const PROPERTY_GROUPS: PropertyGroupDef[] = [
         description: 'Cơ chế định vị CSS (static, relative, absolute, fixed, sticky).',
         kind: 'select',
         options: ['static', 'relative', 'absolute', 'fixed', 'sticky'],
+      },
+      {
+        key: 'left',
+        label: 'left (X)',
+        cssName: 'left',
+        description: 'Toạ độ ngang X khi phần tử ở chế độ relative/absolute/fixed.',
+        kind: 'text',
+        placeholder: '0px',
+      },
+      {
+        key: 'top',
+        label: 'top (Y)',
+        cssName: 'top',
+        description: 'Toạ độ dọc Y khi phần tử ở chế độ relative/absolute/fixed.',
+        kind: 'text',
+        placeholder: '0px',
       },
     ],
   },
@@ -338,6 +397,8 @@ const ClassicPropertyGrid = ({
   isLocatingSource = false,
   focusKey,
   onApplyStyle,
+  onApplyContentAlign,
+  onApplyTextAlign,
   onApplyText,
   onChangePseudoState,
   onPickColor,
@@ -384,25 +445,41 @@ const ClassicPropertyGrid = ({
 
   const isLeafElement = selectedEl.isLeaf === true || selectedEl.childrenCount === 0
   const currentDisplay = (modifiedStyles.display ?? selectedEl.computedStyles?.display ?? '').toLowerCase()
-  const isFlexOrGrid =
-    currentDisplay === 'flex' ||
-    currentDisplay === 'inline-flex' ||
-    currentDisplay === 'grid' ||
-    currentDisplay === 'inline-grid'
+  const currentFlexDirection = (modifiedStyles.flexDirection ?? selectedEl.computedStyles?.flexDirection ?? 'row').toLowerCase()
+  const currentPosition = (modifiedStyles.position ?? selectedEl.computedStyles?.position ?? 'static').toLowerCase()
+  const isFlex = currentDisplay === 'flex' || currentDisplay === 'inline-flex'
+  const isGrid = currentDisplay === 'grid' || currentDisplay === 'inline-grid'
+  const isFlexOrGrid = isFlex || isGrid
+  const isPositioned = currentPosition !== '' && currentPosition !== 'static'
+
+  const contentAlignState = useMemo(
+    () =>
+      readCurrentContentAlign({
+        display: currentDisplay,
+        flexDirection: currentFlexDirection,
+        textAlign: modifiedStyles.textAlign ?? selectedEl.computedStyles?.textAlign,
+        justifyContent: modifiedStyles.justifyContent ?? selectedEl.computedStyles?.justifyContent,
+        alignItems: modifiedStyles.alignItems ?? selectedEl.computedStyles?.alignItems,
+        justifyItems: modifiedStyles.justifyItems ?? selectedEl.computedStyles?.justifyItems,
+      }),
+    [currentDisplay, currentFlexDirection, modifiedStyles, selectedEl.computedStyles],
+  )
 
   const filteredGroups = useMemo(() => {
     const visibleByContext = (row: PropertyRowDef) => {
       // Chỉ hiện ô sửa chữ cho phần tử lá (không có thẻ con) để tránh ô nhập vô tác dụng
       if (row.key === 'textContent' && !isLeafElement) return false
       // Chỉ hiện thuộc tính Flex/Grid khi display thực sự là flex/grid (tránh nút bấm "cho có")
+      if (!query && !isFlex && row.key === 'flexDirection') return false
+      if (!query && !isGrid && row.key === 'justifyItems') return false
       if (
         !query &&
         !isFlexOrGrid &&
-        (row.key === 'flexDirection' ||
-          row.key === 'justifyContent' ||
-          row.key === 'alignItems' ||
-          row.key === 'gap')
+        (row.key === 'justifyContent' || row.key === 'alignItems' || row.key === 'gap')
       ) {
+        return false
+      }
+      if (!query && !isPositioned && (row.key === 'left' || row.key === 'top')) {
         return false
       }
       return true
@@ -419,7 +496,7 @@ const ClassicPropertyGrid = ({
             r.description.toLowerCase().includes(query)),
       ),
     })).filter((g) => g.rows.length > 0)
-  }, [query, isLeafElement, isFlexOrGrid])
+  }, [query, isLeafElement, isFlex, isGrid, isFlexOrGrid, isPositioned])
 
   const activeRowDef = useMemo(() => {
     for (const g of PROPERTY_GROUPS) {
@@ -615,6 +692,87 @@ const ClassicPropertyGrid = ({
                             </select>
                           )}
 
+                          {row.kind === 'text-align' && (
+                            <div className="pm-align-textbar" role="group" aria-label="Căn ngang chữ">
+                              {(
+                                [
+                                  { val: 'left' as const, label: 'Căn trái', Icon: AlignLeft },
+                                  { val: 'center' as const, label: 'Căn giữa', Icon: AlignCenter },
+                                  { val: 'right' as const, label: 'Căn phải', Icon: AlignRight },
+                                  { val: 'justify' as const, label: 'Căn đều 2 bên', Icon: AlignJustify },
+                                ]
+                              ).map(({ val, label, Icon }) => (
+                                <button
+                                  key={val}
+                                  type="button"
+                                  className={`pm-align-textbar__btn ${contentAlignState.textAlign === val ? 'active' : ''}`}
+                                  title={label}
+                                  onClick={() => {
+                                    setSelectedRowKey(row.key)
+                                    if (onApplyTextAlign) {
+                                      onApplyTextAlign(val)
+                                    } else {
+                                      onApplyStyle(
+                                        buildTextAlignStyles(
+                                          { display: currentDisplay, flexDirection: currentFlexDirection },
+                                          val,
+                                        ),
+                                        `Căn chữ ${label.toLowerCase()}`,
+                                      )
+                                    }
+                                  }}
+                                >
+                                  <Icon size={12} />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {row.kind === 'content-align' && (
+                            <div className="pm-align-inline-wrap">
+                              <div className="pm-align-matrix" role="grid" aria-label="Lưới căn nội dung 9 vị trí">
+                                {(['top', 'middle', 'bottom'] as const).map((v) =>
+                                  (['left', 'center', 'right'] as const).map((h) => {
+                                    const active =
+                                      contentAlignState.horizontal === h && contentAlignState.vertical === v
+                                    const vLabel = v === 'top' ? 'Trên' : v === 'middle' ? 'Giữa dọc' : 'Dưới'
+                                    const hLabel = h === 'left' ? 'Trái' : h === 'center' ? 'Giữa ngang' : 'Phải'
+                                    return (
+                                      <button
+                                        key={`${v}-${h}`}
+                                        type="button"
+                                        className={`pm-align-matrix__cell ${active ? 'active' : ''}`}
+                                        title={`Căn nội dung: ${vLabel} – ${hLabel}`}
+                                        onClick={() => {
+                                          setSelectedRowKey(row.key)
+                                          if (onApplyContentAlign) {
+                                            onApplyContentAlign({ horizontal: h, vertical: v })
+                                          } else {
+                                            onApplyStyle(
+                                              buildContentAlignStyles(
+                                                { display: currentDisplay, flexDirection: currentFlexDirection },
+                                                { horizontal: h, vertical: v },
+                                                { forceFlexForBlock: true },
+                                              ),
+                                              `Căn nội dung ${vLabel} – ${hLabel}`,
+                                            )
+                                          }
+                                        }}
+                                      >
+                                        <span className="pm-align-matrix__dot" />
+                                      </button>
+                                    )
+                                  }),
+                                )}
+                              </div>
+                              <span className="pm-align-readout">
+                                {contentAlignState.vertical || contentAlignState.horizontal
+                                  ? `${contentAlignState.vertical === 'top' ? 'Trên' : contentAlignState.vertical === 'middle' ? 'Giữa' : contentAlignState.vertical === 'bottom' ? 'Dưới' : '—'} · ${contentAlignState.horizontal === 'left' ? 'Trái' : contentAlignState.horizontal === 'center' ? 'Giữa' : contentAlignState.horizontal === 'right' ? 'Phải' : '—'}`
+                                  : 'Mặc định'}
+                              </span>
+                            </div>
+                          )}
+
                           {row.kind === 'select' && (
                             <select
                               className="pm-propgrid__select"
@@ -649,7 +807,6 @@ const ClassicPropertyGrid = ({
                                 onFocus={() => setSelectedRowKey(row.key)}
                                 onChange={(e) => {
                                   const val = e.target.value
-                                  setStyleDrafts((prev) => ({ ...prev, [row.key]: val }))
                                   onApplyStyle(buildStylePatch(row.key, val), `Đổi ${row.label}`)
                                 }}
                                 title={`Chọn màu ${row.label}`}

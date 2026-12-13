@@ -17,7 +17,7 @@ interface StoredBudget {
   lastUpdated: number
 }
 
-const DEFAULT_BUDGET = 100_000 // 100k tokens per project
+const DEFAULT_BUDGET = 1_000_000 // 1M tokens per project
 
 // Giá ước lượng gpt-4o-mini (Input: $0.15 / 1M, Output: $0.60 / 1M)
 const PRICE_PROMPT_PER_TOKEN = 0.15 / 1_000_000

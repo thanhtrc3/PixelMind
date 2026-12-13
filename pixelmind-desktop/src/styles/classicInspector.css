@@ -592,6 +592,125 @@
   color: var(--text);
 }
 
+/* ── Bộ căn nội dung chuẩn Figma 3×3 & NetBeans H/V ── */
+.pm-align-inline-wrap {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+}
+
+.pm-align-panel {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.pm-align-panel__side {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.pm-align-matrix {
+  display: grid;
+  grid-template-columns: repeat(3, 16px);
+  grid-template-rows: repeat(3, 16px);
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--classic-border);
+  border-radius: 3px;
+  background: var(--classic-surface);
+  flex: none;
+}
+
+.pm-align-matrix.is-lg {
+  grid-template-columns: repeat(3, 18px);
+  grid-template-rows: repeat(3, 18px);
+}
+
+.pm-align-matrix__cell {
+  border: 0;
+  padding: 0;
+  border-radius: 2px;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.pm-align-matrix__cell:hover {
+  background: var(--classic-accent-soft);
+}
+
+.pm-align-matrix__dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 1px;
+  background: var(--text-3);
+  transition: transform 0.1s ease, background 0.1s ease;
+}
+
+.pm-align-matrix__cell:hover .pm-align-matrix__dot {
+  background: var(--classic-accent);
+  transform: scale(1.25);
+}
+
+.pm-align-matrix__cell.active {
+  background: var(--classic-accent);
+}
+
+.pm-align-matrix__cell.active .pm-align-matrix__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 1.5px;
+  background: #ffffff;
+}
+
+.pm-align-readout {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pm-align-textbar {
+  width: 100%;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 2px;
+  padding: 2px 0;
+}
+
+.pm-align-textbar__btn {
+  height: 22px;
+  border: 1px solid var(--classic-border);
+  border-radius: 2px;
+  background: var(--classic-surface);
+  color: var(--text-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.pm-align-textbar__btn:hover {
+  border-color: var(--classic-accent);
+  color: var(--text);
+}
+
+.pm-align-textbar__btn.active {
+  background: var(--classic-accent);
+  border-color: var(--classic-accent);
+  color: #ffffff;
+}
+
 .pm-propgrid__desc {
   flex: none;
   padding: 6px 9px;
@@ -682,7 +801,7 @@
 
 .pm-ctx__item {
   width: 100%;
-  height: 25px;
+  min-height: 25px;
   padding: 0 8px;
   border: 0;
   border-radius: 2px;
@@ -695,6 +814,7 @@
   gap: 7px;
   cursor: pointer;
   text-align: left;
+  white-space: nowrap;
 }
 
 .pm-ctx__item:hover:not(:disabled),
@@ -763,7 +883,8 @@
   position: absolute;
   top: -3px;
   left: calc(100% + 2px);
-  min-width: 185px;
+  width: max-content;
+  min-width: 205px;
   padding: 3px;
   background: var(--classic-surface-2);
   border: 1px solid var(--classic-border);
@@ -779,6 +900,75 @@
 
 .pm-ctx__subwrap:hover > .pm-ctx__submenu {
   display: block;
+}
+
+.pm-ctx__submenu.is-wide {
+  min-width: 248px;
+  max-width: 340px;
+}
+
+.pm-ctx__src-item {
+  gap: 6px;
+}
+
+.pm-ctx__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 2px;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+  background: rgba(148, 163, 184, 0.2);
+  color: var(--text-1);
+}
+
+.pm-ctx__badge.is-html {
+  background: rgba(249, 115, 22, 0.22);
+  color: #fb923c;
+}
+
+.pm-ctx__badge.is-css {
+  background: rgba(59, 130, 246, 0.22);
+  color: #60a5fa;
+}
+
+.pm-ctx__badge.is-js {
+  background: rgba(234, 179, 8, 0.22);
+  color: #facc15;
+}
+
+.pm-ctx__item:hover .pm-ctx__badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.pm-ctx__src-file {
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-ctx__src-detail {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  opacity: 0.65;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-ctx__item:hover .pm-ctx__src-detail {
+  opacity: 0.9;
 }
 
 /* Tắt pointer-events iframe lúc đang kéo di chuyển / co giãn cửa sổ Thuộc tính */

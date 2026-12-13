@@ -35,11 +35,13 @@ import {
 import { DEFAULT_SETTINGS } from '@shared/types'
 import type {
   AppInfo,
+  CodeLineRange,
   FileContent,
   FileNode,
   ProjectPage,
   ProjectRecord,
   ProjectStat,
+  RelatedSourceFile,
   RunLog,
   RunState,
   Settings,
@@ -142,6 +144,7 @@ const App = () => {
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [initialLine, setInitialLine] = useState<number | null>(null)
   const [initialMatch, setInitialMatch] = useState<FileSearchRange | null>(null)
+  const [tabHighlights, setTabHighlights] = useState<Record<string, { line: number; ranges: CodeLineRange[] }>>({})
   const [openPaths, setOpenPaths] = useState<string[]>([])
   const fileLoadRequestRef = useRef(0)
   const [recentPaths, setRecentPaths] = useState<string[]>([])
@@ -157,6 +160,19 @@ const App = () => {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
 
   const [dialog, setDialog] = useState<DialogId | null>(null)
+
+  // Đồng bộ lại cài đặt mới nhất từ đĩa khi mở Cài đặt (tránh lệch với thay đổi từ tab Cầu nối AI)
+  useEffect(() => {
+    if (dialog !== 'settings') return
+    void api.store
+      .get()
+      .then((fresh) => {
+        if (fresh?.settings) {
+          setStoreData((prev) => ({ ...prev, settings: fresh.settings }))
+        }
+      })
+      .catch(() => {})
+  }, [dialog])
   const [diagnosisOpen, setDiagnosisOpen] = useState(false)
   const [aiPanelOpen, setAiPanelOpen] = useState(() =>
     readStoredFlag(LAYOUT_KEYS.aiPanel, false),
@@ -456,6 +472,7 @@ const App = () => {
       setSelectedPath(restoredTabs.selectedPath)
       setInitialLine(null)
       setInitialMatch(null)
+      setTabHighlights({})
       setActiveTab(restoredTabs.activeTab)
       setQuery('')
       setLogs([])
@@ -741,6 +758,14 @@ const App = () => {
     setFileLoading(true)
     setInitialLine(line ?? null)
     setInitialMatch(match ?? null)
+    if (!line) {
+      setTabHighlights((prev) => {
+        if (!prev[node.path]) return prev
+        const next = { ...prev }
+        delete next[node.path]
+        return next
+      })
+    }
     addRecentPath(node.path)
     try {
       const content = await api.fs.read(node.path)
@@ -758,9 +783,72 @@ const App = () => {
     }
   }
 
+  const openRelatedSources = async (targets: RelatedSourceFile[]) => {
+    if (!targets || targets.length === 0) return
+
+    // Gom các đoạn highlight theo từng tệp duy nhất (tránh mở trùng tab nếu HTML + CSS nội tuyến nằm chung tệp)
+    const grouped = new Map<string, { line: number; ranges: CodeLineRange[] }>()
+    const orderedPaths: string[] = []
+    for (const target of targets) {
+      const path = target.fullPath
+      if (!path) continue
+      const existing = grouped.get(path)
+      const nextRanges = target.ranges?.length
+        ? target.ranges
+        : [{ startLine: target.lineNumber, endLine: target.lineNumber }]
+      if (existing) {
+        for (const r of nextRanges) {
+          if (!existing.ranges.some((x) => x.startLine === r.startLine && x.endLine === r.endLine)) {
+            existing.ranges.push(r)
+          }
+        }
+      } else {
+        grouped.set(path, { line: target.lineNumber, ranges: [...nextRanges] })
+        orderedPaths.push(path)
+      }
+    }
+    if (orderedPaths.length === 0) return
+
+    setTabHighlights((prev) => {
+      const next = { ...prev }
+      for (const [path, info] of grouped.entries()) {
+        next[path] = info
+      }
+      return next
+    })
+    setOpenPaths((prev) => {
+      const next = [...prev]
+      for (const p of orderedPaths) {
+        if (!next.includes(p)) next.push(p)
+      }
+      return next
+    })
+
+    const primaryPath = orderedPaths[0]
+    const primaryInfo = grouped.get(primaryPath)!
+    const requestId = ++fileLoadRequestRef.current
+    setSelectedPath(primaryPath)
+    setActiveTab('file')
+    setInitialLine(primaryInfo.line)
+    setInitialMatch(null)
+    addRecentPath(primaryPath)
+    setFileLoading(true)
+    try {
+      const content = await api.fs.read(primaryPath)
+      if (requestId !== fileLoadRequestRef.current) return
+      setFile(content)
+    } catch (error) {
+      if (requestId !== fileLoadRequestRef.current) return
+      showToast('err', `Không đọc được tệp ${primaryPath}: ${errorMessage(error)}`)
+    } finally {
+      if (requestId === fileLoadRequestRef.current) setFileLoading(false)
+    }
+  }
+
   const selectTab = (path: string, line?: number, match?: FileSearchRange) => {
     setActiveTab('file')
-    setInitialLine(line ?? null)
+    const savedHighlight = tabHighlights[path]
+    setInitialLine(line ?? savedHighlight?.line ?? null)
     setInitialMatch(match ?? null)
     addRecentPath(path)
     if (path === selectedPath) return
@@ -788,6 +876,12 @@ const App = () => {
   const closeTab = (path: string) => {
     const next = openPaths.filter((item) => item !== path)
     setOpenPaths(next)
+    setTabHighlights((prev) => {
+      if (!prev[path]) return prev
+      const copy = { ...prev }
+      delete copy[path]
+      return copy
+    })
     if (path !== selectedPath) return
     const fallback = next[next.length - 1] ?? null
     if (fallback) {
@@ -1859,6 +1953,8 @@ const App = () => {
               selectedPath={selectedPath}
               initialLine={initialLine}
               initialMatch={initialMatch}
+              highlightRanges={selectedPath ? (tabHighlights[selectedPath]?.ranges ?? null) : null}
+              onOpenRelatedSources={(targets) => void openRelatedSources(targets)}
               query={query}
               onQuery={setQuery}
               onSelectFile={(node, line, match) => void openFile(node, line, match)}

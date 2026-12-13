@@ -41,6 +41,7 @@ import {
 } from '../../shared/designTokens'
 import { readStore, patchStore, patchProject, appendActivity, updateSettings, resetSettings, resetStore, storeFilePath, requireOpenedProject, requireOpenedProjectId } from './store'
 import { startShareServer, stopShareServer, startShareTunnel, syncShareComments } from './shareServer'
+import { findRelatedSources, pickCandidateByOccurrence } from './elementSources'
 import {
   addDevScriptToPkg,
   createIndexHtmlFile,
@@ -115,13 +116,18 @@ import {
 } from './styleSync'
 import {
   cancelChat,
+  clearApiKey,
   clearChatHistory,
+  connectIdeWs,
+  disconnectIdeWs,
+  getIdeWsConfig,
   rewriteChatHistory,
   getChatHistory,
   getConversations,
   removeConversation,
   getStatus,
   listModels,
+  setIdeWsUrl,
   startChat,
   completeAi,
   testConnection,
@@ -132,20 +138,33 @@ import {
   killSwitch,
   saveApiKey,
 } from './ai'
-import { listAuditLogs, clearAuditLogs } from './aiAudit'
+import { listAuditLogs, clearAuditLogs, recordAudit } from './aiAudit'
 import { getCostStats, setTokenBudget, resetCostStats } from './aiCost'
 import { runCliAgent, stopCliAgent, detectInstalledClis, listAgentModels } from './cliBridge'
 import { ideWsBridge } from './ideWsBridge'
 import { buildContextPack } from './aiContext'
-import { acceptChange, listChanges, proposeChange, rejectChange, undoChange } from './aiApply'
+import { applyDirectChange, listChanges, redoChange, undoChange } from './aiApply'
 import { listToolLogs, runTool, TOOL_SCHEMAS } from './aiTools'
+import {
+  getGlobalSkillsDir,
+  getProjectSkillsDir,
+  listSkills,
+  normalizeSkillName,
+  parseSkillMarkdown,
+  removeSkill,
+  saveSkill,
+  toggleSkill,
+} from './aiSkills'
+import { listMcpConfig, saveMcpConfig } from './agentIntegrations'
 import type {
+  AiApplyChangeRequest,
   AiBridgeKind,
   AiChatEntry,
   AiChatStartRequest,
   AiCliRunRequest,
   AiContextRequest,
-  AiProposeChangeRequest,
+  AiMcpServerConfig,
+  AiSkillSaveRequest,
   AiToolCallRequest,
 } from '../../shared/ai'
 import type { FileSearchOptions } from '../../shared/api'
@@ -2602,6 +2621,15 @@ function getInspectorScript(isActive: boolean) {
     window.__PM_INSPECT_ACTIVE = ${isActive ? 'true' : 'false'};
     if (document.documentElement) {
       document.documentElement.style.cursor = window.__PM_INSPECT_ACTIVE ? 'crosshair' : '';
+      if (window.__PM_INSPECT_ACTIVE) {
+        document.documentElement.setAttribute('data-pm-inspect', '1');
+        try {
+          var initSel = window.getSelection && window.getSelection();
+          if (initSel && !initSel.isCollapsed) initSel.removeAllRanges();
+        } catch(e) {}
+      } else {
+        document.documentElement.removeAttribute('data-pm-inspect');
+      }
     }
     // Ngăn chặn việc gắn lặp lại hàng loạt event listeners (mouseover, drop, keydown, click...)
     if (window.__PM_INSPECT_INITIALIZED) {
@@ -2659,12 +2687,21 @@ function getInspectorScript(isActive: boolean) {
     var suppressClickOnce = false;
     var marqueeState = null;
     var pendingDrag = null;
+    var activeDirectMove = false;
+
+    function clearTextSelection() {
+      try {
+        var sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed) sel.removeAllRanges();
+      } catch(err) {}
+    }
 
     function ensureMultiStyle() {
       if (document.getElementById('__pm_multi_style') || !document.head) return;
       var st = document.createElement('style');
       st.id = '__pm_multi_style';
       st.textContent =
+        'html[data-pm-inspect="1"],html[data-pm-inspect="1"] *{-webkit-user-select:none !important;user-select:none !important;}' +
         '[data-pm-multi]{outline:1.5px solid #2b7cd3 !important;outline-offset:-1.5px !important;cursor:move !important;}' +
         '[data-pm-marquee]{position:fixed;z-index:2147483000;border:1.5px solid #2b7cd3;' +
         'background:rgba(43,124,211,0.12);border-radius:2px;pointer-events:none;}';
@@ -2792,9 +2829,13 @@ function getInspectorScript(isActive: boolean) {
     document.addEventListener('mousedown', function(e) {
       window.parent.postMessage({ type: 'PM_IFRAME_MOUSEDOWN', button: e.button }, '*');
       if (!window.__PM_INSPECT_ACTIVE || e.button !== 0) return;
+      // Không preventDefault ở mousedown để giữ focus phím tắt cho iframe;
+      // chặn bôi đen chữ bằng user-select: none + selectstart + xoá selection cũ.
+      clearTextSelection();
       suppressClickOnce = false;
       pendingDrag = null;
       marqueeState = null;
+      activeDirectMove = false;
 
       if (!e.altKey && !e.shiftKey) {
         var hit = findSelectedHit(e.target);
@@ -2822,6 +2863,37 @@ function getInspectorScript(isActive: boolean) {
     }, true);
 
     document.addEventListener('mousemove', function(e) {
+      if (activeDirectMove) {
+        if (e.preventDefault) e.preventDefault();
+        // Nếu người dùng đã thả nút trái chuột ngoài cửa sổ rồi rê chuột quay lại
+        if (typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+          activeDirectMove = false;
+          suppressClickOnce = true;
+          window.parent.postMessage({
+            type: 'PM_DIRECT_MOVE_END',
+            payload: {
+              clientX: e.clientX,
+              clientY: e.clientY,
+              shiftKey: e.shiftKey,
+              altKey: e.altKey,
+              ctrlKey: e.ctrlKey,
+            }
+          }, '*');
+          return;
+        }
+        window.parent.postMessage({
+          type: 'PM_DIRECT_MOVE_UPDATE',
+          payload: {
+            clientX: e.clientX,
+            clientY: e.clientY,
+            shiftKey: e.shiftKey,
+            altKey: e.altKey,
+            ctrlKey: e.ctrlKey,
+          }
+        }, '*');
+        return;
+      }
+
       if (pendingDrag) {
         var pdx = e.clientX - pendingDrag.sx;
         var pdy = e.clientY - pendingDrag.sy;
@@ -2842,6 +2914,7 @@ function getInspectorScript(isActive: boolean) {
             liveItems.push(extractElementInfo(mel));
           }
           if (liveItems.length >= 2) {
+            activeDirectMove = true;
             window.parent.postMessage({
               type: 'PM_START_DIRECT_MOVE',
               payload: {
@@ -2852,6 +2925,9 @@ function getInspectorScript(isActive: boolean) {
                 startClientY: drag.sy,
                 clientX: e.clientX,
                 clientY: e.clientY,
+                shiftKey: e.shiftKey,
+                altKey: e.altKey,
+                ctrlKey: e.ctrlKey,
               }
             }, '*');
             return;
@@ -2866,6 +2942,7 @@ function getInspectorScript(isActive: boolean) {
             innerHTML: drag.target.innerHTML,
           };
         }
+        activeDirectMove = true;
         window.parent.postMessage({
           type: 'PM_START_DIRECT_MOVE',
           payload: {
@@ -2875,6 +2952,9 @@ function getInspectorScript(isActive: boolean) {
             startClientY: drag.sy,
             clientX: e.clientX,
             clientY: e.clientY,
+            shiftKey: e.shiftKey,
+            altKey: e.altKey,
+            ctrlKey: e.ctrlKey,
           }
         }, '*');
         return;
@@ -2901,6 +2981,23 @@ function getInspectorScript(isActive: boolean) {
     }, true);
 
     document.addEventListener('mouseup', function(e) {
+      if (activeDirectMove) {
+        activeDirectMove = false;
+        suppressClickOnce = true;
+        if (e.preventDefault) e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+        window.parent.postMessage({
+          type: 'PM_DIRECT_MOVE_END',
+          payload: {
+            clientX: e.clientX,
+            clientY: e.clientY,
+            shiftKey: e.shiftKey,
+            altKey: e.altKey,
+            ctrlKey: e.ctrlKey,
+          }
+        }, '*');
+        return;
+      }
       if (pendingDrag) {
         pendingDrag = null;
         return;
@@ -2994,6 +3091,20 @@ function getInspectorScript(isActive: boolean) {
       lastSelected = next.length > 0 ? next[next.length - 1] : null;
     }, true);
 
+    window.addEventListener('blur', function() {
+      if (activeDirectMove) {
+        activeDirectMove = false;
+        window.parent.postMessage({
+          type: 'PM_DIRECT_MOVE_END',
+          payload: { canceled: true }
+        }, '*');
+      }
+    });
+
+    document.addEventListener('selectstart', function(e) {
+      if (window.__PM_INSPECT_ACTIVE) e.preventDefault();
+    }, true);
+
     document.addEventListener('dragstart', function(e) {
       if (window.__PM_INSPECT_ACTIVE) e.preventDefault();
     }, true);
@@ -3048,13 +3159,36 @@ function getInspectorScript(isActive: boolean) {
         rawText = el.getAttribute('placeholder') || el.getAttribute('name') || el.getAttribute('type') || el.value || '';
       }
       var snippet = rawText.length > 80 ? rawText.slice(0, 80) + '…' : rawText;
+      var normClass = typeof el.className === 'string' ? el.className.trim() : '';
+      var occurrenceIndex = 0;
+      try {
+        var sameTags = document.body ? document.body.getElementsByTagName(el.tagName) : [];
+        var occ = 0;
+        for (var oi = 0; oi < sameTags.length; oi++) {
+          var cand = sameTags[oi];
+          if (cand === el) {
+            occurrenceIndex = occ;
+            break;
+          }
+          if (rawText) {
+            var candTxt = (cand.innerText || cand.textContent || '').trim();
+            if (candTxt === rawText) occ++;
+          } else if (normClass) {
+            var candCls = typeof cand.className === 'string' ? cand.className.trim() : '';
+            if (candCls === normClass) occ++;
+          } else if (cand.parentElement === el.parentElement) {
+            occ++;
+          }
+        }
+      } catch (err) {}
 
       return {
         uid: uid,
         selector: getUniqueSelector(el),
+        occurrenceIndex: occurrenceIndex,
         tagName: el.tagName.toLowerCase(),
         id: el.id || '',
-        className: typeof el.className === 'string' ? el.className.trim() : '',
+        className: normClass,
         outerHTML: el.outerHTML,
         isLeaf: isLeaf,
         childrenCount: el.children.length,
@@ -3073,6 +3207,7 @@ function getInspectorScript(isActive: boolean) {
           flexDirection: style.flexDirection || 'row',
           alignItems: style.alignItems || 'stretch',
           justifyContent: style.justifyContent || 'flex-start',
+          justifyItems: style.justifyItems || 'normal',
           gap: style.gap || '0px',
           rowGap: style.rowGap || '0px',
           columnGap: style.columnGap || '0px',
@@ -3526,14 +3661,24 @@ function getInspectorScript(isActive: boolean) {
         window.__PM_INSPECT_ACTIVE = !!e.data.enabled;
         if (document.documentElement) {
           document.documentElement.style.cursor = window.__PM_INSPECT_ACTIVE ? 'crosshair' : '';
+          if (window.__PM_INSPECT_ACTIVE) {
+            document.documentElement.setAttribute('data-pm-inspect', '1');
+          } else {
+            document.documentElement.removeAttribute('data-pm-inspect');
+          }
         }
         if (!window.__PM_INSPECT_ACTIVE) {
           marqueeState = null;
           pendingDrag = null;
+          activeDirectMove = false;
           setMultiSelected([], true);
         } else {
           ensureMultiStyle();
+          clearTextSelection();
         }
+      } else if (e.data.type === 'PM_DIRECT_MOVE_DONE') {
+        activeDirectMove = false;
+        pendingDrag = null;
       } else if (e.data.type === 'PM_CLEAR_MULTI_SELECTION') {
         setMultiSelected([], true);
         if (!e.data.keepLastSelected) lastSelected = null;
@@ -3570,7 +3715,9 @@ function getInspectorScript(isActive: boolean) {
           console.warn('[PixelMind] Không tìm thấy phần tử mục tiêu:', payload.target);
           return; // TUYỆT ĐỐI DỪNG LẠI, KHÔNG GÁN NHẦM LÊN PHẦN TỬ KHÁC!
         }
-        lastSelected = targetEl;
+        if (!payload.silent) {
+          lastSelected = targetEl;
+        }
 
         if (styles) {
           // Nếu phần tử đang là inline, tự động đổi sang inline-block để nhận width, height
@@ -4550,10 +4697,25 @@ function getInspectorScript(isActive: boolean) {
           var pr2 = pEl2 ? pEl2.getBoundingClientRect() : null;
           var directParent = aEl.parentElement;
           var parentContentWidth = 0;
+          var parentContentBox = null;
           if (directParent) {
             var pcs = window.getComputedStyle(directParent);
-            var pad = (parseFloat(pcs.paddingLeft) || 0) + (parseFloat(pcs.paddingRight) || 0);
-            parentContentWidth = Math.max(0, directParent.clientWidth - pad);
+            var padL = parseFloat(pcs.paddingLeft) || 0;
+            var padR = parseFloat(pcs.paddingRight) || 0;
+            var padT = parseFloat(pcs.paddingTop) || 0;
+            var padB = parseFloat(pcs.paddingBottom) || 0;
+            var borL = parseFloat(pcs.borderLeftWidth) || 0;
+            var borR = parseFloat(pcs.borderRightWidth) || 0;
+            var borT = parseFloat(pcs.borderTopWidth) || 0;
+            var borB = parseFloat(pcs.borderBottomWidth) || 0;
+            parentContentWidth = Math.max(0, directParent.clientWidth - padL - padR);
+            var dpr = directParent.getBoundingClientRect();
+            parentContentBox = {
+              left: dpr.left + borL + padL,
+              top: dpr.top + borT + padT,
+              width: Math.max(0, dpr.width - borL - borR - padL - padR),
+              height: Math.max(0, dpr.height - borT - borB - padT - padB)
+            };
           }
           out.push({
             uid: aUids[ai],
@@ -4562,11 +4724,13 @@ function getInspectorScript(isActive: boolean) {
             curTop: parseFloat(ac.top) || 0,
             position: ac.position,
             display: ac.display,
+            flexDirection: ac.flexDirection || 'row',
             isAbsolute: isAbs,
             parentRect: pr2 ? { left: pr2.left, top: pr2.top, right: pr2.right, bottom: pr2.bottom, width: pr2.width, height: pr2.height } : null,
             parentClientWidth: pEl2 ? pEl2.clientWidth : 0,
             parentClientHeight: pEl2 ? pEl2.clientHeight : 0,
-            parentContentWidth: parentContentWidth
+            parentContentWidth: parentContentWidth,
+            parentContentBox: parentContentBox
           });
         }
         return out;
@@ -5395,8 +5559,9 @@ async function scanProjectForSource(
   className?: string,
   currentPath?: string,
   id?: string,
-  _selector?: string,
-  domPath?: string
+  selector?: string,
+  domPath?: string,
+  occurrenceIndex?: number
 ): Promise<{ filePath: string; fullPath: string; lineNumber: number; lineContent: string } | null> {
   const exts = [
     '.cshtml', '.razor',
@@ -5678,18 +5843,42 @@ async function scanProjectForSource(
 
   await walk(rootDir)
   if (candidates.length === 0) return null
-  candidates.sort((a, b) => b.score - a.score)
-  const best = candidates[0]
-  return best.score >= 40 ? best : null
+  const best = pickCandidateByOccurrence(candidates, occurrenceIndex, selector)
+  return best && best.score >= 40 ? best : null
 }
 
 ipcMain.handle(
   'inspect:locate-source',
-  async (e, { projectPath, textSnippet, tagName, className, currentPath, id, selector, domPath }) => {
+  async (e, { projectPath, textSnippet, tagName, className, currentPath, id, selector, domPath, occurrenceIndex }) => {
     assertTrustedIpcSender(e)
     if (!projectPath) return null
     const safeProjectPath = await assertOpenedProjectDir(projectPath)
-    return await scanProjectForSource(safeProjectPath, textSnippet, tagName, className, currentPath, id, selector, domPath)
+    return await scanProjectForSource(safeProjectPath, textSnippet, tagName, className, currentPath, id, selector, domPath, occurrenceIndex)
+  }
+)
+
+ipcMain.handle(
+  'inspect:locate-related-sources',
+  async (e, { projectPath, textSnippet, tagName, className, currentPath, id, selector, domPath, outerHTML, occurrenceIndex }) => {
+    assertTrustedIpcSender(e)
+    if (!projectPath) return []
+    const safeProjectPath = await assertOpenedProjectDir(projectPath)
+    const primary = await scanProjectForSource(
+      safeProjectPath,
+      textSnippet,
+      tagName,
+      className,
+      currentPath,
+      id,
+      selector,
+      domPath,
+      occurrenceIndex
+    )
+    return await findRelatedSources(
+      safeProjectPath,
+      { textSnippet, tagName, className, currentPath, id, selector, domPath, outerHTML, occurrenceIndex },
+      primary
+    )
   }
 )
 
@@ -6248,17 +6437,17 @@ ipcMain.handle('ai:status', async (_e, projectPath?: string) => {
   }
 })
 
-ipcMain.handle('ai:models', async (_e, projectPath?: string) => {
+ipcMain.handle('ai:models', async (_e, projectPath?: string, bridge?: AiBridgeKind) => {
   try {
-    return await listModels(projectPath)
+    return await listModels(projectPath, bridge)
   } catch {
     return []
   }
 })
 
-ipcMain.handle('ai:test', async (_e, projectPath?: string) => {
+ipcMain.handle('ai:test', async (_e, projectPath?: string, bridge?: AiBridgeKind) => {
   try {
-    return await testConnection(projectPath)
+    return await testConnection(projectPath, bridge)
   } catch (error) {
     return {
       ok: false,
@@ -6288,9 +6477,10 @@ ipcMain.handle(
       prompt: string
       system?: string
       projectPath?: string
+      bridge?: AiBridgeKind
       images?: Array<{ name: string; dataUrl: string }>
     },
-  ) => completeAi(payload.prompt, payload.system, payload.projectPath, payload.images),
+  ) => completeAi(payload.prompt, payload.system, payload.projectPath, payload.images, payload.bridge),
 )
 
 ipcMain.handle('ai:cancel', async (_e, id: string) => cancelChat(id))
@@ -6323,42 +6513,189 @@ ipcMain.handle('ai:context', async (_e, request: AiContextRequest) => {
 
 ipcMain.handle('ai:changes:list', async (_e, projectId: string) => listChanges(projectId))
 
-ipcMain.handle('ai:changes:propose', async (_e, request: AiProposeChangeRequest) => {
+ipcMain.handle('ai:changes:apply', async (event, request: AiApplyChangeRequest) => {
+  assertTrustedIpcSender(event)
   await requireOpenedProject(request.projectPath)
-  return proposeChange(request)
+  return applyDirectChange(request)
 })
 
-ipcMain.handle('ai:changes:accept', async (_e, projectId: string, changeId: string) => {
+ipcMain.handle('ai:changes:undo', async (event, projectId: string, changeId: string, force = false) => {
+  assertTrustedIpcSender(event)
   await requireOpenedProjectId(projectId)
-  return acceptChange(projectId, changeId)
+  return undoChange(projectId, changeId, force)
 })
 
-ipcMain.handle('ai:changes:reject', async (_e, projectId: string, changeId: string) => {
+ipcMain.handle('ai:changes:redo', async (event, projectId: string, changeId: string, force = false) => {
+  assertTrustedIpcSender(event)
   await requireOpenedProjectId(projectId)
-  return rejectChange(projectId, changeId)
-})
-
-ipcMain.handle('ai:changes:undo', async (_e, projectId: string, changeId: string) => {
-  await requireOpenedProjectId(projectId)
-  return undoChange(projectId, changeId)
+  return redoChange(projectId, changeId, force)
 })
 
 ipcMain.handle('ai:changes:diff-stats', async (_e, projectPath: string) => {
   return getGitDiffStats(projectPath)
 })
 
-ipcMain.handle('ai:changes:git-revert', async (_e, projectPath: string, files?: string[]) => {
+ipcMain.handle('ai:changes:git-revert', async (event, projectPath: string, files?: string[]) => {
+  assertTrustedIpcSender(event)
   await requireOpenedProject(projectPath)
   return gitRevertFiles(projectPath, files)
 })
 
 ipcMain.handle('ai:tools:list', async () => TOOL_SCHEMAS)
 
-ipcMain.handle('ai:tools:run', async (_e, request: AiToolCallRequest) => runTool(request))
+ipcMain.handle('ai:tools:run', async (event, request: AiToolCallRequest) => {
+  assertTrustedIpcSender(event)
+  return runTool(request)
+})
 
 ipcMain.handle('ai:tools:logs', async (_e, projectId?: string) => listToolLogs(projectId))
 
-/* ── Chặng 5: Agent / Anti Gravity Bridge & Kill-Switch ── */
+/* ── Skills (Global & Project — Antigravity Progressive Disclosure) ── */
+ipcMain.handle('ai:skills:list', async (_e, projectPath?: string) => {
+  const store = await readStore().catch(() => null)
+  const discoverExternal = store?.settings?.aiDiscoverAntigravitySkills === true
+  return listSkills(projectPath, { discoverExternal })
+})
+
+ipcMain.handle('ai:skills:save', async (event, request: AiSkillSaveRequest) => {
+  assertTrustedIpcSender(event)
+  if (request.scope === 'project') {
+    if (!request.projectPath) throw new Error('Chưa mở dự án để lưu Project Skill.')
+    await requireOpenedProject(request.projectPath)
+  }
+  const store = await readStore().catch(() => null)
+  const discoverExternal = store?.settings?.aiDiscoverAntigravitySkills === true
+  const list = await saveSkill(request, { discoverExternal })
+  void recordAudit({
+    type: 'skill',
+    summary: `Lưu skill "${request.name}" (${request.scope === 'project' ? 'Dự án' : 'Toàn cục'})`,
+    ok: true,
+  })
+  return list
+})
+
+ipcMain.handle('ai:skills:toggle', async (event, id: string, enabled: boolean, projectPath?: string) => {
+  assertTrustedIpcSender(event)
+  const store = await readStore().catch(() => null)
+  const discoverExternal = store?.settings?.aiDiscoverAntigravitySkills === true
+  return toggleSkill(id, enabled, projectPath, { discoverExternal })
+})
+
+ipcMain.handle(
+  'ai:skills:remove',
+  async (event, scope: 'project' | 'global', name: string, projectPath?: string) => {
+    assertTrustedIpcSender(event)
+    if (scope === 'project') {
+      if (!projectPath) throw new Error('Chưa mở dự án để xoá Project Skill.')
+      await requireOpenedProject(projectPath)
+    }
+    const store = await readStore().catch(() => null)
+    const discoverExternal = store?.settings?.aiDiscoverAntigravitySkills === true
+    const list = await removeSkill(scope, name, projectPath, { discoverExternal })
+    void recordAudit({
+      type: 'skill',
+      summary: `Xoá skill "${name}" (${scope === 'project' ? 'Dự án' : 'Toàn cục'})`,
+      ok: true,
+    })
+    return list
+  },
+)
+
+ipcMain.handle(
+  'ai:skills:import',
+  async (event, scope: 'project' | 'global', projectPath?: string) => {
+    assertTrustedIpcSender(event)
+    if (scope === 'project') {
+      if (!projectPath) throw new Error('Chưa mở dự án để nhập Project Skill.')
+      await requireOpenedProject(projectPath)
+    }
+    const win = BrowserWindow.fromWebContents(event.sender) ?? BrowserWindow.getFocusedWindow()
+    const pickOpts: OpenDialogOptions = {
+      title: 'Chọn tệp SKILL.md hoặc Markdown để nhập làm Skill',
+      properties: ['openFile'],
+      filters: [{ name: 'Markdown Skill', extensions: ['md', 'markdown', 'txt'] }],
+    }
+    const res = win ? await dialog.showOpenDialog(win, pickOpts) : await dialog.showOpenDialog(pickOpts)
+    if (res.canceled || !res.filePaths.length) return { canceled: true }
+
+    try {
+      const pickedFile = res.filePaths[0]
+      const raw = await fs.readFile(pickedFile, 'utf8')
+      const base = basename(pickedFile, extname(pickedFile))
+      const fallback = base.toLowerCase() === 'skill' ? basename(dirname(pickedFile)) : base
+      const parsed = parseSkillMarkdown(raw, fallback)
+      const safeName = normalizeSkillName(parsed.name || fallback)
+      const store = await readStore().catch(() => null)
+      const discoverExternal = store?.settings?.aiDiscoverAntigravitySkills === true
+      const skills = await saveSkill(
+        {
+          scope,
+          projectPath,
+          name: safeName,
+          description: parsed.description,
+          content: parsed.content,
+          enabled: true,
+        },
+        { discoverExternal },
+      )
+      void recordAudit({
+        type: 'skill',
+        summary: `Nhập skill "${safeName}" từ tệp (${scope === 'project' ? 'Dự án' : 'Toàn cục'})`,
+        ok: true,
+        detail: pickedFile,
+      })
+      return { canceled: false, skills, importedName: safeName }
+    } catch (error) {
+      return { canceled: false, error: (error as Error).message }
+    }
+  },
+)
+
+ipcMain.handle(
+  'ai:skills:open-folder',
+  async (event, scope: 'project' | 'global', projectPath?: string) => {
+    assertTrustedIpcSender(event)
+    let dir: string
+    if (scope === 'project') {
+      if (!projectPath) return false
+      await requireOpenedProject(projectPath)
+      dir = await getProjectSkillsDir(projectPath)
+    } else {
+      dir = await getGlobalSkillsDir()
+    }
+    await fs.mkdir(dir, { recursive: true })
+    await shell.openPath(dir)
+    return true
+  },
+)
+
+/* ── MCP Servers (Global & Project) ── */
+ipcMain.handle('ai:mcp:list', async (_e, projectPath?: string) => listMcpConfig(projectPath))
+
+ipcMain.handle(
+  'ai:mcp:save',
+  async (
+    event,
+    scope: 'global' | 'project',
+    servers: AiMcpServerConfig[],
+    projectPath?: string,
+  ) => {
+    assertTrustedIpcSender(event)
+    if (scope === 'project') {
+      if (!projectPath) throw new Error('Chưa mở dự án để lưu MCP dự án.')
+      await requireOpenedProject(projectPath)
+    }
+    const res = await saveMcpConfig(scope, servers, projectPath)
+    void recordAudit({
+      type: 'bridge',
+      summary: `Cập nhật ${servers.length} MCP server (${scope === 'project' ? 'Dự án' : 'Toàn cục'})`,
+      ok: true,
+    })
+    return res
+  },
+)
+
+/* ── Agent / Bridges & Kill-Switch ── */
 ipcMain.handle('ai:kill-switch', async () => killSwitch())
 
 ipcMain.handle('ai:bridges:getActive', async () => getActiveBridge())
@@ -6402,9 +6739,15 @@ ipcMain.handle('ai:cli:detect', async (_e, force?: boolean) => detectInstalledCl
 
 ipcMain.handle('ai:cli:models', async (_e, id: string) => listAgentModels(id))
 
-ipcMain.handle('ai:key:save', async (_e, key: string, provider?: string) =>
-  saveApiKey(key, provider as never),
-)
+ipcMain.handle('ai:key:save', async (event, key: string, provider?: 'openai' | 'gemini') => {
+  assertTrustedIpcSender(event)
+  return saveApiKey(key, provider)
+})
+
+ipcMain.handle('ai:key:clear', async (event, provider?: 'openai' | 'gemini' | 'all') => {
+  assertTrustedIpcSender(event)
+  return clearApiKey(provider)
+})
 
 ipcMain.handle('ai:ws:send', async (event, message: unknown) => {
   assertTrustedIpcSender(event)
@@ -6412,6 +6755,24 @@ ipcMain.handle('ai:ws:send', async (event, message: unknown) => {
 })
 
 ipcMain.handle('ai:ws:status', async () => ideWsBridge.ping())
+
+ipcMain.handle('ai:ws:config', async () => getIdeWsConfig())
+
+ipcMain.handle('ai:ws:set-url', async (event, url: string) => {
+  assertTrustedIpcSender(event)
+  return setIdeWsUrl(url)
+})
+
+ipcMain.handle('ai:ws:connect', async (event, projectPath: string, projectId?: string) => {
+  assertTrustedIpcSender(event)
+  await requireOpenedProject(projectPath)
+  return connectIdeWs(projectPath, projectId)
+})
+
+ipcMain.handle('ai:ws:disconnect', async (event) => {
+  assertTrustedIpcSender(event)
+  return disconnectIdeWs()
+})
 
 async function fileExists(path: string): Promise<boolean> {
   try {

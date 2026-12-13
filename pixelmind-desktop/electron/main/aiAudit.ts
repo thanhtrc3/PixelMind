@@ -1,18 +1,24 @@
-import { app } from 'electron'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { AiAuditEntry } from '../../shared/ai'
+import type { AiAuditEntry } from '../../shared/ai.ts'
 
 const safeId = (val?: string): string => (val || '_global').replace(/[^a-zA-Z0-9._-]/g, '_')
 
-const auditFilePath = (projectId?: string): string => {
-  const dir = join(app.getPath('userData'), 'pixelmind-ai', safeId(projectId))
+async function resolveUserDataDir(explicit?: string): Promise<string> {
+  if (explicit) return explicit
+  const electron = await import('electron')
+  return electron.app.getPath('userData')
+}
+
+const auditFilePath = (userDataDir: string, projectId?: string): string => {
+  const dir = join(userDataDir, 'pixelmind-ai', safeId(projectId))
   return join(dir, 'audit.jsonl')
 }
 
 export async function recordAudit(
   entry: Omit<AiAuditEntry, 'id' | 'at'> & { at?: number },
+  options?: { userDataDir?: string },
 ): Promise<AiAuditEntry> {
   const fullEntry: AiAuditEntry = {
     id: `audit-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`,
@@ -21,13 +27,14 @@ export async function recordAudit(
   }
 
   try {
-    const file = auditFilePath(entry.projectId)
+    const userDataDir = await resolveUserDataDir(options?.userDataDir)
+    const file = auditFilePath(userDataDir, entry.projectId)
     await fs.mkdir(join(file, '..'), { recursive: true })
     await fs.appendFile(file, `${JSON.stringify(fullEntry)}\n`, 'utf8')
 
     // Đồng thời lưu vào log tổng hợp global nếu là log của dự án cụ thể
     if (entry.projectId) {
-      const globalFile = auditFilePath(undefined)
+      const globalFile = auditFilePath(userDataDir, undefined)
       await fs.mkdir(join(globalFile, '..'), { recursive: true })
       await fs.appendFile(globalFile, `${JSON.stringify(fullEntry)}\n`, 'utf8')
     }
@@ -38,9 +45,13 @@ export async function recordAudit(
   return fullEntry
 }
 
-export async function listAuditLogs(projectId?: string): Promise<AiAuditEntry[]> {
+export async function listAuditLogs(
+  projectId?: string,
+  options?: { userDataDir?: string },
+): Promise<AiAuditEntry[]> {
   try {
-    const file = auditFilePath(projectId)
+    const userDataDir = await resolveUserDataDir(options?.userDataDir)
+    const file = auditFilePath(userDataDir, projectId)
     const text = await fs.readFile(file, 'utf8')
     const list: AiAuditEntry[] = []
     for (const line of text.split('\n')) {
@@ -50,19 +61,22 @@ export async function listAuditLogs(projectId?: string): Promise<AiAuditEntry[]>
         list.push(JSON.parse(trimmed) as AiAuditEntry)
       } catch {}
     }
-    return list.reverse().slice(0, 100)
+    return list.reverse().slice(0, 250)
   } catch {
     return []
   }
 }
 
-export async function clearAuditLogs(projectId?: string): Promise<boolean> {
+export async function clearAuditLogs(
+  projectId?: string,
+  options?: { userDataDir?: string },
+): Promise<boolean> {
   try {
-    const file = auditFilePath(projectId)
+    const userDataDir = await resolveUserDataDir(options?.userDataDir)
+    const file = auditFilePath(userDataDir, projectId)
     await fs.unlink(file)
     return true
   } catch {
     return false
   }
 }
-
