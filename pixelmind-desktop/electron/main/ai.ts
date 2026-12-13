@@ -58,7 +58,7 @@ const DEFAULTS: Record<AiProvider, { baseUrl: string; model: string }> = {
   openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
   gemini: {
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.5-flash-lite',
   },
   ollama: { baseUrl: 'http://localhost:11434/v1', model: 'qwen2.5-coder' },
 }
@@ -342,7 +342,13 @@ export function resolveProviderCloudConfig(
       : settings?.aiOpenaiModel || (settings?.aiProvider === 'openai' ? settings?.aiModel : '')
 
   let model = (providerRawModel || defaults.model).trim()
-  if (!model || model === 'aistudio' || model === 'gemini-3.5-flash-lite') {
+  if (
+    !model ||
+    model === 'aistudio' ||
+    model === 'gemini-2.5-flash-lite' ||
+    model === 'gemini-2.5-flash' ||
+    model === 'gemini-2.0-flash'
+  ) {
     model = defaults.model
   }
   if (provider === 'gemini' && model === 'gpt-4o-mini') {
@@ -798,16 +804,23 @@ async function streamCompletion(
   }
 
   try {
-    const response = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-        ...authHeaders(keyValue),
-      },
-      body: JSON.stringify(body),
-      signal: local.signal,
-    })
+    // Thử lại tối đa 3 lần khi máy chủ AI trả 503 (quá tải tạm thời).
+    let response: Response | null = null
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      response = await fetch(`${config.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+          ...authHeaders(keyValue),
+        },
+        body: JSON.stringify(body),
+        signal: local.signal,
+      })
+      if (response.status !== 503 || attempt === 2) break
+      await new Promise((resolve) => setTimeout(resolve, 2500))
+    }
+    if (!response) throw new Error('Không nhận được phản hồi từ máy chủ AI.')
 
     if (!response.ok) {
       const text = await response.text().catch(() => '')

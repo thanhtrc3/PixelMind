@@ -240,7 +240,7 @@ const SettingsDialog = ({
           ? {
               aiBaseUrl:
                 settings.aiGeminiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai',
-              aiModel: settings.aiGeminiModel || 'gemini-2.5-flash',
+              aiModel: settings.aiGeminiModel || 'gemini-3.5-flash-lite',
             }
           : {
               aiBaseUrl: settings.aiOpenaiBaseUrl || 'https://api.openai.com/v1',

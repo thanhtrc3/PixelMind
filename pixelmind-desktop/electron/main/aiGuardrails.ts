@@ -10,6 +10,11 @@ const SECRET_REPLACERS: Array<{ pattern: RegExp; replace: (...args: string[]) =>
     pattern: /\b(sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b/g,
     replace: (match) => `${match.slice(0, 3)}••••[REDACTED]`,
   },
+  // Google AI Studio / Gemini Express API keys: AIza... và AQ....
+  {
+    pattern: /\b(AIza[0-9A-Za-z_-]{30,}|AQ\.[A-Za-z0-9_-]{30,})\b/g,
+    replace: (match) => `${match.slice(0, 3)}••••[REDACTED]`,
+  },
   // Bearer tokens
   {
     pattern: /\b(Bearer\s+)[A-Za-z0-9._~+/-]{20,}\b/gi,

@@ -427,6 +427,8 @@ function readContentBlocks(content: unknown): ParsedChunk[] {
   return out
 }
 
+const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+
 function parseEvent(
   format: AgentStreamFormat,
   obj: Record<string, unknown>,
@@ -490,6 +492,35 @@ function parseEvent(
     return out
   }
 
+  if (format === 'gemini-json') {
+    if (type === 'message' && obj.role === 'assistant' && typeof obj.content === 'string' && obj.content) {
+      state.sawText = true
+      out.push({ kind: 'text', text: obj.content })
+    } else if (type === 'tool_result') {
+      out.push({
+        kind: 'tool',
+        name: String(obj.tool_name ?? obj.tool_id ?? 'tool'),
+        status: obj.status === 'error' ? 'error' : 'ok',
+      })
+    } else if (type === 'error') {
+      const message = obj.message ?? (obj.error as Record<string, unknown> | undefined)?.message
+      if (typeof message === 'string') out.push({ kind: 'text', text: `\n⚠️ ${stripAnsi(message)}\n` })
+    } else if (type === 'result') {
+      const stats = obj.stats as Record<string, unknown> | undefined
+      if (stats) {
+        const promptTokens = Number(stats.input_tokens ?? 0) || 0
+        const completionTokens = Number(stats.output_tokens ?? 0) || 0
+        if (promptTokens || completionTokens) out.push({ kind: 'usage', promptTokens, completionTokens })
+      }
+      const text = obj.response ?? obj.result ?? obj.text
+      if (!state.sawText && typeof text === 'string' && text) {
+        state.sawText = true
+        out.push({ kind: 'text', text })
+      }
+    }
+    return out
+  }
+
   // claude-json / cursor-json / qoder-json: dùng message.content blocks.
   if (type === 'assistant' || type === 'message' || type === 'agent_message') {
     const message = obj.message as Record<string, unknown> | undefined
@@ -532,12 +563,12 @@ function createStreamParser(format: AgentStreamFormat) {
 
     if (format === 'plain') {
       state.sawText = true
-      return [{ kind: 'text', text: `${rawLine}\n` }]
+      return [{ kind: 'text', text: `${stripAnsi(rawLine)}\n` }]
     }
 
     if (!line.startsWith('{') && !line.startsWith('[')) {
       // Banner / log không phải JSON — vẫn hiển thị để không mất thông tin.
-      return [{ kind: 'text', text: `${line}\n` }]
+      return [{ kind: 'text', text: `${stripAnsi(line)}\n` }]
     }
 
     try {
@@ -722,7 +753,7 @@ export function runAgent(
       })
 
       proc.stderr?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8')
+        const text = stripAnsi(chunk.toString('utf8'))
         onEvent({ id, type: 'stderr', text })
       })
 
