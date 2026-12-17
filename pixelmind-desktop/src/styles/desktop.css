@@ -827,45 +827,37 @@ body.pm-resizing-inspector * {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 30px;
+  height: 32px;
   padding: 0 10px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   font-size: 11px;
   color: var(--text-3);
   flex: none;
-}
-.pm-viewer__hd .path {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+.pm-viewer__hd > :not(.pm-viewer__crumb):not(.grow) {
+  flex-shrink: 0;
   white-space: nowrap;
-  direction: rtl;
-  text-align: left;
 }
-.pm-viewer__hd .grow {
-  flex: 1;
-}
-
-/* ── Breadcrumb phân cấp đường dẫn tệp ── */
-.pm-viewer__breadcrumb {
+.pm-viewer__crumb {
   display: flex;
   align-items: center;
   gap: 5px;
-  height: 25px;
-  padding: 0 10px;
-  background: var(--panel-2, #18191f);
-  border-bottom: 1px solid var(--line);
-  font-size: 11px;
-  color: var(--text-3);
-  user-select: none;
+  min-width: 0;
+  flex-shrink: 1;
   overflow-x: auto;
-  flex: none;
+  scrollbar-width: none;
+  user-select: none;
 }
-.pm-viewer__breadcrumb::-webkit-scrollbar {
-  height: 2px;
+.pm-viewer__crumb::-webkit-scrollbar {
+  display: none;
 }
+.pm-viewer__hd .grow {
+  flex: 1;
+  min-width: 8px;
+}
+
 .pm-breadcrumb-root-icon {
   color: var(--accent);
   flex-shrink: 0;
@@ -874,13 +866,14 @@ body.pm-resizing-inspector * {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex-shrink: 0;
 }
 .pm-breadcrumb-sep {
   opacity: 0.45;
   flex-shrink: 0;
 }
 .pm-breadcrumb-icon {
-  color: var(--text-2);
+  color: var(--accent);
   flex-shrink: 0;
 }
 .pm-breadcrumb-text {
@@ -888,29 +881,13 @@ body.pm-resizing-inspector * {
   transition: color 0.15s ease;
   white-space: nowrap;
 }
-.pm-breadcrumb-text.is-folder:hover {
+.pm-breadcrumb-text:hover {
   color: var(--text);
   text-decoration: underline;
 }
 .pm-breadcrumb-text.is-file {
   color: var(--text);
   font-weight: 500;
-}
-.pm-breadcrumb-copy-btn {
-  background: transparent;
-  border: none;
-  color: var(--text-3);
-  cursor: pointer;
-  padding: 2px 4px;
-  border-radius: 4px;
-  display: inline-flex;
-  align-items: center;
-  opacity: 0.6;
-  transition: opacity 0.15s, color 0.15s;
-}
-.pm-breadcrumb-copy-btn:hover {
-  opacity: 1;
-  color: var(--text);
 }
 
 .pm-viewer__body {

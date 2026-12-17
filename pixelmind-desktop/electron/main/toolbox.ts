@@ -991,6 +991,56 @@ function mutateDelete(
   return buildPreview(fullPath, projectPath, content, text, start, end, start, range)
 }
 
+function mutateWrap(
+  fullPath: string,
+  projectPath: string,
+  content: string,
+  range: ElementRangeInfo,
+  payload: ToolboxMutationPayload,
+): MutationPreview {
+  if (isLayoutOutletRange(content, range, fullPath)) {
+    return {
+      success: false,
+      error: layoutOutletError('bọc', range.tagName),
+    }
+  }
+  const rawTag = String(payload.tagName || 'div').trim().toLowerCase()
+  const wrapperTag = /^[a-z][a-z0-9-]*$/.test(rawTag) ? rawTag : 'div'
+  const block = content.slice(range.startOffset, range.endOffset)
+  const eol = content.includes('\r\n') ? '\r\n' : '\n'
+
+  if (!isStandaloneOnLine(content, range.startOffset, range.endOffset)) {
+    const wrapped = `<${wrapperTag}>${block}</${wrapperTag}>`
+    const text = content.slice(0, range.startOffset) + wrapped + content.slice(range.endOffset)
+    return buildPreview(
+      fullPath,
+      projectPath,
+      content,
+      text,
+      range.startOffset,
+      range.endOffset,
+      range.startOffset + wrapped.length,
+      range,
+    )
+  }
+
+  const normalizedBlock = block.replace(/\r\n/g, '\n')
+  const innerIndent = `${range.indent}  `
+  const indentedInner = reindentBlock(normalizedBlock, range.indent, innerIndent)
+  const wrapped = `<${wrapperTag}>${eol}${indentedInner.replace(/\n/g, eol)}${eol}${range.indent}</${wrapperTag}>`
+  const text = content.slice(0, range.startOffset) + wrapped + content.slice(range.endOffset)
+  return buildPreview(
+    fullPath,
+    projectPath,
+    content,
+    text,
+    range.startOffset,
+    range.endOffset,
+    range.startOffset + wrapped.length,
+    range,
+  )
+}
+
 function mutateDuplicate(
   fullPath: string,
   projectPath: string,
@@ -1520,6 +1570,9 @@ export async function runToolboxMutation(payload: ToolboxMutationPayload): Promi
       break
     case 'duplicate':
       preview = mutateDuplicate(fullPath, projectPath, content, range as ElementRangeInfo)
+      break
+    case 'wrap':
+      preview = mutateWrap(fullPath, projectPath, content, range as ElementRangeInfo, payload)
       break
     case 'attributes':
       preview = mutateAttributes(fullPath, projectPath, content, range as ElementRangeInfo, payload, framework)

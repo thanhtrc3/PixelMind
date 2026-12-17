@@ -296,6 +296,7 @@
    ═══════════════════════════════════════════════════ */
 .canvas__stage {
   flex: 1;
+  min-height: 0;
   position: relative;
   overflow: hidden;
   background-color: #0b0c10;
@@ -588,6 +589,10 @@
   bottom: -21px;
 }
 
+.canvas:has(.canvas__breadcrumb) .canvas__toast {
+  bottom: 38px;
+}
+
 .canvas__inspect-selected-tag {
   position: static;
   padding: 1px 6px;
@@ -601,6 +606,176 @@
   font-weight: 600;
   white-space: nowrap;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+}
+
+.canvas__inspect-bar-btn {
+  pointer-events: auto;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: var(--classic-accent, #2b7cd3);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+  transition: filter 100ms ease, transform 100ms ease;
+}
+
+.canvas__inspect-bar-btn:hover {
+  filter: brightness(1.18);
+  transform: translateY(-0.5px);
+}
+
+.canvas__toolbar-hidden-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.canvas__toolbar-hidden-btn:hover {
+  background: rgba(245, 158, 11, 0.28);
+  color: #fbbf24;
+}
+
+/* Thanh đường dẫn DOM Breadcrumb ở đáy Canvas */
+.canvas__breadcrumb {
+  height: 26px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 10px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--text-2);
+  z-index: 12;
+  overflow: hidden;
+}
+
+.canvas__crumb-trail {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.canvas__crumb-trail::-webkit-scrollbar {
+  display: none;
+}
+
+.canvas__crumb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.canvas__crumb-root {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  color: var(--text-3);
+  padding: 0 3px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.canvas__crumb-sep {
+  color: var(--text-3);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.canvas__crumb-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  height: 19px;
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.canvas__crumb-btn:hover {
+  background: var(--classic-accent-soft, rgba(43, 124, 211, 0.16));
+  color: var(--text);
+}
+
+.canvas__crumb-btn.is-current {
+  background: var(--classic-accent-soft, rgba(43, 124, 211, 0.18));
+  color: var(--classic-accent, #3b82f6);
+  font-weight: 700;
+}
+
+.canvas__crumb-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.canvas__crumb-hidden-btn {
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+  font-size: 10.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.canvas__crumb-hidden-btn:hover {
+  background: rgba(245, 158, 11, 0.25);
+}
+
+.canvas__crumb-xray {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+}
+
+.canvas__crumb-hint {
+  font-size: 10px;
+  color: var(--text-3);
+  white-space: nowrap;
+  opacity: 0.85;
 }
 
 /* 8 điểm neo co giãn (Resize handles — mảnh gọn 7×7px) */

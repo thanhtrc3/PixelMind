@@ -36,6 +36,7 @@ import type {
 import { parseRunError } from '../lib/errorParser'
 import type { FileSearchRange } from '../../shared/api'
 import { toWorkspaceCanvasSettings } from '../lib/canvasSettings'
+import type { CanvasElementLocateHint } from '../lib/canvasQol'
 import { editorBuffer } from '../lib/editorBuffer'
 import {
   LAYOUT_KEYS,
@@ -250,6 +251,15 @@ const WorkspaceView = ({
   }>({ seq: 0, action: 'toggle' })
   // Chế độ tập trung toàn màn hình Canvas (ẩn cả cây tệp và sidebar)
   const [focusCanvas, setFocusCanvas] = useState(false)
+  // Hàng đợi 1 phần tử khi chuyển từ FileViewer (Code) → CanvasArea (vì CanvasArea bị unmount lúc xem code)
+  const locateSeqRef = useRef(0)
+  const [pendingLocateInCanvas, setPendingLocateInCanvas] = useState<{
+    seq: number
+    hint: CanvasElementLocateHint
+  } | null>(null)
+  useEffect(() => {
+    setPendingLocateInCanvas(null)
+  }, [project?.id])
 
   // Kích thước panel đã lưu theo từng dự án (đọc một lần khi mở; đổi dự án sẽ nạp lại).
   const [initialPanelSizes] = useState<PanelSizeMap>(() => readPanelSizes(project?.id))
@@ -1040,6 +1050,8 @@ const WorkspaceView = ({
                       syncCanvasToTree={settings.syncCanvasToTree !== false}
                       canvasGrid={settings.canvasGrid !== false}
                       onOpenRelatedSources={onOpenRelatedSources}
+                      pendingLocateInCanvas={pendingLocateInCanvas}
+                      onLocateInCanvasHandled={() => setPendingLocateInCanvas(null)}
                     />
                   ) : (
                     <FileViewer
@@ -1054,6 +1066,11 @@ const WorkspaceView = ({
                       onOpenExternal={onOpenFileExternal}
                       onShowInFolder={onShowInFolder}
                       onShowToast={onShowToast}
+                      onLocateInCanvas={(hint) => {
+                        locateSeqRef.current += 1
+                        setPendingLocateInCanvas({ seq: locateSeqRef.current, hint })
+                        onActiveTab('preview')
+                      }}
                       fontSize={settings.editorFontSize || 13}
                       onRevealInTree={(path) => {
                         const fileName = path.split(/[\\/]/).pop() || ''

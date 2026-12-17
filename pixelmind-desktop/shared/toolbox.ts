@@ -225,7 +225,7 @@ export interface MutationPreview {
   matchedCount?: number
 }
 
-export type ToolboxMutationKind = 'insert' | 'delete' | 'duplicate' | 'attributes' | 'delete-batch' | 'reparent'
+export type ToolboxMutationKind = 'insert' | 'delete' | 'duplicate' | 'attributes' | 'delete-batch' | 'reparent' | 'wrap'
 
 export interface ToolboxMutationPayload {
   kind: ToolboxMutationKind

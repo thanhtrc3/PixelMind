@@ -709,4 +709,75 @@ describe('02b. Kho Part tự tạo, lọc liên kết điều hướng, biến t
       true,
     )
   })
+
+  it('runToolboxMutation kind="wrap" bọc standalone/inline, giữ CRLF, lọc tagName và chặn @RenderBody()', async () => {
+    // 1. Standalone có thụt lề + CRLF
+    await withTempDir('pm-tb-wrap-', async (dir) => {
+      const file = join(dir, 'index.html')
+      await fs.writeFile(
+        file,
+        '<!doctype html>\r\n<html>\r\n<body>\r\n  <section id="s">\r\n    <h1 id="t">Tiêu đề</h1>\r\n  </section>\r\n</body>\r\n</html>\r\n',
+        'utf8',
+      )
+      const res = await runToolboxMutation({
+        kind: 'wrap',
+        projectPath: dir,
+        target: { tagName: 'h1', id: 't', textSnippet: 'Tiêu đề', currentPath: '/' },
+        tagName: 'div',
+        dryRun: false,
+      })
+      assert.equal(res.success, true)
+      const after = await fs.readFile(file, 'utf8')
+      assert.equal(
+        after.includes('    <div>\r\n      <h1 id="t">Tiêu đề</h1>\r\n    </div>'),
+        true,
+        `CRLF wrap sai:\n${JSON.stringify(after)}`,
+      )
+
+      // 2. TagName không hợp lệ phải rơi về div
+      const badTag = await runToolboxMutation({
+        kind: 'wrap',
+        projectPath: dir,
+        target: { tagName: 'section', id: 's', currentPath: '/' },
+        tagName: 'div><script',
+        dryRun: true,
+      })
+      assert.equal(badTag.success, true)
+      assert.equal(badTag.newText, undefined)
+      assert.equal(typeof badTag.newBlock, 'string')
+      assert.equal(badTag.newBlock.includes('<script'), false)
+      assert.equal(badTag.newBlock.includes('<div>\r\n    <section id="s">'), true)
+    })
+
+    // 3. Inline giữ nguyên chữ anh em
+    await withTempDir('pm-tb-wrap-inline-', async (dir) => {
+      const file = join(dir, 'index.html')
+      await fs.writeFile(file, '<body><p>Xin <span id="hi">chào</span> bạn</p></body>\n', 'utf8')
+      const res = await runToolboxMutation({
+        kind: 'wrap',
+        projectPath: dir,
+        target: { tagName: 'span', id: 'hi', textSnippet: 'chào', currentPath: '/' },
+        tagName: 'section',
+        dryRun: false,
+      })
+      assert.equal(res.success, true)
+      const after = await fs.readFile(file, 'utf8')
+      assert.equal(after, '<body><p>Xin <section><span id="hi">chào</span></section> bạn</p></body>\n')
+    })
+
+    // 4. Chặn bọc vùng chứa @RenderBody() trong _Layout.cshtml
+    await withTempDir('pm-tb-wrap-layout-', async (dir) => {
+      await fs.mkdir(join(dir, 'Views', 'Shared'), { recursive: true })
+      const layout = join(dir, 'Views', 'Shared', '_Layout.cshtml')
+      await fs.writeFile(layout, '<body>\n  <main id="outlet">\n    @RenderBody()\n  </main>\n</body>\n', 'utf8')
+      const res = await runToolboxMutation({
+        kind: 'wrap',
+        projectPath: dir,
+        target: { tagName: 'main', id: 'outlet', fullPath: layout, lineNumber: 2 },
+        dryRun: false,
+      })
+      assert.equal(res.success, false)
+      assert.match(res.error || '', /RenderBody|layout/i)
+    })
+  })
 })

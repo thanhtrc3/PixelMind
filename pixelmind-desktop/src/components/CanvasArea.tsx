@@ -20,6 +20,7 @@ import {
   AlignEndVertical,
   AlignHorizontalDistributeCenter,
   AlignVerticalDistributeCenter,
+  ArrowUp,
   Check,
   CheckCircle2,
   BoxSelect,
@@ -31,6 +32,8 @@ import {
   Columns3,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   Globe,
   GripVertical,
   Hand,
@@ -46,6 +49,7 @@ import {
   Move,
   Network,
   PackagePlus,
+  Paintbrush,
   Play,
   RefreshCw,
   RotateCcw,
@@ -56,6 +60,7 @@ import {
   SlidersHorizontal,
   Sliders,
   Square,
+  SquareDashed,
   Tablet,
   Trash2,
   Type,
@@ -129,7 +134,15 @@ import {
   type ToolboxMutationPayload,
 } from '@shared/toolbox'
 import { editorBuffer, type ActionType, type DomMutationRecord, type ElementSnapshot } from '../lib/editorBuffer'
-import { elementClipboard } from '../lib/elementClipboard'
+import { elementClipboard, styleClipboard } from '../lib/elementClipboard'
+import {
+  computeNudgeUpdate,
+  extractCopyableStyles,
+  formatAncestorLabel,
+  formatElementCssBlock,
+  type CanvasAncestorInfo,
+  type CanvasElementLocateHint,
+} from '../lib/canvasQol'
 import { onToolboxInsert, takePendingToolboxInsert, toolboxDrag, pageFileForRoute, isSharedLayoutFile } from '../lib/toolboxBridge'
 import { buildSelectorMatcher, extractMatchedRules } from '../lib/partCapture'
 import type { ToolboxDragItem } from '../lib/toolboxBridge'
@@ -291,6 +304,7 @@ export interface RealElementInfo {
     [key: string]: string
   }
   domPath: string
+  ancestors?: CanvasAncestorInfo[]
   textSnippet: string
   siblingContainers?: Array<{ top: number; left: number; width: number; height: number }>
 }
@@ -367,6 +381,10 @@ interface CanvasAreaProps {
   canvasGrid?: boolean
   /** Mở một hoặc nhiều tab mã nguồn liên quan tới phần tử và tô màu các dòng khớp. */
   onOpenRelatedSources?: (targets: RelatedSourceFile[]) => void
+  /** Yêu cầu soi ngược một phần tử từ trình soạn thảo code sang Canvas. */
+  pendingLocateInCanvas?: { seq: number; hint: CanvasElementLocateHint } | null
+  /** Báo cho WorkspaceView biết yêu cầu soi ngược đã được xử lý xong. */
+  onLocateInCanvasHandled?: () => void
 }
 
 const CanvasArea = ({
@@ -414,6 +432,8 @@ const CanvasArea = ({
   syncCanvasToTree: _syncCanvasToTree = true,
   canvasGrid = true,
   onOpenRelatedSources,
+  pendingLocateInCanvas = null,
+  onLocateInCanvasHandled,
 }: CanvasAreaProps) => {
 
   const [currentLiveUrl, setCurrentLiveUrl] = useState<string | null>(url ?? null)
@@ -531,7 +551,25 @@ const CanvasArea = ({
   }
 
   // ─── STATE SOI PHẦN TỬ THẬT (VISUAL INSPECTOR) ───
-  const [isInspectMode, setIsInspectMode] = useState(false)
+  const [isInspectMode, setIsInspectMode] = useState(() => Boolean(pendingLocateInCanvas))
+  const [isXrayMode, setIsXrayMode] = useState(false)
+  const isXrayModeRef = useRef(false)
+  isXrayModeRef.current = isXrayMode
+  const [hiddenElements, setHiddenElements] = useState<Array<{ uid: string; label: string }>>([])
+  const [, setStyleClipTick] = useState(0)
+  const pendingLocateRef = useRef<{ seq: number; hint: CanvasElementLocateHint } | null>(pendingLocateInCanvas)
+  const lastHandledLocateSeqRef = useRef(0)
+  const locateTimersRef = useRef<number[]>([])
+  const onLocateInCanvasHandledRef = useRef(onLocateInCanvasHandled)
+  onLocateInCanvasHandledRef.current = onLocateInCanvasHandled
+  const runningRef = useRef(running)
+  runningRef.current = running
+  const urlRef = useRef(url)
+  urlRef.current = url
+  const clearLocateTimers = useCallback(() => {
+    for (const id of locateTimersRef.current) window.clearTimeout(id)
+    locateTimersRef.current = []
+  }, [])
   const [hoverEl, setHoverEl] = useState<HoverElementInfo | null>(null)
   const [selectedEl, setSelectedEl] = useState<RealElementInfo | null>(null)
   // D2-03 — Gắn AI Sidecar vào phần tử đang chọn
@@ -581,8 +619,22 @@ const CanvasArea = ({
   const canvasActionsRef = useRef<{
     copy: () => void
     paste: () => void
+    copyStyle: () => void
+    pasteStyle: () => void
+    nudge: (dx: number, dy: number) => void
+    jumpToSource: (info: RealElementInfo) => void
+    dispatchPendingLocate: () => void
     deleteSelection: () => void
-  }>({ copy: () => { }, paste: () => { }, deleteSelection: () => { } })
+  }>({
+    copy: () => { },
+    paste: () => { },
+    copyStyle: () => { },
+    pasteStyle: () => { },
+    nudge: () => { },
+    jumpToSource: () => { },
+    dispatchPendingLocate: () => { },
+    deleteSelection: () => { },
+  })
   const [resizingEl, setResizingEl] = useState<ResizingState | null>(null)
   // Cửa sổ Thuộc tính nổi phong cách Classic Desktop IDE (kéo thả & co giãn tự do, không đẩy Canvas)
   const [isPropWinOpen, setIsPropWinOpen] = useState(false)
@@ -714,12 +766,14 @@ const CanvasArea = ({
     items: RelatedSourceFile[]
   }>({ loading: false, items: [] })
   const hasOpenContextMenuRef = useRef(false)
+  const contextMenuOpenedAtRef = useRef(0)
+  const lastIframeScrollRef = useRef({ x: 0, y: 0 })
   const [pendingMutation, setPendingMutation] = useState<{
     payload: ToolboxMutationPayload
     preview: MutationPreview
     title: string
     subtitle?: string
-    mode: 'insert' | 'delete' | 'duplicate' | 'attributes'
+    mode: 'insert' | 'delete' | 'duplicate' | 'attributes' | 'wrap'
     domHtml?: string
     targetUid?: string
     placement?: InsertPlacement
@@ -1837,7 +1891,7 @@ const CanvasArea = ({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
-      if (target && (['INPUT', 'TEXTAREA'].includes(target.tagName) || target.isContentEditable)) {
+      if (target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) {
         return
       }
       // Chế độ Đa màn hình có bộ phím tắt riêng: không để phím tắt Canvas can thiệp.
@@ -1881,6 +1935,13 @@ const CanvasArea = ({
           }
         }
         if (e.key === 'c' || e.key === 'C') {
+          if (e.altKey) {
+            if (selectedEl && !hasDialog) {
+              e.preventDefault()
+              canvasActionsRef.current.copyStyle()
+            }
+            return
+          }
           if ((selectedEl || multiSelection.length > 0) && !hasDialog) {
             e.preventDefault()
             canvasActionsRef.current.copy()
@@ -1888,12 +1949,37 @@ const CanvasArea = ({
           return
         }
         if (e.key === 'v' || e.key === 'V') {
+          if (e.altKey) {
+            if (isInspectMode && (selectedEl || multiSelection.length > 0) && !hasDialog && !pendingMutation) {
+              e.preventDefault()
+              canvasActionsRef.current.pasteStyle()
+            }
+            return
+          }
           if (isInspectMode && !hasDialog && !pendingMutation) {
             e.preventDefault()
             canvasActionsRef.current.paste()
           }
           return
         }
+      }
+
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        isInspectMode &&
+        (selectedEl || multiSelection.length > 0) &&
+        !pendingMutation &&
+        !hasDialog
+      ) {
+        e.preventDefault()
+        const step = e.shiftKey ? 10 : 1
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
+        canvasActionsRef.current.nudge(dx, dy)
+        return
       }
 
       if ((e.key === 'Delete' || e.key === 'Backspace') && (selectedEl || multiSelection.length > 0) && !pendingMutation && !hasDialog) {
@@ -2369,13 +2455,20 @@ const CanvasArea = ({
       }
 
       if (e.data.type === 'PM_SCROLL') {
-        if (hasOpenContextMenuRef.current) {
+        const nextScrollX = Number(e.data.scrollX) || 0
+        const nextScrollY = Number(e.data.scrollY) || 0
+        const didScroll =
+          Math.abs(nextScrollX - lastIframeScrollRef.current.x) > 1 ||
+          Math.abs(nextScrollY - lastIframeScrollRef.current.y) > 1
+        lastIframeScrollRef.current = { x: nextScrollX, y: nextScrollY }
+        // Chỉ đóng menu chuột phải khi trang thực sự cuộn (tránh PM_SCROLL do iframe đổi chiều cao khi thanh breadcrumb bật/tắt)
+        if (hasOpenContextMenuRef.current && didScroll) {
           setCanvasContextMenu(null)
           setCommentContextMenu(null)
         }
         setIframeScroll({
-          x: Number(e.data.scrollX) || 0,
-          y: Number(e.data.scrollY) || 0,
+          x: nextScrollX,
+          y: nextScrollY,
         })
         setHoverEl(null)
         if (e.data.selectedRect) {
@@ -2399,6 +2492,7 @@ const CanvasArea = ({
       }
 
       if (e.data.type === 'PM_LOCATION_CHANGE') {
+        lastIframeScrollRef.current = { x: 0, y: 0 }
         setIframeScroll({ x: 0, y: 0 })
         const { pathname, href, docId } = e.data.payload || {}
         // Phát hiện iframe được tải lại (hot-reload của dev server hoặc điều hướng cứng).
@@ -2412,7 +2506,14 @@ const CanvasArea = ({
             editorBuffer.setDocumentEpoch(docEpochRef.current)
             setSelectedEl(null)
             setMultiSelection([])
+            setHiddenElements([])
           }
+        }
+        if (isXrayModeRef.current) {
+          iframeRef.current?.contentWindow?.postMessage({ type: 'PM_SET_XRAY', enabled: true }, '*')
+        }
+        if (pendingLocateRef.current) {
+          canvasActionsRef.current.dispatchPendingLocate()
         }
         const previousRoute = currentRouteRef.current
         if (pathname) {
@@ -2648,14 +2749,17 @@ const CanvasArea = ({
           const payload = e.data.payload as RealElementInfo
           // Phát sự kiện element-picked ra toàn ứng dụng (cho AI Panel)
           window.dispatchEvent(new CustomEvent('pixelmind:element-picked', { detail: payload }))
-          // Click chọn một phần tử: xoá vùng chọn nhiều trước đó
-          if (e.data.source === 'click') {
+          // Click / Alt+Click chọn một phần tử: xoá vùng chọn nhiều trước đó
+          if (e.data.source === 'click' || e.data.source === 'alt-click') {
             setMultiSelection([])
           }
           setSelectedEl(payload)
           setHoverEl(null)
           if (!isInspectMode) {
             setIsInspectMode(true)
+          }
+          if (e.data.source === 'alt-click') {
+            canvasActionsRef.current.jumpToSource(payload)
           }
           if (payload.currentPath) {
             currentRouteRef.current = payload.currentPath
@@ -2710,7 +2814,7 @@ const CanvasArea = ({
           void handleOpenSavePart(undefined, undefined, items)
         }
       } else if (e.data.type === 'PM_KEYBOARD_SHORTCUT') {
-        const { key, shiftKey, ctrlKey } = e.data.payload || {}
+        const { key, shiftKey, ctrlKey, altKey } = e.data.payload || {}
         const lowerKey = typeof key === 'string' ? key.toLowerCase() : ''
         if (lowerKey === 'escape' || lowerKey === 'esc') {
           if (hasOpenContextMenuRef.current) {
@@ -2743,10 +2847,23 @@ const CanvasArea = ({
           canvasActionsRef.current.deleteSelection()
         } else if (lowerKey === 'd' && ctrlKey) {
           void beginToolboxDuplicate()
+        } else if (lowerKey === 'c' && ctrlKey && altKey) {
+          canvasActionsRef.current.copyStyle()
+        } else if (lowerKey === 'v' && ctrlKey && altKey) {
+          canvasActionsRef.current.pasteStyle()
         } else if (lowerKey === 'c' && ctrlKey) {
           canvasActionsRef.current.copy()
         } else if (lowerKey === 'v' && ctrlKey) {
           canvasActionsRef.current.paste()
+        } else if (
+          !ctrlKey &&
+          !altKey &&
+          (lowerKey === 'arrowup' || lowerKey === 'arrowdown' || lowerKey === 'arrowleft' || lowerKey === 'arrowright')
+        ) {
+          const step = shiftKey ? 10 : 1
+          const dx = lowerKey === 'arrowleft' ? -step : lowerKey === 'arrowright' ? step : 0
+          const dy = lowerKey === 'arrowup' ? -step : lowerKey === 'arrowdown' ? step : 0
+          canvasActionsRef.current.nudge(dx, dy)
         } else if (!ctrlKey) {
           if (lowerKey === 'v') setTool('select')
           else if (lowerKey === 'h') setTool('pan')
@@ -2873,6 +2990,38 @@ const CanvasArea = ({
             canceled: Boolean(payload.canceled),
           })
         }
+      } else if (e.data.type === 'PM_FRAME_READY') {
+        if (isXrayModeRef.current) {
+          iframeRef.current?.contentWindow?.postMessage({ type: 'PM_SET_XRAY', enabled: true }, '*')
+        }
+        if (pendingLocateRef.current) {
+          canvasActionsRef.current.dispatchPendingLocate()
+        }
+      } else if (e.data.type === 'PM_HIDDEN_LIST') {
+        setHiddenElements(Array.isArray(e.data.payload) ? (e.data.payload as Array<{ uid: string; label: string }>) : [])
+      } else if (e.data.type === 'PM_LOCATE_RESULT') {
+        const seq = Number(e.data.seq) || 0
+        if (seq && seq === lastHandledLocateSeqRef.current) return
+        if (pendingLocateRef.current && seq && seq !== pendingLocateRef.current.seq) return
+        lastHandledLocateSeqRef.current = seq
+        pendingLocateRef.current = null
+        clearLocateTimers()
+        if (e.data.found && e.data.info) {
+          const info = e.data.info as RealElementInfo
+          setIsInspectMode(true)
+          setMultiSelection([])
+          setHoverEl(null)
+          setSelectedEl(info)
+          const total = Number(e.data.totalMatches) || 1
+          const label = `<${formatAncestorLabel(info.tagName, info.id, info.className)}>`
+          showToast(
+            total > 1 ? `Đã định vị ${label} (khớp ${total} phần tử)` : `Đã định vị ${label} trên Canvas`,
+            'ok',
+          )
+        } else {
+          showToast('Không tìm thấy phần tử khớp trên trang Canvas hiện tại.', 'warn')
+        }
+        onLocateInCanvasHandledRef.current?.()
       } else if (e.data.type === 'PM_ELEMENT_CONTEXTMENU') {
         const payload = e.data.payload
         if (payload?.info) {
@@ -2885,6 +3034,7 @@ const CanvasArea = ({
             setMultiSelection([])
           }
           setSelectedEl(payload.info)
+          contextMenuOpenedAtRef.current = performance.now()
           setCanvasContextMenu({
             x: screenX,
             y: screenY,
@@ -2938,6 +3088,7 @@ const CanvasArea = ({
   useEffect(() => {
     hasOpenContextMenuRef.current = isAnyContextMenuOpen
     if (!isAnyContextMenuOpen) return
+    contextMenuOpenedAtRef.current = performance.now()
 
     const dismissMenus = () => {
       setCanvasContextMenu(null)
@@ -2951,8 +3102,19 @@ const CanvasArea = ({
       dismissMenus()
     }
 
+    const handleParentBlur = () => {
+      // Chuột phải trực tiếp vào iframe khi focus đang ở nút trên thanh công cụ có thể bắn blur trễ sau PM_ELEMENT_CONTEXTMENU
+      if (
+        document.activeElement === iframeRef.current &&
+        performance.now() - contextMenuOpenedAtRef.current < 250
+      ) {
+        return
+      }
+      dismissMenus()
+    }
+
     window.addEventListener('mousedown', handleParentMouseDown, true)
-    window.addEventListener('blur', dismissMenus)
+    window.addEventListener('blur', handleParentBlur)
 
     let iframeWin: Window | null = null
     try {
@@ -2964,7 +3126,7 @@ const CanvasArea = ({
 
     return () => {
       window.removeEventListener('mousedown', handleParentMouseDown, true)
-      window.removeEventListener('blur', dismissMenus)
+      window.removeEventListener('blur', handleParentBlur)
       try {
         iframeWin?.removeEventListener('mousedown', dismissMenus, true)
       } catch { }
@@ -2985,6 +3147,11 @@ const CanvasArea = ({
       setMultiSelection([])
     }
   }, [isInspectMode])
+
+  // Đồng bộ chế độ X-Ray (hiện viền nét đứt mọi phần tử) xuống iframe
+  useEffect(() => {
+    iframeRef.current?.contentWindow?.postMessage({ type: 'PM_SET_XRAY', enabled: isXrayMode }, '*')
+  }, [isXrayMode])
 
   // Lắng nghe kích hoạt chế độ Soi / Khoanh vùng từ AI Panel
   useEffect(() => {
@@ -3116,6 +3283,21 @@ const CanvasArea = ({
             if (targetUid) {
               iframeRef.current.contentWindow.postMessage({ type: 'PM_SELECT_BY_UID', uid: targetUid }, '*')
             }
+          }
+        } else if (dom.kind === 'wrap') {
+          if (isUndo) {
+            void sendToolboxMessage('PM_TOOLBOX_UNWRAP', { wrapperUid: dom.wrapperUid }).then((data) => {
+              if (data?.result?.info) setSelectedEl(data.result.info as RealElementInfo)
+            })
+          } else {
+            void sendToolboxMessage('PM_TOOLBOX_WRAP', {
+              uid: dom.targetUid,
+              wrapperUid: dom.wrapperUid,
+              tagName: 'div',
+            }).then((data) => {
+              if (data?.result?.wrapperUid) dom.wrapperUid = data.result.wrapperUid
+              if (data?.result?.info) setSelectedEl(data.result.info as RealElementInfo)
+            })
           }
         }
         showToast(isUndo ? `↶ Hoàn tác: ${action.description}` : `↷ Làm lại: ${action.description}`)
@@ -4994,8 +5176,9 @@ const CanvasArea = ({
         if (Object.keys(nextItemMod).length > 0) modifiedByKeyRef.current.set(itemKey, nextItemMod)
         else modifiedByKeyRef.current.delete(itemKey)
 
+        const keepSilent = Boolean(rectDelta) || updates.length > 1 || multiSelectionRef.current.length > 1
         win?.postMessage(
-          { type: 'PM_APPLY_STYLE', payload: { target: item, styles, silent: true } },
+          { type: 'PM_APPLY_STYLE', payload: { target: item, styles, silent: keepSilent } },
           '*',
         )
 
@@ -5823,11 +6006,275 @@ const CanvasArea = ({
     beginToolboxDelete,
   ])
 
+  const selectElementByUid = useCallback((uid: string) => {
+    if (!uid) return
+    iframeRef.current?.contentWindow?.postMessage({ type: 'PM_SELECT_BY_UID', uid }, '*')
+  }, [])
+
+  const hoverElementByUid = useCallback((uid: string | null) => {
+    iframeRef.current?.contentWindow?.postMessage({ type: 'PM_HOVER_BY_UID', uid: uid || '' }, '*')
+    if (!uid) setHoverEl(null)
+  }, [])
+
+  const selectParentElement = useCallback(
+    (info?: RealElementInfo | null) => {
+      const target = info ?? selectedElRef.current
+      if (!target?.parent?.uid) {
+        showToast('Phần tử này đã nằm ở cấp cao nhất.', 'info')
+        return
+      }
+      selectElementByUid(target.parent.uid)
+    },
+    [selectElementByUid, showToast],
+  )
+
+  const jumpToElementSource = useCallback(
+    async (info?: RealElementInfo | null) => {
+      const target = info ?? selectedElRef.current
+      if (!target || !projectPath || !onOpenRelatedSources || !api?.inspect?.locateRelatedSources) {
+        showToast('Chưa thể mở mã nguồn cho phần tử này.', 'warn')
+        return
+      }
+      try {
+        const items = await api.inspect.locateRelatedSources({
+          projectPath,
+          textSnippet: target.textSnippet,
+          tagName: target.tagName,
+          className: target.className,
+          currentPath: target.currentPath || currentRouteRef.current,
+          id: target.id,
+          selector: target.selector,
+          domPath: target.domPath,
+          outerHTML: target.outerHTML,
+          occurrenceIndex: target.occurrenceIndex,
+        })
+        const list = Array.isArray(items) ? items : []
+        if (list.length === 0) {
+          showToast('Không tìm thấy tệp mã nguồn khớp phần tử này.', 'warn')
+          return
+        }
+        const best = list.find((it) => it.kind === 'html') || list[0]
+        onOpenRelatedSources([best])
+      } catch {
+        showToast('Không thể dò mã nguồn của phần tử này.', 'err')
+      }
+    },
+    [projectPath, onOpenRelatedSources, showToast],
+  )
+
+  const nudgeSelection = useCallback(
+    (dx: number, dy: number) => {
+      if (dx === 0 && dy === 0) return
+      const targets =
+        multiSelectionRef.current.length > 1
+          ? multiSelectionRef.current
+          : selectedElRef.current
+            ? [selectedElRef.current]
+            : []
+      if (targets.length === 0) return
+      const updates = targets.map((item) => {
+        const { styles } = computeNudgeUpdate(
+          item.computedStyles?.left,
+          item.computedStyles?.top,
+          item.computedStyles?.position,
+          dx,
+          dy,
+        )
+        return {
+          item,
+          styles,
+          description: `Dịch chuyển <${item.tagName.toLowerCase()}> (${dx >= 0 ? `+${dx}` : dx}, ${dy >= 0 ? `+${dy}` : dy}px)`,
+          actionType: 'MOVE' as ActionType,
+          rectDelta: { dx, dy },
+        }
+      })
+      applyPerItemStyles(updates)
+    },
+    [applyPerItemStyles],
+  )
+
+  const copyElementStyles = useCallback(
+    (info?: RealElementInfo | null) => {
+      const target = info ?? selectedElRef.current
+      if (!target) return
+      const itemKey = elementStateKey(target)
+      const styles = extractCopyableStyles(target.computedStyles, modifiedByKeyRef.current.get(itemKey))
+      const count = Object.keys(styles).length
+      if (count === 0) {
+        showToast('Phần tử này không có thuộc tính giao diện nổi bật để sao chép.', 'info')
+        return
+      }
+      const sourceLabel = formatAncestorLabel(target.tagName, target.id, target.className)
+      styleClipboard.set({ styles, sourceLabel })
+      setStyleClipTick((t) => t + 1)
+      showToast(`Đã sao chép ${count} thuộc tính Style từ <${sourceLabel}>.`, 'ok', 'Ctrl+Alt+C')
+    },
+    [showToast],
+  )
+
+  const pasteElementStyles = useCallback(() => {
+    const clip = styleClipboard.get()
+    if (!clip || Object.keys(clip.styles).length === 0) {
+      showToast('Chưa có Style nào được sao chép.', 'info')
+      return
+    }
+    const targets =
+      multiSelectionRef.current.length > 1
+        ? multiSelectionRef.current
+        : selectedElRef.current
+          ? [selectedElRef.current]
+          : []
+    if (targets.length === 0) return
+    const updates = targets.map((item) => ({
+      item,
+      styles: { ...clip.styles },
+      description: `Dán Style từ <${clip.sourceLabel}> sang <${item.tagName.toLowerCase()}>`,
+      actionType: 'STYLE' as ActionType,
+    }))
+    applyPerItemStyles(updates)
+    showToast(
+      targets.length > 1
+        ? `Đã dán Style từ <${clip.sourceLabel}> cho ${targets.length} phần tử.`
+        : `Đã dán Style từ <${clip.sourceLabel}> (Ctrl+Z để hoàn tác).`,
+      'ok',
+      'Ctrl+Alt+V',
+    )
+  }, [applyPerItemStyles, showToast])
+
+  const copyElementCss = useCallback(
+    async (info?: RealElementInfo | null) => {
+      const target = info ?? selectedElRef.current
+      if (!target) return
+      const itemKey = elementStateKey(target)
+      const styles = extractCopyableStyles(target.computedStyles, modifiedByKeyRef.current.get(itemKey))
+      const cleanSelector = target.id?.trim()
+        ? `#${target.id.trim()}`
+        : target.className?.trim()
+          ? `.${target.className.trim().split(/\s+/).filter(Boolean).join('.')}`
+          : target.selector || target.tagName.toLowerCase()
+      const cssBlock = formatElementCssBlock(cleanSelector, styles)
+      try {
+        await navigator.clipboard.writeText(cssBlock)
+        showToast(`Đã sao chép CSS (${Object.keys(styles).length} thuộc tính).`, 'ok')
+      } catch {
+        showToast('Không thể sao chép CSS vào bộ nhớ tạm.', 'err')
+      }
+    },
+    [showToast],
+  )
+
+  const hideElementsTemporarily = useCallback(
+    (items: RealElementInfo[]) => {
+      const uids = items.map((it) => it.uid).filter((u): u is string => Boolean(u))
+      if (uids.length === 0 || !iframeRef.current?.contentWindow) return
+      iframeRef.current.contentWindow.postMessage({ type: 'PM_SET_HIDDEN', uids, hidden: true }, '*')
+      setSelectedEl(null)
+      setMultiSelection([])
+      setHoverEl(null)
+      showToast(
+        uids.length > 1
+          ? `Đã ẩn tạm ${uids.length} phần tử (không sửa mã nguồn).`
+          : 'Đã ẩn tạm phần tử (chỉ trên xem trước, không sửa mã nguồn).',
+        'info',
+      )
+    },
+    [showToast],
+  )
+
+  const unhideAllElements = useCallback(() => {
+    iframeRef.current?.contentWindow?.postMessage({ type: 'PM_UNHIDE_ALL' }, '*')
+    setHiddenElements([])
+    showToast('Đã hiện lại tất cả phần tử đã ẩn tạm.', 'ok')
+  }, [showToast])
+
+  const dispatchPendingLocate = useCallback(() => {
+    const req = pendingLocateRef.current
+    if (!req) return
+    if (req.seq === lastHandledLocateSeqRef.current) {
+      pendingLocateRef.current = null
+      return
+    }
+    setIsInspectMode(true)
+    const sendOnce = () => {
+      const current = pendingLocateRef.current
+      if (!current || current.seq !== req.seq) return
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: 'PM_LOCATE_ELEMENT', seq: req.seq, hint: req.hint },
+        '*',
+      )
+    }
+    clearLocateTimers()
+    sendOnce()
+    // Thử lại nhẹ phòng trường hợp iframe vừa mount và script inspector đang được tiêm vào DOM
+    locateTimersRef.current.push(
+      window.setTimeout(sendOnce, 300),
+      window.setTimeout(sendOnce, 850),
+      window.setTimeout(() => {
+        if (pendingLocateRef.current?.seq !== req.seq) return
+        if (!runningRef.current && !urlRef.current) {
+          lastHandledLocateSeqRef.current = req.seq
+          pendingLocateRef.current = null
+          showToast('Chưa có bản xem trước để định vị phần tử. Hãy bấm Chạy dự án (F5).', 'warn')
+          onLocateInCanvasHandledRef.current?.()
+        }
+      }, 1500),
+    )
+  }, [clearLocateTimers, showToast])
+
+  useEffect(() => {
+    if (!pendingLocateInCanvas) return
+    if (pendingLocateInCanvas.seq === lastHandledLocateSeqRef.current) return
+    pendingLocateRef.current = pendingLocateInCanvas
+    dispatchPendingLocate()
+  }, [pendingLocateInCanvas, dispatchPendingLocate])
+
+  useEffect(() => clearLocateTimers, [clearLocateTimers])
+
   canvasActionsRef.current = {
     copy: copySelection,
     paste: pasteSelection,
+    copyStyle: () => copyElementStyles(),
+    pasteStyle: pasteElementStyles,
+    nudge: nudgeSelection,
+    jumpToSource: (info) => void jumpToElementSource(info),
+    dispatchPendingLocate,
     deleteSelection: beginDeleteSelection,
   }
+
+  const beginToolboxWrap = useCallback(
+    async (targetInfo?: RealElementInfo | null) => {
+      const targetEl = targetInfo ?? selectedEl
+      if (!projectPath || !targetEl) {
+        showToast('Chọn một phần tử trên canvas trước.', 'info')
+        return
+      }
+      const payload: ToolboxMutationPayload = {
+        kind: 'wrap',
+        projectPath,
+        target: buildTarget(targetEl),
+        tagName: 'div',
+        dryRun: true,
+      }
+      try {
+        const preview = await api.toolbox.mutate(payload)
+        if (!preview.success) {
+          showToast(preview.error || 'Không thể bọc phần tử trong <div>.', 'err')
+          return
+        }
+        setPendingMutation({
+          payload,
+          preview,
+          title: `Bọc <${targetEl.tagName.toLowerCase()}> trong <div>`,
+          subtitle: 'Phần tử đang chọn sẽ được đặt bên trong một thẻ <div> mới (có sao lưu & Ctrl+Z để tháo bọc).',
+          mode: 'wrap',
+          targetUid: targetEl.uid,
+        })
+      } catch {
+        showToast('Không thể tạo bản xem trước.', 'err')
+      }
+    },
+    [projectPath, selectedEl, buildTarget, showToast],
+  )
 
   const beginToolboxDuplicate = useCallback(async () => {
     if (!projectPath || !selectedEl) {
@@ -6008,6 +6455,20 @@ const CanvasArea = ({
         if (r?.uids?.[0] && iframeRef.current?.contentWindow) {
           iframeRef.current.contentWindow.postMessage({ type: 'PM_SELECT_BY_UID', uid: r.uids[0] }, '*')
         }
+      } else if (mode === 'wrap') {
+        const data = await sendToolboxMessage('PM_TOOLBOX_WRAP', {
+          uid: targetUid,
+          tagName: payload.tagName || 'div',
+        })
+        const r = data?.result
+        dom = {
+          kind: 'wrap',
+          targetUid: r?.targetUid || targetUid,
+          wrapperUid: r?.wrapperUid,
+        }
+        if (r?.info) {
+          setSelectedEl(r.info as RealElementInfo)
+        }
       } else if (mode === 'duplicate') {
         const data = await sendToolboxMessage('PM_TOOLBOX_DUPLICATE', { uid: targetUid })
         const r = data?.result
@@ -6055,7 +6516,9 @@ const CanvasArea = ({
               ? 'DELETE'
               : mode === 'duplicate'
                 ? 'DUPLICATE'
-                : 'ATTRS',
+                : mode === 'wrap'
+                  ? 'WRAP'
+                  : 'ATTRS',
         description:
           mode === 'insert'
             ? 'Chèn phần tử mới'
@@ -6063,7 +6526,9 @@ const CanvasArea = ({
               ? 'Xoá phần tử'
               : mode === 'duplicate'
                 ? 'Nhân bản phần tử'
-                : 'Sửa thuộc tính',
+                : mode === 'wrap'
+                  ? 'Bọc phần tử trong <div>'
+                  : 'Sửa thuộc tính',
         target: {
           tagName: payload.target?.tagName || 'div',
           id: payload.target?.id,
@@ -6097,7 +6562,9 @@ const CanvasArea = ({
             ? 'Đã xoá phần tử khỏi trang và mã nguồn.'
             : mode === 'duplicate'
               ? 'Đã nhân bản phần tử.'
-              : 'Đã cập nhật thuộc tính phần tử.',
+              : mode === 'wrap'
+                ? 'Đã bọc phần tử trong <div> và cập nhật mã nguồn.'
+                : 'Đã cập nhật thuộc tính phần tử.',
         'ok',
       )
     } catch {
@@ -6142,6 +6609,20 @@ const CanvasArea = ({
         if (r?.uids?.[0] && iframeRef.current?.contentWindow) {
           iframeRef.current.contentWindow.postMessage({ type: 'PM_SELECT_BY_UID', uid: r.uids[0] }, '*')
         }
+      } else if (mode === 'wrap') {
+        const data = await sendToolboxMessage('PM_TOOLBOX_WRAP', {
+          uid: targetUid,
+          tagName: payload.tagName || 'div',
+        })
+        const r = data?.result
+        dom = {
+          kind: 'wrap',
+          targetUid: r?.targetUid || targetUid,
+          wrapperUid: r?.wrapperUid,
+        }
+        if (r?.info) {
+          setSelectedEl(r.info as RealElementInfo)
+        }
       } else if (mode === 'duplicate') {
         const data = await sendToolboxMessage('PM_TOOLBOX_DUPLICATE', { uid: targetUid })
         const r = data?.result
@@ -6189,7 +6670,9 @@ const CanvasArea = ({
               ? 'DELETE'
               : mode === 'duplicate'
                 ? 'DUPLICATE'
-                : 'ATTRS',
+                : mode === 'wrap'
+                  ? 'WRAP'
+                  : 'ATTRS',
         description:
           mode === 'insert'
             ? 'Chèn phần tử (Live Preview)'
@@ -6197,7 +6680,9 @@ const CanvasArea = ({
               ? 'Xoá phần tử (Live Preview)'
               : mode === 'duplicate'
                 ? 'Nhân bản phần tử (Live Preview)'
-                : 'Sửa thuộc tính (Live Preview)',
+                : mode === 'wrap'
+                  ? 'Bọc phần tử trong <div> (Live Preview)'
+                  : 'Sửa thuộc tính (Live Preview)',
         target: {
           tagName: payload.target?.tagName || 'div',
           id: payload.target?.id,
@@ -6731,6 +7216,38 @@ const CanvasArea = ({
                 {' · '}
                 {Math.round(selectedEl.rect.width)}×{Math.round(selectedEl.rect.height)}
               </span>
+              {multiSelection.length <= 1 && selectedEl.parent?.uid && (
+                <button
+                  type="button"
+                  className="canvas__inspect-bar-btn"
+                  title={`Chọn thẻ cha (${selectedEl.parent.tag})`}
+                  aria-label="Chọn thẻ cha"
+                  data-testid="canvas-select-parent-btn"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    selectParentElement(selectedEl)
+                  }}
+                >
+                  <ArrowUp size={10} />
+                </button>
+              )}
+              {multiSelection.length <= 1 && onOpenRelatedSources && (
+                <button
+                  type="button"
+                  className="canvas__inspect-bar-btn"
+                  title="Mở mã nguồn (Alt+Click)"
+                  aria-label="Mở mã nguồn"
+                  data-testid="canvas-jump-code-btn"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    void jumpToElementSource(selectedEl)
+                  }}
+                >
+                  <Code2 size={10} />
+                </button>
+              )}
             </div>
 
             {handles.map((h) => (
@@ -7106,6 +7623,38 @@ const CanvasArea = ({
                 {' · '}
                 {Math.round(selectedEl.rect.width)}×{Math.round(selectedEl.rect.height)}
               </span>
+              {multiSelection.length <= 1 && selectedEl.parent?.uid && (
+                <button
+                  type="button"
+                  className="canvas__inspect-bar-btn"
+                  title={`Chọn thẻ cha (${selectedEl.parent.tag})`}
+                  aria-label="Chọn thẻ cha"
+                  data-testid="canvas-select-parent-btn"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    selectParentElement(selectedEl)
+                  }}
+                >
+                  <ArrowUp size={10} />
+                </button>
+              )}
+              {multiSelection.length <= 1 && onOpenRelatedSources && (
+                <button
+                  type="button"
+                  className="canvas__inspect-bar-btn"
+                  title="Mở mã nguồn (Alt+Click)"
+                  aria-label="Mở mã nguồn"
+                  data-testid="canvas-jump-code-btn"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    void jumpToElementSource(selectedEl)
+                  }}
+                >
+                  <Code2 size={10} />
+                </button>
+              )}
             </div>
 
             {handles.map((h) => (
@@ -7270,6 +7819,7 @@ const CanvasArea = ({
               sourceLocInFlightRef.current.clear()
               setSelectedEl(null)
               setMultiSelection([])
+              setHiddenElements([])
             } else {
               iframeLoadedOnceRef.current = true
             }
@@ -7296,6 +7846,12 @@ const CanvasArea = ({
             setTimeout(() => {
               if (iframeRef.current?.contentWindow) {
                 iframeRef.current.contentWindow.postMessage({ type: 'PM_GET_DOM_TREE' }, '*')
+                if (isXrayModeRef.current) {
+                  iframeRef.current.contentWindow.postMessage({ type: 'PM_SET_XRAY', enabled: true }, '*')
+                }
+              }
+              if (pendingLocateRef.current) {
+                canvasActionsRef.current.dispatchPendingLocate()
               }
             }, 250)
           }}
@@ -7646,6 +8202,23 @@ const CanvasArea = ({
               <Pipette size={13} />
             </button>
 
+            {/* Chế độ X-Ray: hiện khung viền nét đứt của mọi phần tử để kiểm tra bố cục */}
+            <button
+              className={`canvas__seg-btn icon-only ${isXrayMode ? 'active' : ''}`}
+              onClick={() => {
+                setIsXrayMode((prev) => {
+                  const next = !prev
+                  showToast(next ? 'Đã bật chế độ X-Ray (hiện viền mọi phần tử).' : 'Đã tắt chế độ X-Ray.', 'info')
+                  return next
+                })
+              }}
+              title="Bật/Tắt chế độ X-Ray (hiện viền nét đứt mọi phần tử)"
+              aria-label="Chế độ X-Ray"
+              data-testid="canvas-xray-btn"
+            >
+              <Scan size={13} />
+            </button>
+
             <button
               className={`canvas__seg-btn icon-only ${isPageFlowOpen ? 'active' : ''}`}
               onClick={() => setIsPageFlowOpen((open) => !open)}
@@ -7705,6 +8278,19 @@ const CanvasArea = ({
           </div>
 
           <div className="canvas__tools-spacer" />
+
+          {hiddenElements.length > 0 && (
+            <button
+              type="button"
+              className="canvas__toolbar-hidden-btn"
+              onClick={unhideAllElements}
+              title="Hiện lại tất cả phần tử đã ẩn tạm trên xem trước"
+              data-testid="canvas-toolbar-unhide-btn"
+            >
+              <Eye size={12} />
+              <span>Hiện lại {hiddenElements.length} ẩn</span>
+            </button>
+          )}
 
           {/* Nhóm 4: Zoom */}
           <div className="canvas__seg">
@@ -9146,6 +9732,91 @@ const CanvasArea = ({
         )}
       </div>
 
+      {/* Thanh đường dẫn thẻ cha-con (DOM Breadcrumb) & trạng thái X-Ray / Ẩn tạm ở đáy Canvas */}
+      {!isPageFlowOpen && (isInspectMode || hiddenElements.length > 0 || isXrayMode) && (() => {
+        const trail: CanvasAncestorInfo[] =
+          isInspectMode && selectedEl
+            ? selectedEl.ancestors && selectedEl.ancestors.length > 0
+              ? selectedEl.ancestors
+              : [
+                  {
+                    uid: selectedEl.uid || '',
+                    tagName: selectedEl.tagName,
+                    id: selectedEl.id,
+                    className: selectedEl.className,
+                    label: formatAncestorLabel(selectedEl.tagName, selectedEl.id, selectedEl.className),
+                  },
+                ]
+            : []
+        return (
+          <div className="canvas__breadcrumb" data-testid="canvas-breadcrumb">
+            <div
+              className="canvas__crumb-trail"
+              onMouseLeave={() => hoverElementByUid(null)}
+            >
+              {trail.length > 0 ? (
+                <>
+                  <span className="canvas__crumb-root">body</span>
+                  {trail.map((node, idx) => {
+                    const isCurrent = idx === trail.length - 1
+                    return (
+                      <span key={`${node.uid || node.label}-${idx}`} className="canvas__crumb-item">
+                        <ChevronRight size={10} className="canvas__crumb-sep" />
+                        <button
+                          type="button"
+                          className={`canvas__crumb-btn ${isCurrent ? 'is-current' : ''}`}
+                          title={isCurrent ? `Đang chọn: ${node.label}` : `Bấm để chọn thẻ ${node.label}`}
+                          data-testid={`canvas-crumb-${idx}`}
+                          onMouseEnter={() => {
+                            if (node.uid && !isCurrent) hoverElementByUid(node.uid)
+                          }}
+                          onClick={() => {
+                            if (node.uid) selectElementByUid(node.uid)
+                          }}
+                        >
+                          {node.label}
+                        </button>
+                      </span>
+                    )
+                  })}
+                </>
+              ) : (
+                <span className="canvas__crumb-root">
+                  {isXrayMode
+                    ? 'Đang bật chế độ X-Ray'
+                    : hiddenElements.length > 0
+                      ? 'Đang có phần tử ẩn tạm'
+                      : 'Chọn một phần tử trên trang để xem đường dẫn thẻ'}
+                </span>
+              )}
+            </div>
+
+            <div className="canvas__crumb-right">
+              {hiddenElements.length > 0 && (
+                <button
+                  type="button"
+                  className="canvas__crumb-hidden-btn"
+                  onClick={unhideAllElements}
+                  data-testid="canvas-crumb-unhide-btn"
+                  title="Bấm để hiện lại toàn bộ phần tử đang ẩn tạm"
+                >
+                  <Eye size={11} />
+                  <span>Hiện lại {hiddenElements.length} ẩn</span>
+                </button>
+              )}
+              {isXrayMode && (
+                <span className="canvas__crumb-xray" data-testid="canvas-crumb-xray-badge">
+                  X-Ray
+                </span>
+              )}
+              {trail.length > 0 && (
+                <span className="canvas__crumb-hint">Alt+Click mở code · ↑↓←→ dịch chuyển</span>
+              )}
+            </div>
+          </div>
+        )
+      })()}
+
       {isTokensDialogOpen && (
         <DesignTokensDialog
           projectPath={projectPath}
@@ -9189,8 +9860,8 @@ const CanvasArea = ({
         const isMulti = multiSelection.length > 1
         const canEditLeafText =
           !isMulti && (canvasContextMenu.info.isLeaf === true || canvasContextMenu.info.childrenCount === 0)
-        const menuW = 236
-        const menuH = 385
+        const menuW = 244
+        const menuH = 490
         const left = Math.max(8, Math.min(window.innerWidth - menuW - 8, canvasContextMenu.x))
         const top = Math.max(8, Math.min(window.innerHeight - menuH - 8, canvasContextMenu.y))
         const flipSubmenuLeft = left + menuW + 265 > window.innerWidth
@@ -9233,6 +9904,20 @@ const CanvasArea = ({
               >
                 <Type size={12} />
                 <span>Sửa nội dung chữ…</span>
+              </button>
+            )}
+
+            {!isMulti && canvasContextMenu.info.parent?.uid && (
+              <button
+                type="button"
+                className="pm-ctx__item"
+                onClick={() => {
+                  selectParentElement(canvasContextMenu.info)
+                  setCanvasContextMenu(null)
+                }}
+              >
+                <ArrowUp size={12} />
+                <span>Chọn thẻ cha ({canvasContextMenu.info.parent.tag})</span>
               </button>
             )}
 
@@ -9517,6 +10202,35 @@ const CanvasArea = ({
                 type="button"
                 className="pm-ctx__item"
                 onClick={() => {
+                  copyElementStyles(canvasContextMenu.info)
+                  setCanvasContextMenu(null)
+                }}
+              >
+                <Paintbrush size={12} />
+                <span>Sao chép Style</span>
+                <span className="pm-ctx__shortcut">Ctrl+Alt+C</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="pm-ctx__item"
+              onClick={() => {
+                pasteElementStyles()
+                setCanvasContextMenu(null)
+              }}
+              disabled={!styleClipboard.has()}
+            >
+              <ClipboardPaste size={12} />
+              <span>Dán Style</span>
+              <span className="pm-ctx__shortcut">Ctrl+Alt+V</span>
+            </button>
+
+            {!isMulti && (
+              <button
+                type="button"
+                className="pm-ctx__item"
+                onClick={() => {
                   void beginToolboxDuplicate()
                   setCanvasContextMenu(null)
                 }}
@@ -9526,6 +10240,32 @@ const CanvasArea = ({
                 <span className="pm-ctx__shortcut">Ctrl+D</span>
               </button>
             )}
+
+            {!isMulti && (
+              <button
+                type="button"
+                className="pm-ctx__item"
+                onClick={() => {
+                  void beginToolboxWrap(canvasContextMenu.info)
+                  setCanvasContextMenu(null)
+                }}
+              >
+                <SquareDashed size={12} />
+                <span>Bọc trong &lt;div&gt;</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="pm-ctx__item"
+              onClick={() => {
+                hideElementsTemporarily(isMulti ? multiSelection : [canvasContextMenu.info])
+                setCanvasContextMenu(null)
+              }}
+            >
+              <EyeOff size={12} />
+              <span>Ẩn tạm (chỉ xem trước)</span>
+            </button>
 
             <button
               type="button"
@@ -9658,6 +10398,17 @@ const CanvasArea = ({
                       <span>Sao chép mã HTML</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="pm-ctx__item"
+                    onClick={() => {
+                      void copyElementCss(canvasContextMenu.info)
+                      setCanvasContextMenu(null)
+                    }}
+                  >
+                    <Code2 size={12} />
+                    <span>Sao chép CSS</span>
+                  </button>
                   {canvasContextMenu.info.selector && (
                     <button
                       type="button"
@@ -9733,9 +10484,11 @@ const CanvasArea = ({
             ? 'Xoá khỏi mã nguồn'
             : pendingMutation?.mode === 'duplicate'
               ? 'Nhân bản trong mã nguồn'
-              : pendingMutation?.mode === 'attributes'
-                ? 'Ghi thuộc tính'
-                : 'Chèn vào mã nguồn'
+              : pendingMutation?.mode === 'wrap'
+                ? 'Bọc trong <div>'
+                : pendingMutation?.mode === 'attributes'
+                  ? 'Ghi thuộc tính'
+                  : 'Chèn vào mã nguồn'
         }
         onCancel={() => {
           if (!mutationBusy) setPendingMutation(null)

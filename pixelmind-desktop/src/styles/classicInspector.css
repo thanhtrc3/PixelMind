@@ -458,6 +458,15 @@
   background: var(--classic-accent-soft);
 }
 
+.pm-propgrid__row--full {
+  grid-template-columns: 1fr;
+  padding: 8px 10px;
+}
+
+.pm-propgrid__row--full:hover {
+  background: var(--classic-surface-2);
+}
+
 .pm-propgrid__col-key {
   min-width: 0;
   display: flex;
@@ -467,6 +476,15 @@
   padding: 0 6px 0 14px;
   border-right: 1px solid var(--classic-grid-line);
   color: var(--text-2);
+}
+
+.pm-propgrid__col-key.is-scrubbable {
+  cursor: ew-resize;
+  user-select: none;
+}
+
+.pm-propgrid__col-key.is-scrubbable:hover .pm-propgrid__key-label {
+  color: var(--classic-accent);
 }
 
 .pm-propgrid__key-label {
@@ -1369,4 +1387,124 @@ body.pm-dragging-propwin * {
 .pm-dt__iconbtn.danger:hover {
   background: rgba(239, 68, 68, 0.15);
   color: #f87171;
+}
+
+/* ── Sơ đồ Box Model trực quan (margin / border / padding / content) ── */
+.pm-boxmodel {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  user-select: none;
+}
+
+.pm-boxmodel__layer {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  box-sizing: border-box;
+}
+
+.pm-boxmodel__layer.is-margin {
+  width: 100%;
+  max-width: 268px;
+  padding: 19px 30px;
+  border: 1px dashed rgba(249, 154, 78, 0.72);
+  background: rgba(249, 154, 78, 0.13);
+}
+
+.pm-boxmodel__layer.is-border {
+  width: 100%;
+  padding: 18px 28px;
+  border: 1px solid rgba(250, 204, 21, 0.65);
+  background: rgba(250, 204, 21, 0.11);
+}
+
+.pm-boxmodel__layer.is-padding {
+  width: 100%;
+  padding: 18px 28px;
+  border: 1px dashed rgba(74, 222, 128, 0.68);
+  background: rgba(74, 222, 128, 0.12);
+}
+
+.pm-boxmodel__tag {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  font-family: var(--mono);
+  font-size: 8.5px;
+  line-height: 1;
+  color: var(--text-3);
+  pointer-events: none;
+  letter-spacing: 0.01em;
+}
+
+.pm-boxmodel__content {
+  width: 100%;
+  min-width: 58px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid rgba(96, 165, 250, 0.7);
+  background: rgba(96, 165, 250, 0.18);
+  border-radius: 2px;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.pm-boxmodel__input {
+  position: absolute;
+  width: 26px;
+  height: 15px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10px;
+  text-align: center;
+  outline: none;
+  line-height: 14px;
+}
+
+.pm-boxmodel__input:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: var(--classic-border);
+}
+
+.pm-boxmodel__input:focus {
+  background: var(--classic-surface);
+  border-color: var(--classic-accent);
+  width: 40px;
+  z-index: 4;
+}
+
+.pm-boxmodel__input.is-top {
+  top: 1px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.pm-boxmodel__input.is-bottom {
+  bottom: 1px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.pm-boxmodel__input.is-left {
+  left: 1px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.pm-boxmodel__input.is-right {
+  right: 1px;
+  top: 50%;
+  transform: translateY(-50%);
 }

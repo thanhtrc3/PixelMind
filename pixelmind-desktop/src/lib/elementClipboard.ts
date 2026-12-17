@@ -35,3 +35,32 @@ export const elementClipboard = {
     buffer = null
   },
 }
+
+/** Bộ nhớ tạm riêng cho thuộc tính Style (Ctrl+Alt+C / Ctrl+Alt+V), giữ xuyên suốt phiên làm việc. */
+export interface StyleClipboardContent {
+  styles: Record<string, string>
+  sourceLabel: string
+  timestamp: number
+}
+
+let styleBuffer: StyleClipboardContent | null = null
+
+export const styleClipboard = {
+  get(): StyleClipboardContent | null {
+    return styleBuffer
+  },
+  has(): boolean {
+    return Boolean(styleBuffer && Object.keys(styleBuffer.styles).length > 0)
+  },
+  set(content: Omit<StyleClipboardContent, 'timestamp'>): StyleClipboardContent {
+    styleBuffer = {
+      styles: { ...content.styles },
+      sourceLabel: content.sourceLabel,
+      timestamp: Date.now(),
+    }
+    return styleBuffer
+  },
+  clear() {
+    styleBuffer = null
+  },
+}

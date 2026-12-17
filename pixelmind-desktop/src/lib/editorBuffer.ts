@@ -1,6 +1,6 @@
 import { api } from './bridge'
 
-export type ActionType = 'MOVE' | 'RESIZE' | 'TEXT' | 'STYLE' | 'LAYOUT' | 'INSERT' | 'DELETE' | 'DUPLICATE' | 'ATTRS'
+export type ActionType = 'MOVE' | 'RESIZE' | 'TEXT' | 'STYLE' | 'LAYOUT' | 'INSERT' | 'DELETE' | 'DUPLICATE' | 'ATTRS' | 'WRAP'
 
 export interface ElementSnapshot {
   styles: Record<string, string>
@@ -10,7 +10,9 @@ export interface ElementSnapshot {
 
 /** Thông tin phản chiếu thao tác DOM thật trong iframe khi Undo/Redo. */
 export interface DomMutationRecord {
-  kind: 'insert' | 'delete' | 'duplicate' | 'attributes' | 'delete-batch' | 'move'
+  kind: 'insert' | 'delete' | 'duplicate' | 'attributes' | 'delete-batch' | 'move' | 'wrap'
+  /** uid thẻ bọc vừa tạo (dùng để Undo tháo bọc cho WRAP) */
+  wrapperUid?: string
   /** uid khung cha để chèn lại (Undo của DELETE hoặc MOVE) */
   parentUid?: string
   /** uid khung cha cũ (cho MOVE) */

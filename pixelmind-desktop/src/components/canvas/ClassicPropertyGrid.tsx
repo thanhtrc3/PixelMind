@@ -20,6 +20,15 @@ import {
   type ContentAlignV,
   type TextAlignMode,
 } from '../../lib/elementAlignment'
+import {
+  formatBoxSideDisplay,
+  isNumericCssProperty,
+  parseFourSideShorthand,
+  stepCssNumericValue,
+  updateFourSideShorthand,
+  type BoxSide,
+  type FourSides,
+} from '../../lib/canvasQol'
 import type { RealElementInfo } from '../CanvasArea'
 
 export interface ClassicPropertyGridProps {
@@ -49,6 +58,7 @@ type FieldKind =
   | 'element-text'
   | 'text-align'
   | 'content-align'
+  | 'box-model'
 
 interface PropertyRowDef {
   key: string
@@ -203,6 +213,13 @@ const PROPERTY_GROUPS: PropertyGroupDef[] = [
     title: 'Kích thước & Khoảng cách',
     defaultOpen: true,
     rows: [
+      {
+        key: 'boxModel',
+        label: 'boxModel',
+        cssName: 'margin / border / padding (box model)',
+        description: 'Sơ đồ hộp trực quan (chuẩn DevTools) — bấm vào từng số để sửa, dùng ↑/↓ (Shift ×10, Alt ×0.1).',
+        kind: 'box-model',
+      },
       {
         key: 'width',
         label: 'width',
@@ -414,14 +431,28 @@ const ClassicPropertyGrid = ({
   })
   const [textDraft, setTextDraft] = useState(selectedEl.textSnippet || '')
   const [styleDrafts, setStyleDrafts] = useState<Record<string, string>>({})
+  const [boxDraft, setBoxDraft] = useState<{
+    prop: 'margin' | 'borderWidth' | 'padding'
+    side: BoxSide
+    value: string
+  } | null>(null)
+  const boxDraftRef = useRef(boxDraft)
+  boxDraftRef.current = boxDraft
   const textInputRef = useRef<HTMLInputElement | null>(null)
   const lastFocusSeqRef = useRef(0)
+  const scrubCleanupRef = useRef<(() => void) | null>(null)
+  const onApplyStyleRef = useRef(onApplyStyle)
+  onApplyStyleRef.current = onApplyStyle
 
   // Đồng bộ giá trị hiển thị khi đổi phần tử đang chọn
   useEffect(() => {
     setTextDraft(selectedEl.textSnippet || '')
     setStyleDrafts({})
+    setBoxDraft(null)
+    scrubCleanupRef.current?.()
   }, [selectedEl.uid])
+
+  useEffect(() => () => scrubCleanupRef.current?.(), [])
 
   useEffect(() => {
     setTextDraft(selectedEl.textSnippet || '')
@@ -512,6 +543,11 @@ const ClassicPropertyGrid = ({
     return selectedEl.computedStyles?.[key] ?? ''
   }
 
+  const getCommittedStyleValue = (key: string): string => {
+    if (Object.prototype.hasOwnProperty.call(modifiedStyles, key)) return modifiedStyles[key]
+    return selectedEl.computedStyles?.[key] ?? ''
+  }
+
   const buildStylePatch = (key: string, value: string): Record<string, string> => {
     const patch: Record<string, string> = { [key]: value }
     const curBorderStyle = (modifiedStyles.borderStyle ?? selectedEl.computedStyles?.borderStyle ?? 'none').toLowerCase()
@@ -547,6 +583,175 @@ const ClassicPropertyGrid = ({
       return next
     })
     onApplyStyle({ [key]: fallback }, `Khôi phục ${label}`)
+  }
+
+  const buildStylePatchRef = useRef(buildStylePatch)
+  buildStylePatchRef.current = buildStylePatch
+
+  const startLabelScrub = (
+    e: React.MouseEvent<HTMLDivElement>,
+    row: PropertyRowDef,
+  ) => {
+    if (e.button !== 0 || row.kind !== 'text' || !isNumericCssProperty(row.key)) return
+    if ((e.target as HTMLElement | null)?.closest('button')) return
+    const startRaw = getStyleValue(row.key)
+    if (stepCssNumericValue(startRaw, 1, row.key) === null) return
+
+    scrubCleanupRef.current?.()
+    const startX = e.clientX
+    let started = false
+    let lastApplied = startRaw
+
+    const handleMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX
+      if (!started) {
+        if (Math.abs(dx) < 3) return
+        started = true
+        document.body.style.cursor = 'ew-resize'
+        document.body.style.userSelect = 'none'
+      }
+      const steps = Math.trunc(dx / 4)
+      const nextVal =
+        steps === 0
+          ? startRaw
+          : stepCssNumericValue(startRaw, steps, row.key, {
+              shift: ev.shiftKey,
+              alt: ev.altKey,
+            })
+      if (nextVal !== null && nextVal !== lastApplied) {
+        lastApplied = nextVal
+        setStyleDrafts((prev) => ({ ...prev, [row.key]: nextVal }))
+        onApplyStyleRef.current(
+          buildStylePatchRef.current(row.key, nextVal),
+          `Đổi ${row.label} thành ${nextVal}`,
+        )
+      }
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', handleMove)
+      window.removeEventListener('mouseup', cleanup)
+      window.removeEventListener('blur', cleanup)
+      if (started) {
+        document.body.style.cursor = ''
+        document.body.style.userSelect = ''
+        setStyleDrafts((prev) => {
+          const next = { ...prev }
+          delete next[row.key]
+          return next
+        })
+      }
+      if (scrubCleanupRef.current === cleanup) {
+        scrubCleanupRef.current = null
+      }
+    }
+
+    scrubCleanupRef.current = cleanup
+    window.addEventListener('mousemove', handleMove)
+    window.addEventListener('mouseup', cleanup)
+    window.addEventListener('blur', cleanup)
+  }
+
+  const cs = selectedEl.computedStyles
+  const boxSidesByProp: Record<'margin' | 'borderWidth' | 'padding', FourSides> = {
+    margin: parseFourSideShorthand(getCommittedStyleValue('margin'), {
+      top: cs?.marginTop,
+      right: cs?.marginRight,
+      bottom: cs?.marginBottom,
+      left: cs?.marginLeft,
+    }),
+    borderWidth: parseFourSideShorthand(getCommittedStyleValue('borderWidth'), {
+      top: cs?.borderTopWidth,
+      right: cs?.borderRightWidth,
+      bottom: cs?.borderBottomWidth,
+      left: cs?.borderLeftWidth,
+    }),
+    padding: parseFourSideShorthand(getCommittedStyleValue('padding'), {
+      top: cs?.paddingTop,
+      right: cs?.paddingRight,
+      bottom: cs?.paddingBottom,
+      left: cs?.paddingLeft,
+    }),
+  }
+
+  const applyBoxSideValue = (
+    prop: 'margin' | 'borderWidth' | 'padding',
+    side: BoxSide,
+    rawVal: string,
+  ) => {
+    const curSides = boxSidesByProp[prop]
+    const nextShorthand = updateFourSideShorthand(curSides, side, rawVal)
+    const label = prop === 'borderWidth' ? 'border-width' : prop
+    setStyleDrafts((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, prop)) return prev
+      const next = { ...prev }
+      delete next[prop]
+      return next
+    })
+    if (nextShorthand === getCommittedStyleValue(prop)) return
+    onApplyStyle(buildStylePatch(prop, nextShorthand), `Đổi ${label} (${side}) thành ${nextShorthand}`)
+  }
+
+  const renderBoxSideInput = (
+    prop: 'margin' | 'borderWidth' | 'padding',
+    side: BoxSide,
+  ) => {
+    const rawSide = boxSidesByProp[prop][side]
+    const isEditing = boxDraft?.prop === prop && boxDraft?.side === side
+    const displayVal = isEditing ? boxDraft.value : formatBoxSideDisplay(rawSide)
+    const propLabel = prop === 'borderWidth' ? 'border' : prop
+    return (
+      <input
+        type="text"
+        className={`pm-boxmodel__input is-${side}`}
+        aria-label={`${propLabel} ${side}`}
+        data-testid={`boxmodel-${propLabel}-${side}`}
+        title={`${propLabel}-${side}: ${rawSide} (nhập số hoặc dùng ↑/↓, Shift ×10, Alt ×0.1)`}
+        value={displayVal}
+        onFocus={(e) => {
+          setSelectedRowKey('boxModel')
+          const init = rawSide === '0px' ? '0' : formatBoxSideDisplay(rawSide)
+          setBoxDraft({ prop, side, value: init })
+          e.currentTarget.select()
+        }}
+        onChange={(e) => {
+          setBoxDraft({ prop, side, value: e.target.value })
+        }}
+        onBlur={(e) => {
+          if (boxDraftRef.current?.prop === prop && boxDraftRef.current?.side === side) {
+            const val = e.currentTarget.value
+            setBoxDraft(null)
+            applyBoxSideValue(prop, side, val)
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            const val = e.currentTarget.value
+            setBoxDraft(null)
+            applyBoxSideValue(prop, side, val)
+            e.currentTarget.blur()
+          } else if (e.key === 'Escape') {
+            setBoxDraft(null)
+            e.currentTarget.blur()
+          } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            const seed = /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(e.currentTarget.value.trim())
+              ? `${e.currentTarget.value.trim()}px`
+              : e.currentTarget.value.trim() || rawSide
+            const stepped = stepCssNumericValue(
+              seed,
+              e.key === 'ArrowUp' ? 1 : -1,
+              prop,
+              { shift: e.shiftKey, alt: e.altKey },
+            )
+            if (stepped !== null) {
+              e.preventDefault()
+              setBoxDraft({ prop, side, value: formatBoxSideDisplay(stepped) })
+              applyBoxSideValue(prop, side, stepped)
+            }
+          }
+        }}
+      />
+    )
   }
 
   const modifiedCount = Object.keys(modifiedStyles).length
@@ -612,13 +817,61 @@ const ClassicPropertyGrid = ({
                   group.rows.map((row) => {
                     const isSelected = selectedRowKey === row.key
                     const isModified = Object.prototype.hasOwnProperty.call(modifiedStyles, row.key)
+                    if (row.kind === 'box-model') {
+                      const boxW = Math.round(selectedEl.rect?.width || 0)
+                      const boxH = Math.round(selectedEl.rect?.height || 0)
+                      return (
+                        <div
+                          key={row.key}
+                          className={`pm-propgrid__row pm-propgrid__row--full ${isSelected ? 'is-selected' : ''}`}
+                          onMouseDown={() => setSelectedRowKey(row.key)}
+                        >
+                          <div className="pm-boxmodel" data-testid="pm-boxmodel">
+                            <div className="pm-boxmodel__layer is-margin">
+                              <span className="pm-boxmodel__tag">margin</span>
+                              {renderBoxSideInput('margin', 'top')}
+                              {renderBoxSideInput('margin', 'right')}
+                              {renderBoxSideInput('margin', 'bottom')}
+                              {renderBoxSideInput('margin', 'left')}
+                              <div className="pm-boxmodel__layer is-border">
+                                <span className="pm-boxmodel__tag">border</span>
+                                {renderBoxSideInput('borderWidth', 'top')}
+                                {renderBoxSideInput('borderWidth', 'right')}
+                                {renderBoxSideInput('borderWidth', 'bottom')}
+                                {renderBoxSideInput('borderWidth', 'left')}
+                                <div className="pm-boxmodel__layer is-padding">
+                                  <span className="pm-boxmodel__tag">padding</span>
+                                  {renderBoxSideInput('padding', 'top')}
+                                  {renderBoxSideInput('padding', 'right')}
+                                  {renderBoxSideInput('padding', 'bottom')}
+                                  {renderBoxSideInput('padding', 'left')}
+                                  <div className="pm-boxmodel__content" title="Kích thước hiển thị hiện tại (Rộng × Cao)">
+                                    {boxW} × {boxH}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    }
+                    const isNumericRow = row.kind === 'text' && isNumericCssProperty(row.key)
                     return (
                       <div
                         key={row.key}
                         className={`pm-propgrid__row ${isSelected ? 'is-selected' : ''} ${isModified ? 'is-modified' : ''}`}
                         onMouseDown={() => setSelectedRowKey(row.key)}
                       >
-                        <div className="pm-propgrid__col-key" title={row.cssName}>
+                        <div
+                          className={`pm-propgrid__col-key ${isNumericRow ? 'is-scrubbable' : ''}`}
+                          data-testid={`prop-key-${row.key}`}
+                          title={
+                            isNumericRow
+                              ? `${row.cssName} — kéo trái/phải để tăng giảm nhanh (Shift ×10, Alt ×0.1)`
+                              : row.cssName
+                          }
+                          onMouseDown={isNumericRow ? (e) => startLabelScrub(e, row) : undefined}
+                        >
                           <span className="pm-propgrid__key-label">{row.label}</span>
                           {isModified && (
                             <button
@@ -844,6 +1097,7 @@ const ClassicPropertyGrid = ({
                             <input
                               type="text"
                               className="pm-propgrid__input"
+                              data-testid={`prop-input-${row.key}`}
                               value={getStyleValue(row.key)}
                               placeholder={row.placeholder}
                               onFocus={() => setSelectedRowKey(row.key)}
@@ -855,6 +1109,31 @@ const ClassicPropertyGrid = ({
                                 if (e.key === 'Enter') {
                                   commitStyleField(row.key, row.label, e.currentTarget.value)
                                   e.currentTarget.blur()
+                                } else if (e.key === 'Escape') {
+                                  setStyleDrafts((prev) => {
+                                    const next = { ...prev }
+                                    delete next[row.key]
+                                    return next
+                                  })
+                                  e.currentTarget.blur()
+                                } else if (
+                                  isNumericRow &&
+                                  (e.key === 'ArrowUp' || e.key === 'ArrowDown')
+                                ) {
+                                  const stepped = stepCssNumericValue(
+                                    e.currentTarget.value,
+                                    e.key === 'ArrowUp' ? 1 : -1,
+                                    row.key,
+                                    { shift: e.shiftKey, alt: e.altKey },
+                                  )
+                                  if (stepped !== null) {
+                                    e.preventDefault()
+                                    setStyleDrafts((prev) => ({ ...prev, [row.key]: stepped }))
+                                    onApplyStyle(
+                                      buildStylePatch(row.key, stepped),
+                                      `Đổi ${row.label} thành ${stepped}`,
+                                    )
+                                  }
                                 }
                               }}
                             />

@@ -6,6 +6,7 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Crosshair,
   ExternalLink,
   File as FileIcon,
   FileCode2,
@@ -26,6 +27,11 @@ import type { FileSearchRange } from '@shared/api'
 import type { CustomPartSource } from '@shared/toolbox'
 import { formatBytes, languageOf } from '../lib/format'
 import { api } from '../lib/bridge'
+import {
+  extractElementHintFromCode,
+  supportsLocateInCanvas,
+  type CanvasElementLocateHint,
+} from '../lib/canvasQol'
 import SavePartModal from './ide/SavePartModal'
 
 // Cấu hình loader dùng monaco-editor cục bộ (không cần tải từ CDN bên ngoài)
@@ -55,6 +61,8 @@ interface FileViewerProps {
   onShowInFolder: (path: string) => void
   onShowToast?: (kind: 'ok' | 'err' | 'info', text: string) => void
   onRevealInTree?: (path: string) => void
+  /** Chuyển sang Canvas và định vị phần tử khớp dòng con trỏ hiện tại. */
+  onLocateInCanvas?: (hint: CanvasElementLocateHint) => void
   fontSize?: number
 }
 
@@ -70,6 +78,8 @@ const getMonacoLanguage = (ext: string): string => {
     tsx: 'typescript',
     html: 'html',
     htm: 'html',
+    cshtml: 'razor',
+    razor: 'razor',
     css: 'css',
     scss: 'scss',
     less: 'less',
@@ -120,6 +130,7 @@ const FileViewer = ({
   onShowInFolder,
   onShowToast,
   onRevealInTree,
+  onLocateInCanvas,
   fontSize = 13,
 }: FileViewerProps) => {
   const [code, setCode] = useState('')
@@ -142,6 +153,8 @@ const FileViewer = ({
   const decorationIdsRef = useRef<string[]>([])
   const handleSaveRef = useRef<(silent?: boolean) => Promise<void>>(async () => {})
   const handleSaveSelectionAsPartRef = useRef<() => void>(() => {})
+  const handleLocateInCanvasRef = useRef<() => void>(() => {})
+  const [editorMountTick, setEditorMountTick] = useState(0)
   const autoSaveTimerRef = useRef<number | null>(null)
   const activeFileRef = useRef<FileContent | null>(file)
   const dirtyRef = useRef(false)
@@ -152,11 +165,12 @@ const FileViewer = ({
 
   const breadcrumbSegments = useMemo(() => {
     if (!file?.path) return []
-    const root = rootPath ? rootPath.replace(/\\/g, '/') : ''
+    const root = rootPath ? rootPath.replace(/\\/g, '/').replace(/\/+$/, '') : ''
     const current = file.path.replace(/\\/g, '/')
-    const rel = root && current.startsWith(root)
-      ? current.slice(root.length).replace(/^\//, '')
-      : current
+    const rel =
+      root && current.toLowerCase().startsWith(`${root.toLowerCase()}/`)
+        ? current.slice(root.length + 1)
+        : current
     return rel.split('/').filter(Boolean)
   }, [file?.path, rootPath])
 
@@ -321,6 +335,40 @@ const FileViewer = ({
 
   handleSaveSelectionAsPartRef.current = handleSaveSelectionAsPart
 
+  const canLocateInCanvas = Boolean(!file?.binary && onLocateInCanvas && supportsLocateInCanvas(file?.ext))
+
+  const handleLocateInCanvas = useCallback(() => {
+    if (!file || !onLocateInCanvas || !supportsLocateInCanvas(file.ext)) return
+    const editor = editorRef.current
+    const model = editor?.getModel()
+    const source = model ? model.getValue() : codeRef.current
+    const lineNumber = editor?.getPosition()?.lineNumber ?? cursorPos.ln ?? 1
+    const hint = extractElementHintFromCode(source, lineNumber, file.ext, file.path)
+    if (!hint) {
+      onShowToast?.('info', 'Hãy đặt con trỏ vào một thẻ HTML/JSX hoặc bộ chọn CSS để soi trên Canvas.')
+      return
+    }
+    onLocateInCanvas(hint)
+  }, [file, onLocateInCanvas, onShowToast, cursorPos.ln])
+
+  handleLocateInCanvasRef.current = handleLocateInCanvas
+
+  // Đăng ký mục "Soi phần tử này trên Canvas" trong menu chuột phải của Monaco khi mở tệp HTML/JSX/CSS
+  useEffect(() => {
+    const editor = editorRef.current
+    if (!editor || !canLocateInCanvas) return
+    const disposable = editor.addAction({
+      id: 'pm-locate-in-canvas',
+      label: 'Soi phần tử này trên Canvas',
+      contextMenuGroupId: 'navigation',
+      contextMenuOrder: 1.2,
+      run: () => {
+        handleLocateInCanvasRef.current()
+      },
+    })
+    return () => disposable.dispose()
+  }, [canLocateInCanvas, editorMountTick])
+
   // Nhảy tới dòng/vùng khớp và đánh dấu kết quả tìm kiếm hoặc vùng mã của phần tử trực tiếp trên editor
   const revealInitialTarget = useCallback(
     (editor: monaco.editor.IStandaloneCodeEditor) => {
@@ -406,6 +454,7 @@ const FileViewer = ({
   const handleEditorDidMount: OnMount = (editor, m) => {
     editorRef.current = editor
     monacoInstanceRef.current = m
+    setEditorMountTick((t) => t + 1)
 
     if (initialLine || (highlightRanges && highlightRanges.length > 0)) {
       setTimeout(() => revealInitialTarget(editor), 60)
@@ -494,12 +543,45 @@ const FileViewer = ({
 
   return (
     <div className="pm-viewer" style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-      {/* ── HEADER THANH CÔNG CỤ TỆP ── */}
+      {/* ── HEADER THANH CÔNG CỤ TỆP (1 hàng gọn: breadcrumb + trạng thái lưu + thao tác) ── */}
       <div className="pm-viewer__hd">
-        <FileCode2 size={13} style={{ flexShrink: 0, color: 'var(--accent)' }} />
-        <span className="path" title={file.path}>
-          {file.path}
-        </span>
+        <div className="path pm-viewer__crumb" title={file.path}>
+          {breadcrumbSegments.length > 0 ? (
+            <>
+              {breadcrumbSegments.length > 1 && (
+                <Folder size={11} className="pm-breadcrumb-root-icon" />
+              )}
+              {breadcrumbSegments.map((segment, idx) => {
+                const isLast = idx === breadcrumbSegments.length - 1
+                const Icon = isLast ? iconFor(file.ext) : null
+                return (
+                  <span key={idx} className="pm-breadcrumb-item">
+                    {idx > 0 && <ChevronRight size={10} className="pm-breadcrumb-sep" />}
+                    {Icon && <Icon size={12} className="pm-breadcrumb-icon" />}
+                    <span
+                      className={`pm-breadcrumb-text ${isLast ? 'is-file' : 'is-folder'}`}
+                      title={isLast ? `${file.path} — bấm để sao chép đường dẫn` : `Hiện trong cây tệp: ${segment}`}
+                      onClick={() => {
+                        if (isLast) {
+                          void navigator.clipboard
+                            .writeText(file.path)
+                            .then(() => onShowToast?.('ok', `Đã sao chép đường dẫn: ${file.path}`))
+                            .catch(() => onShowToast?.('err', 'Không thể sao chép đường dẫn vào bộ nhớ tạm.'))
+                        } else if (onRevealInTree) {
+                          onRevealInTree(file.path)
+                        }
+                      }}
+                    >
+                      {segment}
+                    </span>
+                  </span>
+                )
+              })}
+            </>
+          ) : (
+            <span className="pm-breadcrumb-text is-file">{file.path}</span>
+          )}
+        </div>
 
         {isDirty ? (
           <span className="pm-viewer__dirty-badge" title="Tệp đã chỉnh sửa, bấm Ctrl+S để lưu">
@@ -528,6 +610,19 @@ const FileViewer = ({
         </span>
         <span style={{ color: 'var(--line-2)' }}>·</span>
         <span style={{ fontSize: 11, color: 'var(--text-3)' }}>{formatBytes(file.size)}</span>
+
+        {/* Nút soi ngược phần tử tại dòng con trỏ sang Canvas */}
+        {canLocateInCanvas && (
+          <button
+            className="btn secondary"
+            onClick={handleLocateInCanvas}
+            title="Chuyển sang Canvas và tô sáng phần tử tại dòng con trỏ"
+            data-testid="fileviewer-locate-canvas-btn"
+            style={{ height: 22, fontSize: 11, padding: '0 8px', gap: 4 }}
+          >
+            <Crosshair size={11} /> Soi trên Canvas
+          </button>
+        )}
 
         {/* Nút lưu tệp trực tiếp */}
         {!file.binary && (
@@ -605,47 +700,6 @@ const FileViewer = ({
         </button>
       </div>
 
-      {/* ── BREADCRUMB PHÂN CẤP ĐƯỜNG DẪN TỆP ── */}
-      {breadcrumbSegments.length > 0 && (
-        <div className="pm-viewer__breadcrumb">
-          <Folder size={11} className="pm-breadcrumb-root-icon" />
-          {breadcrumbSegments.map((segment, idx) => {
-            const isLast = idx === breadcrumbSegments.length - 1
-            const Icon = isLast ? iconFor(file.ext) : null
-            return (
-              <span key={idx} className="pm-breadcrumb-item">
-                {idx > 0 && <ChevronRight size={10} className="pm-breadcrumb-sep" />}
-                {Icon && <Icon size={11} className="pm-breadcrumb-icon" />}
-                <span
-                  className={`pm-breadcrumb-text ${isLast ? 'is-file' : 'is-folder'}`}
-                  title={isLast ? file.path : segment}
-                  onClick={() => {
-                    if (isLast) {
-                      void handleCopy()
-                    } else if (onRevealInTree) {
-                      onRevealInTree(file.path)
-                    }
-                  }}
-                >
-                  {segment}
-                </span>
-              </span>
-            )
-          })}
-          <span style={{ flex: 1 }} />
-          <button
-            className="pm-breadcrumb-copy-btn"
-            onClick={() => {
-              void navigator.clipboard.writeText(file.path)
-              onShowToast?.('ok', `Đã sao chép đường dẫn: ${file.path}`)
-            }}
-            title="Sao chép toàn bộ đường dẫn"
-          >
-            <Copy size={10} />
-          </button>
-        </div>
-      )}
-
       {/* ── BODY NỘI DUNG TỆP ── */}
       <div
         className="pm-viewer__body"
@@ -679,7 +733,8 @@ const FileViewer = ({
             </div>
           )
         ) : (
-          <div style={{ flex: 1, minHeight: 0, width: '100%', position: 'relative' }}>
+          // class monaco-component để .shadow-root-host của menu chuột phải Monaco 0.57 kế thừa --vscode-* (cả dark/light)
+          <div className="monaco-component" style={{ flex: 1, minHeight: 0, width: '100%', position: 'relative' }}>
             <Editor
               height="100%"
               width="100%"

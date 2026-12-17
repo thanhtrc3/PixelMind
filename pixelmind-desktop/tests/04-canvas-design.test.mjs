@@ -45,6 +45,22 @@ import {
   computeSingleElementAlignStyles,
   readCurrentContentAlign,
 } from '../src/lib/elementAlignment.ts'
+import {
+  camelToKebabCss,
+  computeNudgeUpdate,
+  extractCopyableStyles,
+  extractElementHintFromCode,
+  formatAncestorLabel,
+  formatBoxSideDisplay,
+  formatElementCssBlock,
+  formatFourSideShorthand,
+  isNumericCssProperty,
+  parseFourSideShorthand,
+  stepCssNumericValue,
+  supportsLocateInCanvas,
+  updateFourSideShorthand,
+} from '../src/lib/canvasQol.ts'
+import { styleClipboard } from '../src/lib/elementClipboard.ts'
 
 async function withTempDir(prefix, fn) {
   const dir = await fs.mkdtemp(join(tmpdir(), prefix))
@@ -491,5 +507,150 @@ describe('04b. Annotation Pins & Prototype Interaction State Machine', () => {
     )
     assert.equal(fullHeightBlock.alignedContentFallback, true)
     assert.equal(fullHeightBlock.styles.justifyContent, 'center')
+  })
+
+  it('Gói 2 Canvas QoL: stepCssNumericValue, Box Model shorthand, Copy/Paste Styles, Nudge & Code → Canvas hint', () => {
+    // 1. Numeric CSS stepping & scrubbing
+    assert.equal(isNumericCssProperty('fontSize'), true)
+    assert.equal(isNumericCssProperty('fontFamily'), false)
+    assert.equal(stepCssNumericValue('16px', 1, 'fontSize'), '17px')
+    assert.equal(stepCssNumericValue('16px', 1, 'fontSize', { shift: true }), '26px')
+    assert.equal(stepCssNumericValue('16px', 1, 'fontSize', { alt: true }), '16.1px')
+    assert.equal(stepCssNumericValue('1rem', 2, 'fontSize'), '1.2rem')
+    assert.equal(stepCssNumericValue('1.5', 1, 'lineHeight'), '1.6')
+    assert.equal(stepCssNumericValue('1', -1, 'opacity'), '0.95')
+    assert.equal(stepCssNumericValue('0.02', -1, 'opacity'), '0')
+    assert.equal(stepCssNumericValue('0.98', 1, 'opacity'), '1')
+    assert.equal(stepCssNumericValue('0px', -5, 'padding'), '0px')
+    assert.equal(stepCssNumericValue('0px', -5, 'margin'), '-5px')
+    assert.equal(stepCssNumericValue('auto', 1, 'margin'), '1px')
+    assert.equal(stepCssNumericValue('8px 16px', 1, 'padding'), null)
+    assert.equal(stepCssNumericValue('fit-content', 1, 'width'), null)
+
+    // 2. Box Model 4-side shorthand
+    assert.deepEqual(parseFourSideShorthand('10px 20px'), {
+      top: '10px',
+      right: '20px',
+      bottom: '10px',
+      left: '20px',
+    })
+    assert.deepEqual(parseFourSideShorthand('4 8 12'), {
+      top: '4px',
+      right: '8px',
+      bottom: '12px',
+      left: '8px',
+    })
+    assert.deepEqual(parseFourSideShorthand('', { top: '6px', right: '0px', bottom: '6px', left: '0px' }), {
+      top: '6px',
+      right: '0px',
+      bottom: '6px',
+      left: '0px',
+    })
+    assert.equal(formatFourSideShorthand({ top: '8px', right: '8px', bottom: '8px', left: '8px' }), '8px')
+    assert.equal(formatFourSideShorthand({ top: '8px', right: '16px', bottom: '8px', left: '16px' }), '8px 16px')
+    assert.equal(formatFourSideShorthand({ top: '8px', right: '16px', bottom: '4px', left: '16px' }), '8px 16px 4px')
+    assert.equal(
+      updateFourSideShorthand({ top: '0px', right: '0px', bottom: '0px', left: '0px' }, 'top', '12'),
+      '12px 0px 0px',
+    )
+    assert.equal(formatBoxSideDisplay('12px'), '12')
+    assert.equal(formatBoxSideDisplay('0px'), '0')
+    assert.equal(formatBoxSideDisplay('auto'), 'auto')
+    assert.equal(formatBoxSideDisplay('1.5rem'), '1.5rem')
+
+    // 3. Copy CSS & Copy/Paste Styles (loại trừ toạ độ & giá trị mặc định)
+    const extracted = extractCopyableStyles(
+      {
+        color: 'rgb(255, 255, 255)',
+        backgroundColor: 'rgb(220, 38, 38)',
+        opacity: '1',
+        borderStyle: 'none',
+        borderWidth: '0px',
+        borderColor: 'rgb(0, 0, 0)',
+        borderRadius: '8px 8px 8px 8px',
+        display: 'block',
+        gap: '12px',
+        position: 'relative',
+        left: '120px',
+        top: '40px',
+        width: '200px',
+        height: '44px',
+      },
+      { opacity: '0.85' },
+    )
+    assert.equal(extracted.backgroundColor, 'rgb(220, 38, 38)')
+    assert.equal(extracted.borderRadius, '8px')
+    assert.equal(extracted.opacity, '0.85')
+    assert.equal(extracted.borderColor, undefined)
+    assert.equal(extracted.gap, undefined)
+    assert.equal(extracted.display, undefined)
+    assert.equal(extracted.position, undefined)
+    assert.equal(extracted.left, undefined)
+    assert.equal(extracted.top, undefined)
+    assert.equal(extracted.width, undefined)
+    assert.equal(camelToKebabCss('backgroundColor'), 'background-color')
+    assert.equal(camelToKebabCss('--brand-accent'), '--brand-accent')
+    assert.equal(
+      formatElementCssBlock('#cta', { backgroundColor: '#dc2626', borderRadius: '8px' }),
+      '#cta {\n  background-color: #dc2626;\n  border-radius: 8px;\n}',
+    )
+
+    styleClipboard.clear()
+    assert.equal(styleClipboard.has(), false)
+    styleClipboard.set({ styles: { color: '#fff' }, sourceLabel: 'a#cta' })
+    assert.equal(styleClipboard.has(), true)
+    assert.equal(styleClipboard.get()?.sourceLabel, 'a#cta')
+    styleClipboard.clear()
+    assert.equal(styleClipboard.has(), false)
+
+    // 4. Arrow-key nudge
+    assert.deepEqual(computeNudgeUpdate('auto', 'auto', 'static', 1, 0), {
+      styles: { position: 'relative', left: '1px' },
+      nextLeft: 1,
+      nextTop: 0,
+    })
+    assert.deepEqual(computeNudgeUpdate('10px', '5px', 'relative', 0, -10), {
+      styles: { top: '-5px' },
+      nextLeft: 10,
+      nextTop: -5,
+    })
+
+    // 5. Code → Canvas hint (HTML, JSX, Razor, CSS :hover, @media)
+    assert.equal(supportsLocateInCanvas('html'), true)
+    assert.equal(supportsLocateInCanvas('.scss'), true)
+    assert.equal(supportsLocateInCanvas('ts'), false)
+
+    const htmlCode = '<main>\n  <h1 id="title" class="hero bold">Xin chào</h1>\n</main>'
+    assert.deepEqual(extractElementHintFromCode(htmlCode, 2, 'html'), {
+      kind: 'html',
+      tagName: 'h1',
+      id: 'title',
+      classes: ['hero', 'bold'],
+      text: 'Xin chào',
+      filePath: undefined,
+      lineNumber: 2,
+    })
+    const jsxCode = 'export function A() {\n  return <button className="btn primary {dyn}">Lưu</button>\n}'
+    const jsxHint = extractElementHintFromCode(jsxCode, 2, 'tsx')
+    assert.equal(jsxHint?.tagName, 'button')
+    assert.deepEqual(jsxHint?.classes, ['btn', 'primary'])
+    assert.equal(jsxHint?.text, 'Lưu')
+
+    const razorCode = '<div class="card @Model.Css">\n  <p>Nội dung @Model.Name</p>\n</div>'
+    const razorHint = extractElementHintFromCode(razorCode, 2, 'cshtml')
+    assert.equal(razorHint?.tagName, 'p')
+    assert.equal(razorHint?.text, 'Nội dung')
+
+    const cssCode = '@media (min-width: 768px) {\n  .btn-primary:hover::after,\n  .btn-alt {\n    color: red;\n  }\n}\n#cta:hover { background: #b91c1c; }'
+    assert.equal(extractElementHintFromCode(cssCode, 4, 'css')?.cssSelector, '.btn-primary')
+    assert.equal(extractElementHintFromCode(cssCode, 2, 'css')?.cssSelector, '.btn-primary')
+    assert.equal(extractElementHintFromCode(cssCode, 5, 'css')?.cssSelector, '.btn-primary')
+    assert.equal(extractElementHintFromCode(cssCode, 7, 'css')?.cssSelector, '#cta')
+    assert.equal(extractElementHintFromCode(cssCode, 1, 'css'), null)
+    assert.equal(extractElementHintFromCode('<script>alert(1)</script>', 1, 'html'), null)
+
+    assert.equal(formatAncestorLabel('DIV', 'hero', 'a b'), 'div#hero')
+    assert.equal(formatAncestorLabel('SECTION', '', 'card shadow'), 'section.card')
+    assert.equal(formatAncestorLabel('SPAN'), 'span')
   })
 })
