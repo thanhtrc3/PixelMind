@@ -140,7 +140,8 @@ const ImageOptimizeDialog = ({
         .then((res) => {
           if (seq !== previewSeq.current) return
           setPreview(res)
-          if (!res.ok) setError(res.error ?? 'Không xem trước được ảnh.')
+          if (res.ok) setError(null)
+          else setError(res.error ?? 'Không xem trước được ảnh.')
         })
         .catch((err: unknown) => {
           if (seq !== previewSeq.current) return
@@ -528,7 +529,7 @@ const ImageOptimizeDialog = ({
               </div>
             )}
 
-            {error && (
+            {error && !(preview && !preview.ok) && (
               <div className="pm-template-error" role="alert">
                 {error}
               </div>

@@ -96,6 +96,8 @@ const VersionsTab = ({
 
   const toastRef = useRef(onShowToast)
   toastRef.current = onShowToast
+  const branchMenuRef = useRef<HTMLDivElement>(null)
+  const commitMenuRef = useRef<HTMLDivElement>(null)
 
   const isGitApiAvailable =
     typeof api.projects.gitCreateBranch === 'function' &&
@@ -164,6 +166,33 @@ const VersionsTab = ({
   }, [project.id])
 
   useEffect(() => {
+    if (!branchDropdownOpen && !commitMenuOpen) return
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null
+      if (!target) return
+      if (branchDropdownOpen && !branchMenuRef.current?.contains(target)) {
+        setBranchDropdownOpen(false)
+      }
+      if (commitMenuOpen && !commitMenuRef.current?.contains(target)) {
+        setCommitMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      setBranchDropdownOpen(false)
+      setCommitMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onMouseDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [branchDropdownOpen, commitMenuOpen])
+
+  useEffect(() => {
     if (!popoverCommit) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -194,7 +223,7 @@ const VersionsTab = ({
     if (typeof api.projects.gitPush !== 'function') {
       toastRef.current(
         'err',
-        'Cần khởi động lại app: Đóng PixelMind và chạy lại "npm run dev" để nạp tính năng Push.',
+        'Tính năng Push chưa sẵn sàng: hãy mở lại dự án hoặc khởi động lại ứng dụng.',
       )
       return
     }
@@ -277,7 +306,7 @@ const VersionsTab = ({
     if (!isGitApiAvailable) {
       toastRef.current(
         'err',
-        'Cần khởi động lại ứng dụng: Vui lòng đóng PixelMind và chạy lại "npm run dev" để nạp tính năng Git mới.',
+        'Tính năng Git chưa sẵn sàng: hãy mở lại dự án hoặc khởi động lại ứng dụng.',
       )
       return
     }
@@ -301,7 +330,7 @@ const VersionsTab = ({
     if (!isGitApiAvailable) {
       toastRef.current(
         'err',
-        'Cần khởi động lại ứng dụng: Vui lòng đóng PixelMind và chạy lại "npm run dev" để nạp tính năng Git mới.',
+        'Tính năng Git chưa sẵn sàng: hãy mở lại dự án hoặc khởi động lại ứng dụng.',
       )
       return
     }
@@ -324,7 +353,7 @@ const VersionsTab = ({
     if (!isGitApiAvailable) {
       toastRef.current(
         'err',
-        'Cần khởi động lại ứng dụng: Vui lòng đóng PixelMind và chạy lại "npm run dev" để nạp tính năng Git mới.',
+        'Tính năng Git chưa sẵn sàng: hãy mở lại dự án hoặc khởi động lại ứng dụng.',
       )
       return
     }
@@ -364,7 +393,7 @@ const VersionsTab = ({
     if (!isGitApiAvailable) {
       toastRef.current(
         'err',
-        'Cần khởi động lại ứng dụng: Vui lòng đóng PixelMind và chạy lại "npm run dev" để nạp tính năng Git mới.',
+        'Tính năng Git chưa sẵn sàng: hãy mở lại dự án hoặc khởi động lại ứng dụng.',
       )
       return
     }
@@ -416,7 +445,7 @@ const VersionsTab = ({
     if (!isGitApiAvailable) {
       toastRef.current(
         'err',
-        'Cần khởi động lại ứng dụng: Vui lòng đóng PixelMind và chạy lại "npm run dev" để nạp tính năng Git mới.',
+        'Tính năng Git chưa sẵn sàng: hãy mở lại dự án hoặc khởi động lại ứng dụng.',
       )
       return
     }
@@ -449,7 +478,7 @@ const VersionsTab = ({
     if (!isGitApiAvailable) {
       toastRef.current(
         'err',
-        'Cần khởi động lại app: Đóng PixelMind và chạy lại "npm run dev" (hoặc bấm Ctrl+Shift+R) để nạp tính năng tạo nhánh.',
+        'Tính năng tạo nhánh chưa sẵn sàng: hãy mở lại dự án hoặc khởi động lại ứng dụng.',
       )
       return
     }
@@ -580,28 +609,30 @@ const VersionsTab = ({
             borderRadius: 6,
             background: 'rgba(234, 179, 8, 0.15)',
             border: '1px solid rgba(234, 179, 8, 0.3)',
-            color: 'var(--yellow, #eab308)',
+            color: 'var(--color-warning-text)',
             fontSize: 11,
             lineHeight: 1.4,
           }}
         >
           <b>⚠️ Cần khởi động lại ứng dụng:</b>
           <div style={{ marginTop: 2, color: 'var(--text)' }}>
-            Tiến trình Electron đang chạy từ phiên bản cũ chưa nạp API Git mới. Bạn hãy đóng cửa sổ
-            PixelMind và chạy lại <code>npm run dev</code> trong terminal (hoặc bấm{' '}
-            <code>Ctrl+Shift+R</code>) để kích hoạt tạo nhánh & commit.
+            Tính năng Git chưa sẵn sàng ở phiên hiện tại — hãy mở lại dự án hoặc khởi động lại ứng
+            dụng để kích hoạt tạo nhánh &amp; commit.
           </div>
         </div>
       )}
 
       {/* ── CARD NHÁNH & THAO TÁC ĐỒNG BỘ (2 hàng gọn, không chồng nút khi sidebar hẹp) ── */}
       <div className="pm-version-branch-card">
-        <div className="pm-version-branch-card__top">
+        <div ref={branchMenuRef} className="pm-version-branch-card__top">
           <GitBranch size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
           <button
             type="button"
             className="pm-git-branch-btn"
-            onClick={() => setBranchDropdownOpen((v) => !v)}
+            onClick={() => {
+              setCommitMenuOpen(false)
+              setBranchDropdownOpen((v) => !v)
+            }}
             title={`Nhánh hiện tại: ${currentBranch || '—'} — Nhấp để chuyển hoặc lọc nhánh`}
           >
             <span className="pm-git-branch-name">{currentBranch || '—'}</span>
@@ -610,7 +641,11 @@ const VersionsTab = ({
           <button
             type="button"
             className="pm-ibtn"
-            onClick={() => setNewBranchOpen(true)}
+            onClick={() => {
+              setBranchDropdownOpen(false)
+              setCommitMenuOpen(false)
+              setNewBranchOpen(true)
+            }}
             title="Tạo nhánh mới từ nhánh hiện tại"
             style={{ width: 22, height: 22, flexShrink: 0 }}
           >
@@ -717,6 +752,7 @@ const VersionsTab = ({
           subtitle={`Tách từ nhánh hiện tại: ${currentBranch || 'HEAD'}`}
           icon={<GitBranch size={16} />}
           width={380}
+          padded
           onClose={() => setNewBranchOpen(false)}
           footer={
             <>
@@ -834,11 +870,12 @@ const VersionsTab = ({
                   </span>
                 </button>
               ) : (
-                <div className="pm-git-split-btn-group">
+                <div ref={commitMenuRef} className="pm-git-split-btn-group">
                   <button
                     type="button"
                     className="btn sm primary pm-git-split-main"
                     onClick={() => {
+                      setCommitMenuOpen(false)
                       if (commitAction === 'commit_push') void handleCommit(true)
                       else void handleCommit(false)
                     }}
@@ -860,7 +897,10 @@ const VersionsTab = ({
                   <button
                     type="button"
                     className="btn sm primary pm-git-split-arrow"
-                    onClick={() => setCommitMenuOpen((v) => !v)}
+                    onClick={() => {
+                      setBranchDropdownOpen(false)
+                      setCommitMenuOpen((v) => !v)
+                    }}
                     title="Tuỳ chọn Commit & Push"
                     disabled={committing || pushing}
                   >
@@ -1056,7 +1096,7 @@ const VersionsTab = ({
         {/* THÔNG BÁO KHI WORKING TREE SẠCH */}
         {gitStatus?.clean && stagedFiles.length === 0 && allChanges.length === 0 && (
           <div className="pm-versions-clean">
-            <Check size={13} style={{ color: 'var(--green, #22c55e)' }} />
+            <Check size={13} style={{ color: 'var(--color-success-text)' }} />
             <span>Working tree sạch, không có thay đổi nào chưa commit.</span>
           </div>
         )}
@@ -1069,6 +1109,7 @@ const VersionsTab = ({
           subtitle={discardTarget.path}
           icon={<RotateCcw size={16} />}
           width={380}
+          padded
           onClose={() => setDiscardTarget(null)}
           footer={
             <>
@@ -1246,7 +1287,7 @@ const VersionsTab = ({
             <div
               className="pm-git-popover-card"
               style={{
-                top: Math.max(12, Math.min(window.innerHeight - 260, popoverCommit.y - 12)),
+                top: Math.max(8, Math.min(window.innerHeight - 320, popoverCommit.y - 12)),
                 left: Math.max(12, Math.min(window.innerWidth - 340, popoverCommit.x + 8)),
               }}
               onClick={(e) => e.stopPropagation()}
@@ -1313,6 +1354,7 @@ const VersionsTab = ({
           subtitle={`Commit ${pendingRollback.shortHash} · ${pendingRollback.subject}`}
           icon={<TriangleAlert size={16} />}
           width={460}
+          padded
           onClose={() => {
             if (!rollingBack) setPendingRollback(null)
           }}

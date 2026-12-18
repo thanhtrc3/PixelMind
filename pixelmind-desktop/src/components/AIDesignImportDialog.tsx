@@ -292,9 +292,16 @@ Không kèm markdown giải thích.`
     }
   }
 
-  /* ── 3. Chèn vào trang qua Toolbox / Propose Change có diff ── */
+  /* ── 3. Ghi trực tiếp vào tệp đích kèm lịch sử Audit ── */
   const apply = async () => {
     const targetFile = page.startsWith('/') ? page.slice(1) : page
+    const lastSegment = targetFile.split('/').pop() ?? ''
+    const hasExtension = /[^.]\.[a-z0-9]+$/i.test(lastSegment)
+    const resolvedFile = !targetFile
+      ? 'index.html'
+      : hasExtension
+        ? targetFile
+        : `${targetFile}.cshtml`
     const codeToInsert = `${snippet.html}\n\n<style>\n${snippet.css}\n</style>`
 
     try {
@@ -302,22 +309,19 @@ Không kèm markdown giải thích.`
         await api.ai.changes.apply({
           projectId,
           projectPath,
-          file:
-            targetFile.endsWith('.cshtml') || targetFile.endsWith('.tsx') || targetFile.endsWith('.html')
-              ? targetFile
-              : `${targetFile}.cshtml`,
+          file: resolvedFile,
           content: codeToInsert,
           action: 'write',
-          summary: `Chèn ${checked} khối thiết kế từ ảnh (${fileName || 'design'}) vào ${page}`,
+          summary: `Chèn ${checked} khối thiết kế từ ảnh (${fileName || 'design'}) vào ${resolvedFile}`,
           task: 'Design to Code',
           source: 'design',
         })
         onShowToast(
           'ok',
-          `✨ Đã áp dụng trực tiếp ${checked} khối vào ${page}! Có thể Hoàn tác / Khôi phục trong tab Audit.`,
+          `✨ Đã ghi trực tiếp ${checked} khối vào ${resolvedFile}! Có thể Hoàn tác / Khôi phục trong tab Audit.`,
         )
       } else {
-        onShowToast('ok', `✨ Đã chèn mã ${checked} khối vào ${page} (mô phỏng)!`)
+        onShowToast('ok', `✨ Đã chèn mã ${checked} khối vào ${resolvedFile} (mô phỏng)!`)
       }
       onClose()
     } catch (err) {
@@ -348,10 +352,10 @@ Không kèm markdown giải thích.`
 
   return (
     <Modal
-      title="Chuyển thiết kế thành mã (Chặng 7 — Design → Code)"
+      title="Chuyển thiết kế thành mã"
       subtitle={
         projectName
-          ? `Dự án ${projectName} · Ảnh → Bóc tách layout tree → Sinh code đa framework → Áp dụng trực tiếp + Audit`
+          ? `Dự án ${projectName} · Ảnh → Bóc tách layout tree → Sinh code đa framework → Ghi trực tiếp + Audit`
           : 'Ảnh → Bóc tách layout tree → Sinh code đa framework'
       }
       icon={<Sparkles size={15} />}
@@ -363,22 +367,12 @@ Không kèm markdown giải thích.`
           <span className="grow" style={{ fontSize: 11 }}>
             {fileName ? `Nguồn: ${fileName}` : 'Chưa chọn ảnh thiết kế'} · {checked}/{sections.length} khối
           </span>
-          {imageData && (
-            <button
-              className="btn sm ghost"
-              onClick={triggerOverlay}
-              title="Chồng ảnh mẫu lên trang render để so sánh trước/sau trên Canvas"
-              style={{ gap: 5, color: 'var(--accent, #6d5df5)', fontWeight: 600 }}
-            >
-              <Layers size={13} /> So sánh Overlay trên Canvas
-            </button>
-          )}
           <button className="btn" onClick={onClose}>
             Đóng
           </button>
           {phase === 'generated' ? (
             <button className="btn primary" onClick={apply}>
-              <Check size={13} /> Chèn vào {page} (Tạo diff)
+              <Check size={13} /> Áp dụng vào {page}
             </button>
           ) : (
             <button
@@ -444,9 +438,10 @@ Không kèm markdown giải thích.`
               <button
                 className="pm-ai-linkbtn"
                 onClick={triggerOverlay}
-                style={{ marginLeft: 'auto', color: 'var(--accent, #6d5df5)' }}
+                title="Chồng ảnh mẫu lên trang xem trước để đối chiếu trực tiếp trên Canvas"
+                style={{ marginLeft: 'auto', color: 'var(--accent)' }}
               >
-                <Layers size={11} /> So sánh Overlay
+                <Layers size={11} /> So sánh Overlay trên Canvas
               </button>
             )}
           </div>
@@ -493,7 +488,7 @@ Không kèm markdown giải thích.`
           </button>
 
           <p className="pm-ai-design__hint">
-            💡 Hệ thống trích xuất 3–5 khối chuẩn. Sau khi sinh mã, bấm <b>Chèn vào trang</b> để tạo diff xem trước trong tab Thay đổi trước khi ghi đĩa.
+            💡 Hệ thống trích xuất 3–5 khối chuẩn. Sau khi sinh mã, bấm <b>Áp dụng vào {page}</b> để ghi trực tiếp vào tệp; bạn luôn có thể hoàn tác hoặc khôi phục trong tab <b>Audit</b>.
           </p>
         </div>
 
@@ -515,7 +510,7 @@ Không kèm markdown giải thích.`
                 <i>→</i>
                 <span>Sinh mã đa framework</span>
                 <i>→</i>
-                <span>Duyệt diff an toàn</span>
+                <span>Ghi trực tiếp &amp; Audit</span>
               </div>
             </div>
           )}
@@ -592,7 +587,7 @@ Không kèm markdown giải thích.`
                   <div className="pm-ai-design__notice">
                     <Check size={12} />
                     <span>
-                      Mã đã sẵn sàng. Bấm <b>Chèn vào {page} (Tạo diff)</b> để đưa vào hàng đợi duyệt diff trước khi áp dụng.
+                      Mã đã sẵn sàng. Bấm <b>Áp dụng vào {page}</b> để ghi trực tiếp vào tệp (có thể hoàn tác / khôi phục trong tab <b>Audit</b>).
                     </span>
                   </div>
                 )}

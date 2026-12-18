@@ -281,6 +281,7 @@ const TemplateGalleryDialog = ({
                     value={parentDir}
                     placeholder="Chọn thư mục chứa..."
                     readOnly
+                    disabled={busy}
                     onClick={handlePickFolder}
                   />
                   <button

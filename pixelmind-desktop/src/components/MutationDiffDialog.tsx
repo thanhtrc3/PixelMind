@@ -139,6 +139,7 @@ const MutationDiffDialog = ({
       title={title}
       subtitle={subtitle}
       width={1020}
+      padded
       icon={
         <span className="pm-diff-icon">
           <FileCode2 size={16} />
@@ -168,7 +169,7 @@ const MutationDiffDialog = ({
                   padding: '1px 6px',
                   borderRadius: 4,
                   background: stats.noneAccepted ? 'rgba(239, 68, 68, 0.15)' : 'var(--panel-3)',
-                  color: stats.noneAccepted ? '#f87171' : 'var(--text-3)',
+                  color: stats.noneAccepted ? 'var(--color-error-text)' : 'var(--text-3)',
                 }}
               >
                 Đã chọn: {stats.acceptedCount}/{stats.totalHunks} đoạn
@@ -279,7 +280,7 @@ const MutationDiffDialog = ({
             <div
               style={{
                 border: '1px solid var(--line)',
-                borderRadius: 'var(--r-md, 6px)',
+                borderRadius: 'var(--radius-md, 6px)',
                 background: 'var(--panel-2)',
                 overflow: 'hidden',
               }}
@@ -350,11 +351,11 @@ const MutationDiffDialog = ({
                     >
                       {hunk.accepted ? (
                         <>
-                          <X size={11} style={{ color: '#f87171' }} /> Bỏ qua đoạn này
+                          <X size={11} style={{ color: 'var(--color-error-text)' }} /> Bỏ qua đoạn này
                         </>
                       ) : (
                         <>
-                          <Check size={11} style={{ color: '#4ade80' }} /> Chấp nhận đoạn này
+                          <Check size={11} style={{ color: 'var(--color-success-text)' }} /> Chấp nhận đoạn này
                         </>
                       )}
                     </button>

@@ -34,6 +34,13 @@ import {
   trashPageFile,
 } from '../electron/main/pages.ts'
 import {
+  addNavigation,
+  detectFlavor,
+  forceUnlinkAttrs,
+  removeNavigation,
+  resolveAspNavTarget,
+} from '../electron/main/navSync.ts'
+import {
   compileGlobList,
   compileSearchQuery,
   firstMatchInLine,
@@ -413,5 +420,130 @@ describe('01b. Khởi tạo trang mới đa framework & kiểm tra danh mục Te
         assert.equal(/^[/\\]|^[a-zA-Z]:/.test(file.path), false, `template ${tpl.id} không được dùng đường dẫn tuyệt đối`)
       }
     }
+  })
+})
+
+describe('01c. Đồng bộ liên kết điều hướng ASP.NET MVC / Razor Pages / Blazor (navSync)', () => {
+  it('ASP.NET Core MVC nối route 1 phân đoạn (/Tets, /Product) sang đúng Controller/Index thay vì Home/<Name>', async () => {
+    await withTempDir('pm-navsync-mvc-', async (dir) => {
+      await fs.mkdir(join(dir, 'Controllers'), { recursive: true })
+      await fs.mkdir(join(dir, 'Views', 'Home'), { recursive: true })
+      await fs.mkdir(join(dir, 'Views', 'Tets'), { recursive: true })
+      await fs.mkdir(join(dir, 'Views', 'Product'), { recursive: true })
+      await fs.mkdir(join(dir, 'Areas', 'Admin', 'Views', 'Users'), { recursive: true })
+      await fs.writeFile(join(dir, 'Controllers', 'HomeController.cs'), 'public class HomeController { public IActionResult Index() => View(); public IActionResult Privacy() => View(); }\n', 'utf8')
+      await fs.writeFile(join(dir, 'Controllers', 'TetsController.cs'), 'public class TetsController { [HttpGet("/tets")] public IActionResult Index() => View(); }\n', 'utf8')
+      await fs.writeFile(join(dir, 'Controllers', 'ProductController.cs'), 'public class ProductController { public IActionResult Index() => View(); }\n', 'utf8')
+      await fs.writeFile(join(dir, 'Views', 'Home', 'Index.cshtml'), '<h1>Home</h1>', 'utf8')
+      await fs.writeFile(join(dir, 'Views', 'Home', 'Privacy.cshtml'), '<h1>Privacy</h1>', 'utf8')
+      await fs.writeFile(join(dir, 'Views', 'Tets', 'Index.cshtml'), '<h1>Tets</h1>', 'utf8')
+      await fs.writeFile(join(dir, 'Views', 'Product', 'Index.cshtml'), '<h1>Product</h1>', 'utf8')
+      await fs.writeFile(join(dir, 'Views', 'Product', 'Create.cshtml'), '<h1>Create</h1>', 'utf8')
+      await fs.writeFile(join(dir, 'Areas', 'Admin', 'Views', 'Users', 'Index.cshtml'), '<h1>Users</h1>', 'utf8')
+
+      // 1. Trường hợp của người dùng: nút Test đang bị nối sai sang Home/Tets -> nối lại /Tets phải ra Tets/Index
+      const tetsTarget = await resolveAspNavTarget(dir, '/Tets')
+      assert.deepEqual(tetsTarget, { kind: 'mvc', area: '', controller: 'Tets', action: 'Index' })
+      const fixedAttrs = addNavigation(
+        ' style="left: 5px; top: 1px; position: relative;" asp-area="" asp-controller="Home" asp-action="Tets"',
+        'a',
+        '/Tets',
+        detectFlavor('Views/Shared/_Layout.cshtml'),
+        tetsTarget,
+      )
+      assert.match(fixedAttrs, /asp-controller="Tets"/)
+      assert.match(fixedAttrs, /asp-action="Index"/)
+      assert.doesNotMatch(fixedAttrs, /asp-controller="Home"/)
+
+      // 2. /product (chữ thường) khớp PascalCase ProductController -> Product/Index
+      assert.deepEqual(await resolveAspNavTarget(dir, '/product'), {
+        kind: 'mvc',
+        area: '',
+        controller: 'Product',
+        action: 'Index',
+      })
+
+      // 3. /Product/Create và /Product/Edit/42
+      assert.deepEqual(await resolveAspNavTarget(dir, '/Product/Create'), {
+        kind: 'mvc',
+        area: '',
+        controller: 'Product',
+        action: 'Create',
+        id: undefined,
+      })
+      assert.deepEqual(await resolveAspNavTarget(dir, '/Product/Edit/42'), {
+        kind: 'mvc',
+        area: '',
+        controller: 'Product',
+        action: 'Edit',
+        id: '42',
+      })
+
+      // 4. Action nằm trong HomeController (/Privacy) vẫn giữ Home/Privacy
+      assert.deepEqual(await resolveAspNavTarget(dir, '/Privacy'), {
+        kind: 'mvc',
+        area: '',
+        controller: 'Home',
+        action: 'Privacy',
+      })
+
+      // 5. Area route (/Admin/Users)
+      assert.deepEqual(await resolveAspNavTarget(dir, '/Admin/Users'), {
+        kind: 'mvc',
+        area: 'Admin',
+        controller: 'Users',
+        action: 'Index',
+        id: undefined,
+      })
+
+      // 6. Ngắt liên kết gỡ sạch cả dạng đúng (Tets/Index) lẫn dạng cũ bị lỗi (Home/Tets)
+      const unlinkedNew = removeNavigation(fixedAttrs, '/Tets', 'a', tetsTarget)
+      assert.doesNotMatch(unlinkedNew, /asp-controller|asp-action|asp-area/)
+      assert.match(unlinkedNew, /href="#"/)
+
+      const unlinkedLegacy = removeNavigation(
+        ' asp-area="" asp-controller="Home" asp-action="Tets"',
+        '/Tets',
+        'a',
+        tetsTarget,
+      )
+      assert.doesNotMatch(unlinkedLegacy, /asp-controller|asp-action|asp-area/)
+      assert.match(unlinkedLegacy, /href="#"/)
+
+      // 7. Thẻ <button> trong .cshtml dùng onclick thay vì asp-controller vô tác dụng, và khi gỡ không thêm href="#"
+      const btnAttrs = addNavigation(' class="btn"', 'button', '/Tets', 'cshtml', tetsTarget)
+      assert.doesNotMatch(btnAttrs, /asp-controller|asp-action/)
+      assert.match(btnAttrs, /onclick="window\.location\.href='\/Tets'"/)
+      const btnUnlinked = removeNavigation(btnAttrs, '/Tets', 'button', tetsTarget)
+      assert.doesNotMatch(btnUnlinked, /href=|onclick=/)
+      assert.doesNotMatch(forceUnlinkAttrs(' class="btn" asp-controller="Tets" asp-action="Index"', 'button'), /href=/)
+    })
+  })
+
+  it('Razor Pages dùng asp-page, Blazor (.razor) dùng href, và route có query/hash giữ nguyên href', async () => {
+    await withTempDir('pm-navsync-rp-', async (dir) => {
+      await fs.mkdir(join(dir, 'Pages', 'Pricing'), { recursive: true })
+      await fs.writeFile(join(dir, 'Pages', 'About.cshtml'), '@page\n<h1>About</h1>', 'utf8')
+      await fs.writeFile(join(dir, 'Pages', 'Pricing', 'Index.cshtml'), '@page\n<h1>Pricing</h1>', 'utf8')
+
+      const aboutTarget = await resolveAspNavTarget(dir, '/about')
+      assert.deepEqual(aboutTarget, { kind: 'razor-page', page: '/About' })
+      const aboutAttrs = addNavigation(' class="nav-link"', 'a', '/about', 'cshtml', aboutTarget)
+      assert.match(aboutAttrs, /asp-page="\/About"/)
+      assert.doesNotMatch(aboutAttrs, /asp-controller/)
+
+      const pricingTarget = await resolveAspNavTarget(dir, '/pricing')
+      assert.deepEqual(pricingTarget, { kind: 'razor-page', page: '/Pricing' })
+
+      const queryTarget = await resolveAspNavTarget(dir, '/Product/Edit?id=5#top')
+      assert.deepEqual(queryTarget, { kind: 'href', href: '/Product/Edit?id=5#top' })
+      const queryAttrs = addNavigation(' class="btn"', 'a', '/Product/Edit?id=5#top', 'cshtml', queryTarget)
+      assert.match(queryAttrs, /href="\/Product\/Edit\?id=5#top"/)
+
+      // Blazor (.razor) dùng href, không sinh asp-controller
+      const blazorAttrs = addNavigation(' class="nav-link"', 'NavLink', '/Tets', detectFlavor('Components/Nav.razor'))
+      assert.match(blazorAttrs, /href="\/Tets"/)
+      assert.doesNotMatch(blazorAttrs, /asp-controller/)
+    })
   })
 })

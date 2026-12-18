@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
 import {
   Columns2,
+  Copy,
   FileCode2,
   FileText,
   FolderOpen,
@@ -20,6 +22,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react'
+import type { AiChange } from '@shared/ai'
 import type {
   CodeLineRange,
   FileContent,
@@ -37,6 +40,12 @@ import { parseRunError } from '../lib/errorParser'
 import type { FileSearchRange } from '../../shared/api'
 import { toWorkspaceCanvasSettings } from '../lib/canvasSettings'
 import type { CanvasElementLocateHint } from '../lib/canvasQol'
+import {
+  disambiguateTabLabels,
+  extractChangedRangesFromDiff,
+  toRelativeProjectPath,
+  type AskAiCodePayload,
+} from '../lib/workspaceQol'
 import { editorBuffer } from '../lib/editorBuffer'
 import {
   LAYOUT_KEYS,
@@ -108,6 +117,9 @@ interface WorkspaceViewProps {
   onActiveTab: (tab: 'file' | 'preview') => void
   tabs: string[]
   onCloseTab: (path: string) => void
+  onCloseOtherTabs?: (keepPath: string) => void
+  onCloseTabsToRight?: (anchorPath: string) => void
+  onCloseAllTabs?: () => void
   onSelectTab: (path: string) => void
   isSidebarOpen?: boolean
   onToggleSidebar?: () => void
@@ -190,6 +202,9 @@ const WorkspaceView = ({
   onActiveTab,
   tabs,
   onCloseTab,
+  onCloseOtherTabs,
+  onCloseTabsToRight,
+  onCloseAllTabs,
   onSelectTab,
   isSidebarOpen = true,
   onToggleSidebar,
@@ -257,20 +272,105 @@ const WorkspaceView = ({
     seq: number
     hint: CanvasElementLocateHint
   } | null>(null)
+  // Hàng đợi đoạn code gửi từ FileViewer (Monaco) → Trợ lý AI
+  const askAiSeqRef = useRef(0)
+  const [pendingCodeContext, setPendingCodeContext] = useState<(AskAiCodePayload & { seq: number }) | null>(null)
+  // Menu chuột phải trên thanh tab mã nguồn
+  const [tabMenu, setTabMenu] = useState<{ path: string; x: number; y: number } | null>(null)
+  const tabLabels = useMemo(() => disambiguateTabLabels(tabs, project?.path), [tabs, project?.path])
+
   useEffect(() => {
     setPendingLocateInCanvas(null)
+    setPendingCodeContext(null)
+    setTabMenu(null)
   }, [project?.id])
+
+  useEffect(() => {
+    if (!tabMenu) return
+    const close = () => setTabMenu(null)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setTabMenu(null)
+      }
+    }
+    window.addEventListener('mousedown', close)
+    window.addEventListener('blur', close)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('mousedown', close)
+      window.removeEventListener('blur', close)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [tabMenu])
+
+  const handleAskAiFromEditor = useCallback(
+    (payload: AskAiCodePayload) => {
+      askAiSeqRef.current += 1
+      setAiInitialTab('chat')
+      setPendingCodeContext({ ...payload, seq: askAiSeqRef.current })
+      if (!aiPanelOpen) {
+        onToggleAIPanel?.()
+      }
+    },
+    [aiPanelOpen, onToggleAIPanel],
+  )
+
+  const handleOpenAiChangedFile = useCallback(
+    (chg: AiChange) => {
+      if (!project) return
+      if (chg.existedAfter === false && chg.status === 'applied') {
+        onShowToast?.('info', 'Tệp này đã bị xoá — bạn có thể bấm Hoàn tác để khôi phục trước khi mở.')
+        return
+      }
+      const normRoot = project.path.replace(/\\/g, '/').replace(/\/+$/, '')
+      const rawFull = chg.fullPath
+        ? chg.fullPath
+        : /^[a-zA-Z]:[\\/]|^\//.test(chg.file)
+          ? chg.file
+          : `${normRoot}/${chg.file.replace(/^[/\\]+/, '')}`
+      const ranges = extractChangedRangesFromDiff(chg.diff)
+      const firstLine = ranges[0]?.startLine ?? 1
+      const ext = (chg.file.split('.').pop() || '').toLowerCase()
+      const kind: RelatedSourceFile['kind'] =
+        ext === 'css' || ext === 'scss' || ext === 'less'
+          ? 'css'
+          : ext === 'js' || ext === 'ts' || ext === 'mjs' || ext === 'cjs'
+            ? 'js'
+            : ext === 'html' || ext === 'htm' || ext === 'cshtml' || ext === 'razor' || ext === 'jsx' || ext === 'tsx'
+              ? 'html'
+              : 'other'
+      if (onOpenRelatedSources) {
+        onOpenRelatedSources([
+          {
+            filePath: chg.file,
+            fullPath: rawFull,
+            lineNumber: firstLine,
+            ranges: ranges.length > 0 ? ranges : [{ startLine: firstLine, endLine: firstLine }],
+            kind,
+            badge: (ext || 'file').toUpperCase(),
+          },
+        ])
+      } else {
+        const name = chg.file.split(/[\\/]/).pop() || chg.file
+        onSelectFile({ path: rawFull, name, ext, type: 'file', size: 0 }, firstLine)
+      }
+    },
+    [project, onOpenRelatedSources, onSelectFile, onShowToast],
+  )
 
   // Kích thước panel đã lưu theo từng dự án (đọc một lần khi mở; đổi dự án sẽ nạp lại).
   const [initialPanelSizes] = useState<PanelSizeMap>(() => readPanelSizes(project?.id))
   /* Giữ cố định defaultSize của LogPanel: trong react-resizable-panels v4, đổi prop
      defaultSize giữa lúc kéo sẽ huỷ đăng ký Panel và cắt ngang thao tác kéo ngay lập tức. */
   const [initialLogDefaultSize] = useState<string>(() =>
-    isLogCollapsed
-      ? '36px'
-      : initialPanelSizes.bottomPanel
-        ? `${initialPanelSizes.bottomPanel}px`
-        : '24%',
+    !isBottomPanelOpen
+      ? '0px'
+      : isLogCollapsed
+        ? '36px'
+        : initialPanelSizes.bottomPanel
+          ? `${initialPanelSizes.bottomPanel}px`
+          : '24%',
   )
   const panelSizesRef = useRef<PanelSizeMap>(initialPanelSizes)
   /* Kích thước "thoải mái" gần nhất trước khi kéo panel qua ngưỡng thu gọn: dùng để
@@ -365,21 +465,49 @@ const WorkspaceView = ({
     }
   }, [isResizingRightDock, rememberPanelSize])
 
-  // Bảng nhật ký bị tháo ra khi đóng/mở lại hoặc đổi dự án → khôi phục chiều cao (không chạy khi người dùng đang kéo).
-  const wasBottomPanelOpenRef = useRef(isBottomPanelOpen)
+  // Giữ LogPanel luôn mounted (thu gọn về 0px thay vì unmount) để bật/tắt Ctrl+J hoặc Focus Canvas không giết tiến trình terminal PTY.
+  const bottomVisible = isBottomPanelOpen && !focusCanvas
+  const bottomVisibleRef = useRef(bottomVisible)
+  bottomVisibleRef.current = bottomVisible
+  const bottomCollapseHandledRef = useRef(false)
+
   useEffect(() => {
-    const wasOpen = wasBottomPanelOpenRef.current
-    wasBottomPanelOpenRef.current = isBottomPanelOpen
-    if (!isBottomPanelOpen || wasOpen) return
-    const target = isLogCollapsedRef.current
-      ? '36px'
-      : panelSizesRef.current.bottomPanel
-        ? `${panelSizesRef.current.bottomPanel}px`
-        : null
-    if (!target) return
-    const id = window.setTimeout(() => logPanelRef.current?.resize(target), 0)
+    const id = window.setTimeout(() => {
+      const panel = logPanelRef.current
+      if (!panel) return
+      if (!bottomVisible) {
+        panel.collapse()
+        return
+      }
+      bottomCollapseHandledRef.current = false
+      panel.expand()
+      const target = isLogCollapsedRef.current
+        ? '36px'
+        : panelSizesRef.current.bottomPanel
+          ? `${panelSizesRef.current.bottomPanel}px`
+          : '24%'
+      panel.resize(target)
+    }, 0)
     return () => window.clearTimeout(id)
-  }, [isBottomPanelOpen, logPanelRef])
+  }, [bottomVisible, logPanelRef])
+
+  useEffect(() => {
+    const handleExpandLog = () => {
+      const target = panelSizesRef.current.bottomPanel
+        ? `${panelSizesRef.current.bottomPanel}px`
+        : '24%'
+      setIsLogCollapsed(false)
+      logPanelRef.current?.expand()
+      logPanelRef.current?.resize(target)
+    }
+    const handleToggleFocusCanvas = () => setFocusCanvas((v) => !v)
+    window.addEventListener('pm:expand-log', handleExpandLog)
+    window.addEventListener('pm:toggle-focus-canvas', handleToggleFocusCanvas)
+    return () => {
+      window.removeEventListener('pm:expand-log', handleExpandLog)
+      window.removeEventListener('pm:toggle-focus-canvas', handleToggleFocusCanvas)
+    }
+  }, [logPanelRef])
 
   // Dọn timer lưu kích thước khi đóng Workspace.
   useEffect(() => {
@@ -434,6 +562,19 @@ const WorkspaceView = ({
     setIsSplitCompare(false)
   }
 
+  // Đồng bộ ảnh Overlay khi AIDesignImportDialog cập nhật localStorage
+  useEffect(() => {
+    const onOverlayUpdated = () => {
+      try {
+        const next = window.localStorage.getItem('pm.canvasOverlay')
+        setOverlayImage(next)
+        if (next) setOverlayVisible(true)
+      } catch {}
+    }
+    window.addEventListener('pm:overlay-updated', onOverlayUpdated)
+    return () => window.removeEventListener('pm:overlay-updated', onOverlayUpdated)
+  }, [])
+
   // Đổi dự án thì bỏ ảnh mẫu cũ để tránh hiển thị nhầm ảnh của dự án trước.
   useEffect(() => {
     setReferenceAsset(null)
@@ -471,40 +612,10 @@ const WorkspaceView = ({
         return
       }
 
-      // Ctrl + B: Bật / Tắt Sidebar Trái
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b' && !e.altKey && !e.shiftKey) {
-        e.preventDefault()
-        onToggleSidebar?.()
-        return
-      }
-
-      // Ctrl + J: Bật / Tắt Bottom Panel (Nhật ký / Terminal)
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
-        e.preventDefault()
-        onToggleBottomPanel?.()
-        return
-      }
-
-      // Ctrl + Alt + B hoặc Ctrl + Shift + R: Bật / Tắt Right Panel
-      if ((e.ctrlKey || e.metaKey) && ((e.altKey && e.key.toLowerCase() === 'b') || (e.shiftKey && e.key.toLowerCase() === 'r'))) {
+      // Ctrl + Alt + B: Bật / Tắt Right Panel (không đụng Ctrl+Shift+R tải lại ứng dụng)
+      if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'b') {
         e.preventDefault()
         onToggleRightPanel?.()
-        return
-      }
-
-      // Ctrl + Shift + E: Tab Files
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
-        e.preventDefault()
-        onSidebarTabChange?.('files')
-        if (!isSidebarOpen) onToggleSidebar?.()
-        return
-      }
-
-      // Ctrl + Shift + L: Tab Layers
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
-        e.preventDefault()
-        onSidebarTabChange?.('layers')
-        if (!isSidebarOpen) onToggleSidebar?.()
         return
       }
 
@@ -517,14 +628,16 @@ const WorkspaceView = ({
       }
 
       // Ctrl + S: Lưu tất cả thay đổi RAM buffer vào tệp vật lý
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault()
-        editorBuffer.saveAllDirtyFiles()
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+        if (editorBuffer.isDirty()) {
+          e.preventDefault()
+          void editorBuffer.saveAllDirtyFiles()
+        }
         return
       }
 
-      // Ctrl + Z: Hoàn tác
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      // Ctrl + Z: Hoàn tác (chỉ khi không đang gõ trong input/Monaco)
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey && !e.altKey) {
         if (!isInput && editorBuffer.canUndo()) {
           e.preventDefault()
           editorBuffer.undo()
@@ -534,8 +647,8 @@ const WorkspaceView = ({
 
       // Ctrl + Y hoặc Ctrl + Shift + Z: Làm lại
       if (
-        ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') ||
-        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'z')
+        ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y' && !e.shiftKey && !e.altKey) ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z')
       ) {
         if (!isInput && editorBuffer.canRedo()) {
           e.preventDefault()
@@ -547,7 +660,7 @@ const WorkspaceView = ({
 
     window.addEventListener('keydown', handleGlobalShortcuts)
     return () => window.removeEventListener('keydown', handleGlobalShortcuts)
-  }, [active, isSidebarOpen, onToggleSidebar, onToggleBottomPanel, onToggleRightPanel, onSidebarTabChange, onToggleAIPanel])
+  }, [active, isSidebarOpen, onToggleSidebar, onToggleRightPanel, onSidebarTabChange, onToggleAIPanel])
 
   // Lắng nghe phím Escape để thoát chế độ Focus Canvas
   useEffect(() => {
@@ -749,16 +862,33 @@ const WorkspaceView = ({
                 {run?.url && <span className="pm-dot live" style={{ marginLeft: 2 }} />}
               </button>
               {tabs.map((path) => {
-                const name = path.split(/[\\/]/).pop()
+                const info = tabLabels[path] ?? { name: path.split(/[\\/]/).pop() || path, dirHint: '' }
                 return (
                   <button
                     key={path}
                     className={`pm-tab ${activeTab === 'file' && selectedPath === path ? 'on' : ''}`}
+                    data-tab-path={path}
                     onClick={() => onSelectTab(path)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) e.preventDefault()
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        onCloseTab(path)
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setTabMenu({ path, x: e.clientX, y: e.clientY })
+                    }}
                     title={path}
                   >
                     <FileCode2 size={11} />
-                    <span>{name}{editorBuffer.isDirty(path) ? '*' : ''}</span>
+                    <span>{info.name}{editorBuffer.isDirty(path) ? '*' : ''}</span>
+                    {info.dirHint && <span className="pm-tab__dir">{info.dirHint}</span>}
                     <span
                       className="pm-tab__x"
                       role="button"
@@ -767,7 +897,7 @@ const WorkspaceView = ({
                         e.stopPropagation()
                         onCloseTab(path)
                       }}
-                      title="Đóng tab"
+                      title="Đóng tab (Ctrl+W)"
                     >
                       <X size={10} />
                     </span>
@@ -778,7 +908,7 @@ const WorkspaceView = ({
 
               {/* Nhóm tiện ích: So sánh thiết kế (Overlay, Ảnh mẫu, Split Slider) & Toàn màn hình */}
               {activeTab === 'preview' && (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, margin: '0 6px' }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, margin: '0 6px', flexShrink: 0 }}>
                   <input
                     type="file"
                     ref={overlayFileInputRef}
@@ -815,7 +945,8 @@ const WorkspaceView = ({
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: 3,
-                          background: 'rgba(255,255,255,0.06)',
+                          background: 'var(--panel-2)',
+                          border: '1px solid var(--line)',
                           borderRadius: 4,
                           padding: '2px 4px',
                         }}
@@ -910,7 +1041,8 @@ const WorkspaceView = ({
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: 2,
-                          background: 'rgba(255,255,255,0.06)',
+                          background: 'var(--panel-2)',
+                          border: '1px solid var(--line)',
                           borderRadius: 4,
                           padding: '2px 4px',
                         }}
@@ -990,6 +1122,8 @@ const WorkspaceView = ({
                       padding: '0 8px',
                       width: 'auto',
                       display: 'inline-flex',
+                      whiteSpace: 'nowrap',
+                      flexShrink: 0,
                     }}
                   >
                     {focusCanvas ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
@@ -1005,6 +1139,7 @@ const WorkspaceView = ({
                 <div style={{ width: '100%', height: '100%', position: 'relative' }}>
                   {activeTab === 'preview' ? (
                     <CanvasArea
+                      active={active}
                       url={canvasUrl}
                       running={run?.status === 'running' || run?.status === 'starting'}
                       canvasSettings={toWorkspaceCanvasSettings(settings)}
@@ -1044,6 +1179,7 @@ const WorkspaceView = ({
                       overlayVisible={overlayVisible}
                       overlayOpacity={overlayOpacity}
                       isSplitCompare={isSplitCompare}
+                      onToggleSplitCompare={setIsSplitCompare}
                       splitPosition={splitPosition}
                       onSplitPositionChange={setSplitPosition}
                       hoverOutline={settings.hoverOutline !== false}
@@ -1071,11 +1207,11 @@ const WorkspaceView = ({
                         setPendingLocateInCanvas({ seq: locateSeqRef.current, hint })
                         onActiveTab('preview')
                       }}
+                      onAskAI={handleAskAiFromEditor}
                       fontSize={settings.editorFontSize || 13}
-                      onRevealInTree={(path) => {
-                        const fileName = path.split(/[\\/]/).pop() || ''
-                        const fileExt = fileName.split('.').pop() || ''
-                        onSelectFile({ path, name: fileName, ext: fileExt, type: 'file', size: 0 })
+                      onRevealInTree={() => {
+                        onSidebarTabChange?.('files')
+                        if (!isSidebarOpen) onToggleSidebar?.()
                       }}
                     />
                   )}
@@ -1083,26 +1219,47 @@ const WorkspaceView = ({
               </Panel>
 
               {/* Dải phân cách kéo co giãn dọc */}
-              {isBottomPanelOpen && <Separator className="pm-resize-horizontal" />}
+              <Separator
+                className="pm-resize-horizontal"
+                style={bottomVisible ? undefined : { display: 'none' }}
+              />
 
-              {/* Panel Nhật ký chạy ở dưới cùng */}
-              {isBottomPanelOpen && (
-                <Panel
-                  panelRef={logPanelRef}
-                  defaultSize={initialLogDefaultSize}
-                  minSize="36px"
-                  maxSize="75%"
-                  onResize={(size) => {
-                    const px = size.inPixels
-                    const collapsed = px <= 44
-                    setIsLogCollapsed((prev) => (prev === collapsed ? prev : collapsed))
-                    // Bỏ qua lúc thu gọn để không ghi đè chiều cao đang dùng.
-                    if (!collapsed) rememberPanelSize('bottomPanel', px)
+              {/* Panel Nhật ký chạy ở dưới cùng (luôn giữ mounted để bảo toàn tiến trình Terminal PTY) */}
+              <Panel
+                panelRef={logPanelRef}
+                defaultSize={initialLogDefaultSize}
+                minSize="36px"
+                maxSize="75%"
+                collapsible
+                collapsedSize="0px"
+                onResize={(size) => {
+                  if (!bottomVisibleRef.current) return
+                  const px = size.inPixels
+                  if (px <= 4) {
+                    if (!bottomCollapseHandledRef.current) {
+                      bottomCollapseHandledRef.current = true
+                      onToggleBottomPanel?.()
+                    }
+                    return
+                  }
+                  bottomCollapseHandledRef.current = false
+                  const collapsed = px <= 44
+                  setIsLogCollapsed((prev) => (prev === collapsed ? prev : collapsed))
+                  // Bỏ qua lúc thu gọn để không ghi đè chiều cao đang dùng.
+                  if (!collapsed) rememberPanelSize('bottomPanel', px)
+                }}
+              >
+                <div
+                  style={{
+                    height: '100%',
+                    display: bottomVisible ? 'flex' : 'none',
+                    flexDirection: 'column',
                   }}
                 >
                   <LogPanel
                     logs={logs}
                     run={run}
+                    parsedError={parsedError}
                     projectId={project?.id}
                     projectPath={project?.path}
                     installing={installing}
@@ -1115,12 +1272,15 @@ const WorkspaceView = ({
                       if (match) {
                         onSelectTab(match)
                       } else if (project) {
-                        const full = `${project.path}/${target}`.replace(/\\/g, '/')
-                        onSelectTab(full)
+                        const isAbs = /^[a-zA-Z]:[\\/]|^\//.test(target)
+                        const full = (isAbs ? target : `${project.path}/${target}`).replace(/\\/g, '/')
+                        const name = full.split('/').pop() || full
+                        const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
+                        onSelectFile({ path: full, name, ext, type: 'file', size: 0 })
                       }
                     }}
                     onClear={onClearLogs}
-                    isCollapsed={isLogCollapsed}
+                    isCollapsed={isLogCollapsed || !bottomVisible}
                     fontSize={settings.editorFontSize || 13}
                     onAskAI={() => {
                       setAiInitialTab('chat')
@@ -1134,6 +1294,7 @@ const WorkspaceView = ({
                           const target = panelSizesRef.current.bottomPanel
                             ? `${panelSizesRef.current.bottomPanel}px`
                             : '24%'
+                          logPanelRef.current.expand()
                           logPanelRef.current.resize(target)
                           setIsLogCollapsed(false)
                         } else {
@@ -1143,8 +1304,8 @@ const WorkspaceView = ({
                       }
                     }}
                   />
-                </Panel>
-              )}
+                </div>
+              </Panel>
             </Group>
           </div>
         </Panel>
@@ -1246,6 +1407,9 @@ const WorkspaceView = ({
             onFixVerified={() => setFixVerified(true)}
             onRestart={onRestart}
             onShowToast={onShowToast ?? (() => {})}
+            pendingCodeContext={pendingCodeContext}
+            onConsumePendingCodeContext={() => setPendingCodeContext(null)}
+            onOpenChangedFile={handleOpenAiChangedFile}
           />
         </div>
       </div>
@@ -1302,6 +1466,124 @@ const WorkspaceView = ({
           </div>
         )
       })()}
+
+      {/* ── Menu chuột phải trên tab mã nguồn (IDE tab actions) ── */}
+      {active &&
+        tabMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const idx = tabs.indexOf(tabMenu.path)
+            const hasOthers = tabs.length > 1
+            const hasRight = idx >= 0 && idx < tabs.length - 1
+            const relPath = toRelativeProjectPath(tabMenu.path, project.path) || tabMenu.path
+            const left = Math.max(8, Math.min(window.innerWidth - 230, tabMenu.x))
+            const top = Math.max(8, Math.min(window.innerHeight - 250, tabMenu.y))
+            return (
+              <div
+                className="pm-tab-menu"
+                role="menu"
+                data-testid="tab-context-menu"
+                style={{ left, top }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="pm-tab-menu__item"
+                  onClick={() => {
+                    const target = tabMenu.path
+                    setTabMenu(null)
+                    onCloseTab(target)
+                  }}
+                >
+                  <span>Đóng tab</span>
+                  <kbd>Ctrl+W</kbd>
+                </button>
+                <button
+                  type="button"
+                  className="pm-tab-menu__item"
+                  disabled={!hasOthers || !onCloseOtherTabs}
+                  onClick={() => {
+                    const target = tabMenu.path
+                    setTabMenu(null)
+                    onCloseOtherTabs?.(target)
+                  }}
+                >
+                  <span>Đóng các tab khác</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-tab-menu__item"
+                  disabled={!hasRight || !onCloseTabsToRight}
+                  onClick={() => {
+                    const target = tabMenu.path
+                    setTabMenu(null)
+                    onCloseTabsToRight?.(target)
+                  }}
+                >
+                  <span>Đóng các tab bên phải</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-tab-menu__item"
+                  disabled={!onCloseAllTabs}
+                  onClick={() => {
+                    setTabMenu(null)
+                    onCloseAllTabs?.()
+                  }}
+                >
+                  <span>Đóng tất cả tab</span>
+                </button>
+                <div className="pm-tab-menu__sep" />
+                <button
+                  type="button"
+                  className="pm-tab-menu__item"
+                  onClick={() => {
+                    setTabMenu(null)
+                    void navigator.clipboard
+                      ?.writeText(relPath)
+                      .then(() => onShowToast?.('ok', `Đã sao chép đường dẫn: ${relPath}`))
+                      .catch(() => onShowToast?.('err', 'Không thể sao chép đường dẫn.'))
+                  }}
+                >
+                  <Copy size={11} />
+                  <span>Sao chép đường dẫn tương đối</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-tab-menu__item"
+                  onClick={() => {
+                    const full = tabMenu.path
+                    setTabMenu(null)
+                    void navigator.clipboard
+                      ?.writeText(full)
+                      .then(() => onShowToast?.('ok', `Đã sao chép đường dẫn đầy đủ: ${full}`))
+                      .catch(() => onShowToast?.('err', 'Không thể sao chép đường dẫn.'))
+                  }}
+                >
+                  <Copy size={11} />
+                  <span>Sao chép đường dẫn đầy đủ</span>
+                </button>
+                <button
+                  type="button"
+                  className="pm-tab-menu__item"
+                  onClick={() => {
+                    const target = tabMenu.path
+                    setTabMenu(null)
+                    onSelectTab(target)
+                    onSidebarTabChange?.('files')
+                    if (!isSidebarOpen) onToggleSidebar?.()
+                  }}
+                >
+                  <FolderTree size={11} />
+                  <span>Hiện trong cây tệp</span>
+                </button>
+              </div>
+            )
+          })(),
+          document.body,
+        )}
     </div>
   )
 }

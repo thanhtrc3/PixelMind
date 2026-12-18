@@ -71,7 +71,7 @@ const PublishRemoteDialog = ({
         </>
       }
     >
-      <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, width: '100%' }}>
+      <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, width: '100%', overflowY: 'auto', maxHeight: '100%', minHeight: 0 }}>
         <div
           style={{
             padding: '10px 12px',

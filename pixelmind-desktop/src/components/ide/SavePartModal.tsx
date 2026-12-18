@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import Modal from '../Modal'
 import { api } from '../../lib/bridge'
+import { buildPartPreviewDocument } from '../../lib/partPreview'
 import type { CustomPartSource, CustomToolboxPart } from '@shared/toolbox'
 import { parsePartVariantJson, stripPartExternalLinks } from '@shared/toolbox'
 
@@ -130,7 +131,6 @@ export const SavePartModal = ({
   initialCss = '',
   initialJs = '',
   initialPreview = '',
-  stylesheetLinks = [],
   language = 'html',
   source,
   projectPath,
@@ -182,6 +182,24 @@ export const SavePartModal = ({
     const allReasons = [...htmlRes.reasons, ...jsReasons]
     return { suspicious: allReasons.length > 0, reasons: allReasons }
   }, [html, js])
+
+  // Cấu hình nền xem trước
+  const bgStyles = {
+    dark: { bg: '#18181b', color: '#f4f4f5' },
+    light: { bg: '#ffffff', color: '#09090b' },
+    grid: {
+      bg: 'radial-gradient(circle, rgba(255,255,255,0.12) 1px, transparent 1px) #0f172a',
+      color: '#f8fafc',
+    },
+  }
+  const currentBg = bgStyles[bgMode]
+
+  // Dựng tài liệu xem trước an toàn (loại bỏ script/iframe/@import + kèm CSP, chạy trong sandbox="")
+  const previewSrcDoc = useMemo(() => {
+    if (!open) return ''
+    const bgOverrideCss = `html, body { background: ${currentBg.bg}; background-size: 16px 16px; color: ${currentBg.color}; overflow: auto; }`
+    return buildPartPreviewDocument(html, `${bgOverrideCss}\n${css}`).srcDoc
+  }, [open, html, css, currentBg.bg, currentBg.color])
 
   if (!open) return null
 
@@ -271,79 +289,6 @@ export const SavePartModal = ({
     }
   }
 
-  // Cấu hình nền xem trước
-  const bgStyles = {
-    dark: { bg: '#18181b', color: '#f4f4f5' },
-    light: { bg: '#ffffff', color: '#09090b' },
-    grid: {
-      bg: '#0f172a radial-gradient(circle, rgba(255,255,255,0.12) 1px, transparent 1px)',
-      color: '#f8fafc',
-    },
-  }
-  const currentBg = bgStyles[bgMode]
-
-  // Khung render preview an toàn với đầy đủ CSS
-  const injectedStyleLinks = (stylesheetLinks || [])
-    .filter(Boolean)
-    .map((href) => `<link rel="stylesheet" href="${href}">`)
-    .join('\n')
-
-  const previewSrcDoc = `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <!-- Bootstrap 5 CSS CDN dự phòng cho các class phổ biến -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
-  ${injectedStyleLinks}
-  <style>
-    *, *::before, *::after { box-sizing: border-box; }
-    body {
-      background: ${currentBg.bg};
-      background-size: 16px 16px;
-      color: ${currentBg.color};
-      padding: 20px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 100vh;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      line-height: 1.5;
-    }
-
-    /* Chuẩn hoá thẻ danh sách & liên kết */
-    ul, ol { list-style: none; padding-left: 0; margin-bottom: 0; }
-    li { list-style: none; }
-    a { text-decoration: none; }
-
-    /* Chuẩn hoá thanh điều hướng & menu nếu không có stylesheet ngoài */
-    ul.navbar-nav, ol.navbar-nav, .nav {
-      list-style: none !important;
-      padding-left: 0 !important;
-      margin-bottom: 0 !important;
-      display: flex;
-      flex-direction: row;
-      align-items: center;
-      gap: 12px;
-    }
-    .navbar {
-      width: 100%;
-      border-radius: 8px;
-    }
-    button, input, select, textarea {
-      font-family: inherit;
-      font-size: inherit;
-    }
-    ${css}
-  </style>
-</head>
-<body>
-  <div style="width: 100%; max-width: 100%; display: flex; justify-content: center;">
-    ${html}
-  </div>
-  ${js ? `<script>${js}</script>` : ''}
-</body>
-</html>`
-
   return (
     <Modal
       title={title || 'Lưu vùng chọn thành Part (Linh kiện mẫu)'}
@@ -372,8 +317,8 @@ export const SavePartModal = ({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         {/* Tên & Mô tả */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--pm-fg)' }}>
-            Tên linh kiện <span style={{ color: 'var(--pm-err)' }}>*</span>
+          <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>
+            Tên linh kiện <span style={{ color: 'var(--color-error-text)' }}>*</span>
           </label>
           <input
             type="text"
@@ -387,7 +332,7 @@ export const SavePartModal = ({
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--pm-fg)' }}>
+          <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>
             Mô tả ngắn
           </label>
           <input
@@ -402,7 +347,7 @@ export const SavePartModal = ({
 
         {/* Biến thể & Props */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--pm-fg)' }}>
+          <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>
             Biến thể &amp; props (JSON, không bắt buộc)
           </label>
           <textarea
@@ -417,21 +362,24 @@ export const SavePartModal = ({
               setVariantError(parsed.ok ? '' : parsed.error)
             }}
             style={{
+              height: 'auto',
+              minHeight: 72,
+              padding: '6px 8px',
               fontFamily: 'monospace',
               fontSize: 11,
               lineHeight: 1.4,
               resize: 'vertical',
             }}
           />
-          {variantError ? <p style={{ fontSize: 11, color: '#ef4444', margin: 0 }}>{variantError}</p> : null}
-          <p style={{ fontSize: 11, color: 'var(--pm-muted, #888)', margin: 0 }}>
+          {variantError ? <p style={{ fontSize: 11, color: 'var(--color-error-text)', margin: 0 }}>{variantError}</p> : null}
+          <p style={{ fontSize: 11, color: 'var(--text-3)', margin: 0 }}>
             Dùng placeholder <code>{'{{size}}'}</code> trong HTML/CSS/JS. Để trống nếu không cần biến thể.
           </p>
         </div>
 
         {/* Phân loại & Tags */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--pm-fg)', display: 'flex', alignItems: 'center', gap: 5 }}>
+          <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)', display: 'flex', alignItems: 'center', gap: 5 }}>
             <Tag size={13} /> Nhóm & Thẻ tìm kiếm (Tags)
           </label>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -447,9 +395,9 @@ export const SavePartModal = ({
                     borderRadius: 6,
                     fontSize: 11,
                     cursor: 'pointer',
-                    border: active ? '1px solid #6366f1' : '1px solid rgba(255, 255, 255, 0.1)',
-                    background: active ? 'rgba(99, 102, 241, 0.2)' : 'rgba(255, 255, 255, 0.04)',
-                    color: active ? '#a5b4fc' : '#94a3b8',
+                    border: active ? '1px solid var(--accent-line, var(--accent))' : '1px solid var(--line)',
+                    background: active ? 'var(--accent-soft)' : 'var(--panel-2)',
+                    color: active ? 'var(--accent-text)' : 'var(--text-2)',
                     fontWeight: active ? 600 : 400,
                   }}
                 >
@@ -495,9 +443,9 @@ export const SavePartModal = ({
                       gap: 4,
                       padding: '2px 8px',
                       borderRadius: 4,
-                      background: 'rgba(16, 185, 129, 0.15)',
+                      background: 'var(--color-success-muted, rgba(16, 185, 129, 0.15))',
                       border: '1px solid rgba(16, 185, 129, 0.3)',
-                      color: '#34d399',
+                      color: 'var(--color-success-text)',
                       fontSize: 11,
                     }}
                   >
@@ -526,11 +474,11 @@ export const SavePartModal = ({
               gap: 4,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--pm-err)', fontWeight: 600, fontSize: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--color-error-text)', fontWeight: 600, fontSize: 12 }}>
               <ShieldAlert size={14} />
               <span>Phát hiện mã nguồn không an toàn!</span>
             </div>
-            <ul style={{ margin: 0, paddingLeft: 20, fontSize: 11, color: 'var(--pm-fg-subtle)' }}>
+            <ul style={{ margin: 0, paddingLeft: 20, fontSize: 11, color: 'var(--text-2)' }}>
               {inspection.reasons.map((r, i) => (
                 <li key={i}>{r}</li>
               ))}
@@ -543,7 +491,7 @@ export const SavePartModal = ({
               alignItems: 'center',
               gap: 6,
               fontSize: 11,
-              color: '#4ade80',
+              color: 'var(--color-success-text)',
             }}
           >
             <CheckCircle2 size={13} />
@@ -552,8 +500,8 @@ export const SavePartModal = ({
         )}
 
         {/* Tab chuyển đổi Xem trước & Code & Ảnh đại diện */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--pm-border)', gap: 4 }}>
-          <div style={{ display: 'flex', gap: 4 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--line)', gap: 6 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
             <button
               type="button"
               className={`pm-tab-btn ${tab === 'preview' ? 'active' : ''}`}
@@ -563,12 +511,14 @@ export const SavePartModal = ({
                 fontSize: 12,
                 background: 'none',
                 border: 'none',
-                borderBottom: tab === 'preview' ? '2px solid var(--pm-accent)' : '2px solid transparent',
-                color: tab === 'preview' ? 'var(--pm-accent)' : 'var(--pm-muted)',
+                borderBottom: tab === 'preview' ? '2px solid var(--accent)' : '2px solid transparent',
+                color: tab === 'preview' ? 'var(--accent)' : 'var(--text-3)',
                 cursor: 'pointer',
                 display: 'flex',
                 alignItems: 'center',
                 gap: 6,
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
               }}
             >
               <Eye size={13} />
@@ -583,12 +533,14 @@ export const SavePartModal = ({
                 fontSize: 12,
                 background: 'none',
                 border: 'none',
-                borderBottom: tab === 'code' ? '2px solid var(--pm-accent)' : '2px solid transparent',
-                color: tab === 'code' ? 'var(--pm-accent)' : 'var(--pm-muted)',
+                borderBottom: tab === 'code' ? '2px solid var(--accent)' : '2px solid transparent',
+                color: tab === 'code' ? 'var(--accent)' : 'var(--text-3)',
                 cursor: 'pointer',
                 display: 'flex',
                 alignItems: 'center',
                 gap: 6,
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
               }}
             >
               <Code2 size={13} />
@@ -603,12 +555,14 @@ export const SavePartModal = ({
                 fontSize: 12,
                 background: 'none',
                 border: 'none',
-                borderBottom: tab === 'image' ? '2px solid var(--pm-accent)' : '2px solid transparent',
-                color: tab === 'image' ? 'var(--pm-accent)' : 'var(--pm-muted)',
+                borderBottom: tab === 'image' ? '2px solid var(--accent)' : '2px solid transparent',
+                color: tab === 'image' ? 'var(--accent)' : 'var(--text-3)',
                 cursor: 'pointer',
                 display: 'flex',
                 alignItems: 'center',
                 gap: 6,
+                whiteSpace: 'nowrap',
+                flexShrink: 0,
               }}
             >
               <ImageIcon size={13} />
@@ -616,7 +570,7 @@ export const SavePartModal = ({
             </button>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, paddingBottom: 4 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, paddingBottom: 4, flexWrap: 'wrap' }}>
             {onPickFromCanvas && (
               <button
                 type="button"
@@ -630,22 +584,24 @@ export const SavePartModal = ({
                   alignItems: 'center',
                   gap: 5,
                   borderRadius: 6,
-                  border: '1px solid rgba(99, 102, 241, 0.45)',
-                  background: 'rgba(99, 102, 241, 0.15)',
-                  color: '#c7d2fe',
+                  border: '1px solid var(--accent-line, var(--accent))',
+                  background: 'var(--accent-soft)',
+                  color: 'var(--accent-text)',
                   fontWeight: 600,
                   cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                  flexShrink: 0,
                 }}
                 title="Tạm thu nhỏ modal để dùng Cây bút khoanh một vùng chọn nhiều phần tử trên Canvas"
               >
-                <BoxSelect size={12} style={{ color: '#818cf8' }} />
+                <BoxSelect size={12} />
                 <span>Cây bút: Khoanh vùng trên Canvas</span>
               </button>
             )}
 
             {tab === 'preview' && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <span style={{ fontSize: 11, color: 'var(--pm-muted)', marginRight: 2 }}>Nền:</span>
+                <span style={{ fontSize: 11, color: 'var(--text-3)', marginRight: 2 }}>Nền:</span>
               <button
                 type="button"
                 className={`btn sm ${bgMode === 'dark' ? 'primary' : 'secondary'}`}
@@ -684,7 +640,7 @@ export const SavePartModal = ({
               height: 220,
               borderRadius: 6,
               overflow: 'hidden',
-              border: '1px solid var(--pm-border)',
+              border: '1px solid var(--line)',
               background: currentBg.bg,
               display: 'flex',
               alignItems: 'center',
@@ -692,10 +648,10 @@ export const SavePartModal = ({
               padding: 12,
             }}
           >
-            {/* Render trực tiếp từ HTML + CSS để thấy đúng hình dạng part sẽ hiện khi chèn,
-                thay vì ảnh chụp màn hình (dễ dính overlay/scale của canvas). */}
+            {/* Render trực tiếp từ HTML + CSS an toàn (sandbox="", CSP chặn mạng & script) */}
             <iframe
               title="Part Preview"
+              sandbox=""
               srcDoc={previewSrcDoc}
               style={{ width: '100%', height: '100%', border: 'none' }}
             />
@@ -705,13 +661,16 @@ export const SavePartModal = ({
         {tab === 'code' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <label style={{ fontSize: 11, color: 'var(--pm-muted)' }}>Mã HTML / JSX <span style={{ color: 'var(--pm-err)' }}>*</span></label>
+              <label style={{ fontSize: 11, color: 'var(--text-3)' }}>Mã HTML / JSX <span style={{ color: 'var(--color-error-text)' }}>*</span></label>
               <textarea
                 className="pm-input"
                 value={html}
                 onChange={(e) => setHtml(e.target.value)}
                 rows={6}
                 style={{
+                  height: 'auto',
+                  minHeight: 72,
+                  padding: '6px 8px',
                   fontFamily: 'monospace',
                   fontSize: 12,
                   lineHeight: 1.4,
@@ -722,13 +681,16 @@ export const SavePartModal = ({
               />
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <label style={{ fontSize: 11, color: 'var(--pm-muted)' }}>Mã CSS bổ sung (nếu có)</label>
+              <label style={{ fontSize: 11, color: 'var(--text-3)' }}>Mã CSS bổ sung (nếu có)</label>
               <textarea
                 className="pm-input"
                 value={css}
                 onChange={(e) => setCss(e.target.value)}
                 rows={3}
                 style={{
+                  height: 'auto',
+                  minHeight: 72,
+                  padding: '6px 8px',
                   fontFamily: 'monospace',
                   fontSize: 12,
                   lineHeight: 1.4,
@@ -739,13 +701,16 @@ export const SavePartModal = ({
               />
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <label style={{ fontSize: 11, color: 'var(--pm-muted)' }}>Mã JavaScript bổ sung (nếu có)</label>
+              <label style={{ fontSize: 11, color: 'var(--text-3)' }}>Mã JavaScript bổ sung (nếu có)</label>
               <textarea
                 className="pm-input"
                 value={js}
                 onChange={(e) => setJs(e.target.value)}
                 rows={3}
                 style={{
+                  height: 'auto',
+                  minHeight: 72,
+                  padding: '6px 8px',
                   fontFamily: 'monospace',
                   fontSize: 12,
                   lineHeight: 1.4,
@@ -760,7 +725,7 @@ export const SavePartModal = ({
 
         {tab === 'image' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ fontSize: 12, color: 'var(--pm-fg-subtle)' }}>
+            <div style={{ fontSize: 12, color: 'var(--text-2)' }}>
               Tab Xem trước đã render trực tiếp từ HTML + CSS. Ảnh ở đây chỉ dùng làm thumbnail trong Thư viện Part; mặc định lấy ảnh chụp vùng chọn trên Canvas.
             </div>
             <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
@@ -785,14 +750,14 @@ export const SavePartModal = ({
                   type="button"
                   className="btn secondary"
                   onClick={() => setPreviewImage('')}
-                  style={{ color: 'var(--pm-err)' }}
+                  style={{ color: 'var(--color-error-text)' }}
                 >
                   Gỡ ảnh tự tải
                 </button>
               )}
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <label style={{ fontSize: 11, color: 'var(--pm-muted)' }}>Hoặc dán URL / Data-URI của ảnh:</label>
+              <label style={{ fontSize: 11, color: 'var(--text-3)' }}>Hoặc dán URL / Data-URI của ảnh:</label>
               <input
                 type="text"
                 className="pm-input"
@@ -808,8 +773,8 @@ export const SavePartModal = ({
                   width: '100%',
                   height: 140,
                   borderRadius: 6,
-                  border: '1px solid var(--pm-border)',
-                  background: '#09090b',
+                  border: '1px solid var(--line)',
+                  background: 'var(--bg-inset)',
                   overflow: 'hidden',
                   display: 'flex',
                   alignItems: 'center',

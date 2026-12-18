@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { CheckCircle2, Info, XCircle } from 'lucide-react'
 
 export interface ToastMessage {
@@ -21,10 +21,13 @@ const ToastStack = ({ items, onDismiss }: ToastStackProps) => (
 )
 
 const Toast = ({ item, onDismiss }: { item: ToastMessage; onDismiss: (id: number) => void }) => {
+  const onDismissRef = useRef(onDismiss)
+  onDismissRef.current = onDismiss
+
   useEffect(() => {
-    const timer = window.setTimeout(() => onDismiss(item.id), 4200)
+    const timer = window.setTimeout(() => onDismissRef.current(item.id), 4200)
     return () => window.clearTimeout(timer)
-  }, [item.id, onDismiss])
+  }, [item.id])
 
   const Icon = item.kind === 'err' ? XCircle : item.kind === 'info' ? Info : CheckCircle2
   return (

@@ -78,8 +78,9 @@ export const PrototypeInspectorCard: React.FC<PrototypeInspectorCardProps> = ({
     }
 
     const val = validateInteraction(newInteraction, availableRoutes)
-    if (!val.isValid && val.error) {
-      showToast(val.error.message, 'err')
+    if (!val.isValid) {
+      showToast(val.error?.message || 'Tương tác Prototype không hợp lệ', 'err')
+      return
     }
 
     const nextList = [newInteraction, ...interactions]
@@ -124,7 +125,7 @@ export const PrototypeInspectorCard: React.FC<PrototypeInspectorCardProps> = ({
               <div
                 style={{
                   fontSize: 11,
-                  color: '#c084fc',
+                  color: 'var(--accent-text)',
                   background: 'rgba(168, 85, 247, 0.12)',
                   border: '1px solid rgba(168, 85, 247, 0.3)',
                   borderRadius: 6,

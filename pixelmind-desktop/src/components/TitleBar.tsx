@@ -86,6 +86,15 @@ const TitleBar = ({
     return () => window.removeEventListener('resize', updateMaxState)
   }, [])
 
+  useEffect(() => {
+    if (activeHtmlMenu === null) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setActiveHtmlMenu(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [activeHtmlMenu])
+
   /* Cấu hình menu fallback cho bản Web / khi không dùng native popup */
   const act = (name: string, fallback?: () => void) => () => {
     if (onMenuAction) onMenuAction(name)
@@ -131,7 +140,7 @@ const TitleBar = ({
         { label: 'Danh sách trang (Pages)', action: act('tab-pages') },
         { label: 'Tài nguyên (Assets)', action: act('tab-assets') },
         { label: 'Lịch sử phiên bản (Versions)', action: act('tab-versions') },
-        { label: 'Hệ thống thiết kế (Design Tokens)', action: act('tab-design') },
+        { label: 'Bảng Design Tokens', action: act('tab-design') },
         { label: 'Thư viện linh kiện (Parts)', action: act('tab-parts'), divider: true },
         { label: 'Ẩn / Hiện Nhật ký chạy', keys: 'Ctrl+J', action: act('toggle-logs') },
         { label: 'Chế độ tập trung Canvas', action: act('focus-canvas') },
@@ -140,8 +149,8 @@ const TitleBar = ({
     {
       label: 'Công cụ',
       items: [
-        { label: 'Soi phần tử trực quan (Inspect)', keys: 'Alt+I', action: act('toggle-inspect') },
-        { label: 'Hệ thống thiết kế (Design Tokens)', action: act('tokens') },
+        { label: 'Soi phần tử trực quan (Inspect)', keys: 'I', action: act('toggle-inspect') },
+        { label: 'Quản lý Design Tokens…', action: act('tokens') },
         { label: 'Kiểm tra trợ năng (Accessibility)', action: act('a11y') },
         { label: 'Mock API cho dự án…', action: act('mock') },
         { label: 'Triển khai / Preview URL…', action: act('deploy') },
@@ -175,7 +184,8 @@ const TitleBar = ({
     setActiveHtmlMenu((prev) => (prev === index ? null : index))
   }
 
-  const handleDoubleClick = async () => {
+  const handleDoubleClick = async (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('button')) return
     if (isDesktop && api.window?.maximize) {
       await api.window.maximize()
       if (api.window?.isMaximized) {
@@ -262,10 +272,8 @@ const TitleBar = ({
         ))}
       </div>
 
-      {/* ── 3. Vùng kéo cửa sổ & Tiêu đề dự án căn giữa ── */}
-      <div className="pm-titlebar__center">
-        {project ? <span>{project.name}</span> : null}
-      </div>
+      {/* ── 3. Vùng kéo cửa sổ (tên dự án đã hiển thị trên TopBar) ── */}
+      <div className="pm-titlebar__center" />
 
       {/* ── 4. Nút Chia sẻ Web & bật/tắt Auto-Save ngay trên TitleBar & điều khiển cửa sổ ── */}
       <div className="pm-titlebar__right">

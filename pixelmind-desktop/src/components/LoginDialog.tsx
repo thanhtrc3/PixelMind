@@ -77,14 +77,15 @@ export default function LoginDialog({ onClose, onShowToast }: LoginDialogProps) 
       padded
       footer={
         <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', width: '100%' }}>
-          <button className="pm-btn pm-btn--ghost" onClick={onClose}>
+          <button type="button" className="pm-btn pm-btn--ghost" onClick={onClose}>
             Đóng
           </button>
           {isConfigured && !isSignedIn && (
             <button
+              type="submit"
+              form="pm-login-form"
               className="pm-btn pm-btn--primary"
               disabled={busy || !email.trim() || !password}
-              onClick={handleSignIn}
               style={{ display: 'flex', alignItems: 'center', gap: 6 }}
             >
               {busy ? <Loader2 size={14} className="pm-spin" /> : <LogIn size={14} />}
@@ -103,7 +104,7 @@ export default function LoginDialog({ onClose, onShowToast }: LoginDialogProps) 
               borderRadius: 6,
               background: 'rgba(234, 179, 8, 0.1)',
               border: '1px solid rgba(234, 179, 8, 0.3)',
-              color: '#fbbf24',
+              color: 'var(--color-warning-text)',
               fontSize: 12,
               lineHeight: 1.6,
               display: 'flex',
@@ -132,14 +133,14 @@ export default function LoginDialog({ onClose, onShowToast }: LoginDialogProps) 
                 gap: 8,
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#4ade80', fontSize: 13, fontWeight: 600 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--color-success-text)', fontSize: 13, fontWeight: 600 }}>
                 <ShieldCheck size={18} /> Đang đăng nhập
               </div>
-              <div style={{ fontSize: 12.5, color: 'var(--text, #f8fafc)' }}>
+              <div style={{ fontSize: 12.5, color: 'var(--text)' }}>
                 Email: <b>{state?.user?.email}</b>
               </div>
               {state?.expiresAt && (
-                <div style={{ fontSize: 11, color: 'var(--muted, #64748b)' }}>
+                <div style={{ fontSize: 11, color: 'var(--text-3)' }}>
                   Phiên hết hạn: {new Date(state.expiresAt).toLocaleTimeString()} ({new Date(state.expiresAt).toLocaleDateString()})
                 </div>
               )}
@@ -155,7 +156,7 @@ export default function LoginDialog({ onClose, onShowToast }: LoginDialogProps) 
             </button>
           </div>
         ) : (
-          <form onSubmit={handleSignIn} autoComplete="off" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <form id="pm-login-form" onSubmit={handleSignIn} autoComplete="off" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <p className="pm-desc" style={{ margin: 0 }}>
               Đăng nhập tài khoản Supabase để đồng bộ Cài đặt và Design Tokens lên workspace chia sẻ.
             </p>
@@ -168,7 +169,7 @@ export default function LoginDialog({ onClose, onShowToast }: LoginDialogProps) 
                   borderRadius: 6,
                   background: 'rgba(239, 68, 68, 0.1)',
                   border: '1px solid rgba(239, 68, 68, 0.3)',
-                  color: '#f87171',
+                  color: 'var(--color-error-text)',
                   fontSize: 12,
                   display: 'flex',
                   gap: 8,

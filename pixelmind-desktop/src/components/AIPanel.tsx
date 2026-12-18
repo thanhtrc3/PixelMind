@@ -5,11 +5,9 @@ import {
   Atom,
   BookOpen,
   Check,
-  Cpu,
   EllipsisVertical,
   FileCode2,
   Folder,
-  FolderPlus,
   History,
   Image as ImageIcon,
   MessageSquare,
@@ -49,6 +47,7 @@ import {
   type CanvasElementAttachMeta,
   type CanvasElementSnapshot,
 } from '../lib/aiElementAttach'
+import { buildAskAiAttachment, type AskAiCodePayload } from '../lib/workspaceQol'
 import { AiChatTab, type ChatAttachment, type ChatUiMessage, type ContextOption } from './ai/AiChatTab'
 import { AiSkillsTab } from './ai/AiSkillsTab'
 import { AiBridgesTab } from './ai/AiBridgesTab'
@@ -84,7 +83,12 @@ interface AIPanelProps {
   onApplied?: () => void
   onFixVerified?: () => void
   onRestart?: () => void
-  onShowToast: (kind: ToastKind, text: string) => void
+  onShowToast?: (kind: ToastKind, text: string) => void
+  /** Đoạn code gửi từ menu chuột phải Monaco ("Hỏi AI về đoạn code này"). */
+  pendingCodeContext?: (AskAiCodePayload & { seq: number }) | null
+  onConsumePendingCodeContext?: () => void
+  /** Mở tệp AI vừa sửa trong Monaco và tô sáng các dòng đã thay đổi. */
+  onOpenChangedFile?: (chg: AiChange) => void
 }
 
 const TABS: { id: AiTab; label: string; icon: typeof MessageSquare }[] = [
@@ -172,6 +176,9 @@ const AIPanel = ({
   onApplied,
   onFixVerified,
   onRestart,
+  pendingCodeContext,
+  onConsumePendingCodeContext,
+  onOpenChangedFile,
 }: AIPanelProps) => {
   const [tab, setTab] = useState<AiTab>(initialTab || 'chat')
   const [chatNotice, setChatNotice] = useState<{
@@ -201,6 +208,43 @@ const AIPanel = ({
   useEffect(() => {
     if (initialTab) setTab(initialTab)
   }, [initialTab])
+
+  const lastCodeCtxSeqRef = useRef(0)
+  const focusComposerTimerRef = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      if (focusComposerTimerRef.current !== null) {
+        window.clearTimeout(focusComposerTimerRef.current)
+      }
+    },
+    [],
+  )
+  useEffect(() => {
+    if (!pendingCodeContext || pendingCodeContext.seq === lastCodeCtxSeqRef.current) return
+    lastCodeCtxSeqRef.current = pendingCodeContext.seq
+    const built = buildAskAiAttachment(pendingCodeContext)
+    setTab('chat')
+    setAttachments((prev) => [
+      ...prev.filter((a) => !(a.type === 'file' && a.name === built.name)),
+      {
+        id: `code-${pendingCodeContext.seq}-${Date.now()}`,
+        type: 'file',
+        name: built.name,
+        path: built.path,
+        content: built.content,
+        size: built.content.length,
+      },
+    ])
+    notifyChat('ok', `Đã đính kèm đoạn mã ${built.name} vào khung Chat.`)
+    onConsumePendingCodeContext?.()
+    if (focusComposerTimerRef.current !== null) {
+      window.clearTimeout(focusComposerTimerRef.current)
+    }
+    focusComposerTimerRef.current = window.setTimeout(() => {
+      focusComposerTimerRef.current = null
+      composerInputRef.current?.focus()
+    }, 120)
+  }, [pendingCodeContext, notifyChat, onConsumePendingCodeContext])
 
   // ─── Bridges, Status & CLI ───
   const [status, setStatus] = useState<AiStatus | null>(null)
@@ -278,6 +322,19 @@ const AIPanel = ({
   } | null>(null)
   const [revertFilesChecked, setRevertFilesChecked] = useState(true)
   const [undoingTurn, setUndoingTurn] = useState(false)
+
+  useEffect(() => {
+    if (!open || !undoTarget) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!undoingTurn) setUndoTarget(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [open, undoTarget, undoingTurn])
 
   const msgId = useRef(0)
   const activeChatId = useRef<string | null>(null)
@@ -1322,9 +1379,6 @@ const AIPanel = ({
               >
                 <SlidersHorizontal size={13} />
               </button>
-              <button type="button" onClick={newConversation} title="Tạo hội thoại mới">
-                <FolderPlus size={13} />
-              </button>
             </div>
           </div>
 
@@ -1565,6 +1619,7 @@ const AIPanel = ({
             onOpenTurnUndo={(msg, idx) => void handleOpenTurnUndo(msg, idx)}
             onQuickUndoChange={(cid) => void handleUndoChange(cid)}
             onQuickRedoChange={(cid) => void handleRedoChange(cid)}
+            onOpenChangedFile={onOpenChangedFile}
             onOpenAudit={() => setTab('audit')}
             busyChangeId={busyChangeId}
             placeholder={
@@ -1635,6 +1690,7 @@ const AIPanel = ({
             busyChangeId={busyChangeId}
             onUndoChange={handleUndoChange}
             onRedoChange={handleRedoChange}
+            onOpenChangedFile={onOpenChangedFile}
             onRefresh={() => void loadAuditAll()}
             onClearAudit={() => {
               void api.ai.audit.clear(projectId).then(() => {
@@ -1668,30 +1724,19 @@ const AIPanel = ({
           <Palette size={12} />
           <span>Theme</span>
         </button>
-        <span className="pm-ai-panel__ft-spacer" />
-        <button
-          type="button"
-          className="pm-ai-model"
-          onClick={() => setTab('bridges')}
-          title="Nhấn để cấu hình Cầu nối & Model"
-          style={{ border: 0, background: 'transparent', cursor: 'pointer' }}
-        >
-          <Cpu size={11} />
-          {bridgePillLabel}
-        </button>
-        <span className={`pm-ai-dot is-${activeBridgeObj?.status || 'offline'}`} />
       </div>
 
       {/* ── Hộp thoại xác nhận quay lui hội thoại (tiếng Việt nhất quán) ── */}
       {undoTarget && (
-        <div className="pm-ai-undo-overlay" onClick={() => setUndoTarget(null)}>
+        <div className="pm-ai-undo-overlay" onClick={() => { if (!undoingTurn) setUndoTarget(null) }}>
           <div className="pm-ai-undo-dialog" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
             <div className="pm-ai-undo-dialog__hd">
               <h3 className="pm-ai-undo-dialog__title">Xác nhận quay lui hội thoại</h3>
               <button
                 type="button"
                 className="pm-ai-undo-dialog__close"
-                onClick={() => setUndoTarget(null)}
+                onClick={() => { if (!undoingTurn) setUndoTarget(null) }}
+                disabled={undoingTurn}
                 title="Đóng (Esc)"
               >
                 <X size={15} />

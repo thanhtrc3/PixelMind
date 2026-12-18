@@ -37,9 +37,17 @@ export const formatRelativeTime = (timestamp: number): string => {
 
 export const shortPath = (path: string, home?: string): string => {
   if (!home) return path
-  const normalized = path.toLowerCase()
-  const homeNormalized = home.toLowerCase()
-  return normalized.startsWith(homeNormalized) ? `~${path.slice(home.length)}` : path
+  const homeTrimmed = home.replace(/[\\/]+$/, '')
+  if (!homeTrimmed) return path
+  const pathSlash = path.replace(/\\/g, '/')
+  const homeSlash = homeTrimmed.replace(/\\/g, '/')
+  const isWindows = /^[a-z]:(?:\/|$)/i.test(homeSlash) || home.includes('\\')
+  const normalized = isWindows ? pathSlash.toLowerCase() : pathSlash
+  const homeNormalized = isWindows ? homeSlash.toLowerCase() : homeSlash
+  if (normalized === homeNormalized || normalized.startsWith(`${homeNormalized}/`)) {
+    return `~${path.slice(homeTrimmed.length)}`
+  }
+  return path
 }
 
 export const fileName = (path: string): string => path.split(/[\\/]/).pop() ?? path
@@ -56,25 +64,44 @@ export const baseName = (path: string): string => {
 }
 
 export const languageOf = (ext: string): string => {
+  const key = ext.toLowerCase().replace(/^\./, '')
   const map: Record<string, string> = {
     ts: 'TypeScript',
     tsx: 'TypeScript React',
+    mts: 'TypeScript',
+    cts: 'TypeScript',
     js: 'JavaScript',
     jsx: 'JavaScript React',
     mjs: 'JavaScript',
     cjs: 'JavaScript',
     json: 'JSON',
+    jsonc: 'JSONC',
     css: 'CSS',
     scss: 'SCSS',
+    sass: 'Sass',
+    less: 'Less',
     html: 'HTML',
+    htm: 'HTML',
     md: 'Markdown',
+    markdown: 'Markdown',
     yml: 'YAML',
     yaml: 'YAML',
     svg: 'SVG',
+    vue: 'Vue',
+    svelte: 'Svelte',
+    astro: 'Astro',
+    php: 'PHP',
+    rb: 'Ruby',
     py: 'Python',
     dart: 'Dart',
     go: 'Go',
     rs: 'Rust',
+    java: 'Java',
+    kt: 'Kotlin',
+    c: 'C',
+    cpp: 'C++',
+    h: 'C/C++ Header',
+    hpp: 'C++ Header',
     cs: 'C#',
     cshtml: 'Razor (ASP.NET)',
     razor: 'Razor Component',
@@ -83,15 +110,29 @@ export const languageOf = (ext: string): string => {
     fsproj: 'F# Project',
     vbproj: 'VB.NET Project',
     dockerfile: 'Dockerfile',
+    xml: 'XML',
     config: 'XML Configuration',
     props: 'MSBuild Props',
     targets: 'MSBuild Targets',
+    toml: 'TOML',
+    ini: 'INI',
+    env: 'Environment',
     sql: 'SQL',
     sh: 'Shell',
+    bash: 'Bash',
+    zsh: 'Zsh',
     ps1: 'PowerShell',
+    bat: 'Batch',
+    cmd: 'Batch',
+    graphql: 'GraphQL',
+    gql: 'GraphQL',
+    prisma: 'Prisma',
+    gitignore: 'Git Ignore',
+    editorconfig: 'EditorConfig',
+    lock: 'Lockfile',
     txt: 'Văn bản',
   }
-  return map[ext.toLowerCase()] ?? (ext ? ext.toUpperCase() : 'Tệp')
+  return map[key] ?? (key ? key.toUpperCase() : 'Tệp')
 }
 
 export const kindOfScript = (name: string): 'dev' | 'build' | 'start' | 'test' | 'other' => {

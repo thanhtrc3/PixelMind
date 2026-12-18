@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CircleDot,
   Copy,
+  ExternalLink,
   FileCode2,
   Folder,
   Image as ImageIcon,
@@ -33,6 +34,7 @@ import type {
 } from '@shared/ai'
 import type { ParsedError } from '../../lib/errorParser'
 import type { AiSelectedElement } from '../../lib/aiMock'
+import { formatRelativeFileLabel } from '../../lib/workspaceQol'
 import { AiMessageContent } from './AiMarkdown'
 
 export interface ChatAttachment {
@@ -117,6 +119,7 @@ interface AiChatTabProps {
   onOpenTurnUndo: (msg: ChatUiMessage, index: number) => void
   onQuickUndoChange: (changeId: string) => void
   onQuickRedoChange: (changeId: string) => void
+  onOpenChangedFile?: (chg: AiChange) => void
   onOpenAudit: () => void
   busyChangeId: string | null
   placeholder: string
@@ -236,6 +239,7 @@ export const AiChatTab = ({
   onOpenTurnUndo,
   onQuickUndoChange,
   onQuickRedoChange,
+  onOpenChangedFile,
   onOpenAudit,
   busyChangeId,
   placeholder,
@@ -245,12 +249,57 @@ export const AiChatTab = ({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
+  const addWrapRef = useRef<HTMLDivElement>(null)
+  const ctxPopoverRef = useRef<HTMLDivElement>(null)
+  const ctxBtnRef = useRef<HTMLButtonElement>(null)
+  const skillPopoverRef = useRef<HTMLDivElement>(null)
+  const skillBtnRef = useRef<HTMLButtonElement>(null)
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [ctxPopoverOpen, setCtxPopoverOpen] = useState(false)
   const [skillPickerOpen, setSkillPickerOpen] = useState(false)
   const [showPackJson, setShowPackJson] = useState(false)
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null)
+  const [expandedChangeIds, setExpandedChangeIds] = useState<Record<string, boolean>>({})
   const copyTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    if (!addMenuOpen && !ctxPopoverOpen && !skillPickerOpen) return
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null
+      if (!target) return
+      if (addMenuOpen && !addWrapRef.current?.contains(target)) {
+        setAddMenuOpen(false)
+      }
+      if (
+        ctxPopoverOpen &&
+        !ctxPopoverRef.current?.contains(target) &&
+        !ctxBtnRef.current?.contains(target)
+      ) {
+        setCtxPopoverOpen(false)
+      }
+      if (
+        skillPickerOpen &&
+        !skillPopoverRef.current?.contains(target) &&
+        !skillBtnRef.current?.contains(target)
+      ) {
+        setSkillPickerOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      setAddMenuOpen(false)
+      setCtxPopoverOpen(false)
+      setSkillPickerOpen(false)
+    }
+    document.addEventListener('mousedown', onMouseDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [addMenuOpen, ctxPopoverOpen, skillPickerOpen])
 
   useEffect(
     () => () => {
@@ -448,35 +497,114 @@ export const AiChatTab = ({
                     {editedChanges.map((chg) => {
                       const busy = busyChangeId === chg.id
                       const isApplied = chg.status === 'applied'
+                      const isExpanded = Boolean(expandedChangeIds[chg.id])
+                      const { name, parentDir } = formatRelativeFileLabel(chg.file)
                       return (
-                        <div key={chg.id} className="pm-ai-edited-row">
-                          <span className="pm-ai-edited-row__file" title={chg.file}>
-                            {chg.file.split('/').pop()}
-                          </span>
-                          <span className="pm-ai-diff__stat">
-                            <b className="is-add">+{chg.added}</b>
-                            <b className="is-del">−{chg.removed}</b>
-                          </span>
-                          {isApplied ? (
+                        <div
+                          key={chg.id}
+                          className={`pm-ai-edited-item ${isExpanded ? 'is-open' : ''}`}
+                          data-testid="ai-edited-file-row"
+                          data-change-id={chg.id}
+                        >
+                          <div className="pm-ai-edited-row">
                             <button
                               type="button"
-                              className="btn xs pm-ai-btn-undo"
-                              disabled={busy}
-                              onClick={() => onQuickUndoChange(chg.id)}
-                              title="Hoàn tác chỉnh sửa tệp này"
+                              className="pm-ai-edited-row__toggle"
+                              onClick={() =>
+                                setExpandedChangeIds((prev) => ({ ...prev, [chg.id]: !prev[chg.id] }))
+                              }
+                              title={`${chg.file} — bấm để xem chi tiết thay đổi (Diff)`}
+                              aria-expanded={isExpanded}
                             >
-                              <Undo2 size={10} /> Hoàn tác
+                              {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                              <span className="pm-ai-edited-row__file">
+                                <span className="pm-ai-edited-row__name">{name}</span>
+                                {parentDir && <span className="pm-ai-edited-row__dir">{parentDir}</span>}
+                              </span>
                             </button>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn xs primary pm-ai-btn-redo"
-                              disabled={busy}
-                              onClick={() => onQuickRedoChange(chg.id)}
-                              title="Khôi phục lại bản sửa của AI"
-                            >
-                              <Redo2 size={10} /> Khôi phục
-                            </button>
+                            <span className="pm-ai-diff__stat">
+                              <b className="is-add">+{chg.added}</b>
+                              <b className="is-del">−{chg.removed}</b>
+                            </span>
+                            {onOpenChangedFile && (
+                              <button
+                                type="button"
+                                className="pm-ibtn"
+                                data-testid="ai-edited-open-file-btn"
+                                style={{ width: 22, height: 22 }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  onOpenChangedFile(chg)
+                                }}
+                                title={`Mở ${chg.file} trong trình soạn thảo & tô sáng dòng đã sửa`}
+                                aria-label={`Mở ${chg.file}`}
+                              >
+                                <ExternalLink size={11} />
+                              </button>
+                            )}
+                            {isApplied ? (
+                              <button
+                                type="button"
+                                className="btn xs pm-ai-btn-undo"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  onQuickUndoChange(chg.id)
+                                }}
+                                title="Hoàn tác chỉnh sửa tệp này"
+                              >
+                                <Undo2 size={10} /> Hoàn tác
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn xs primary pm-ai-btn-redo"
+                                disabled={busy}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  onQuickRedoChange(chg.id)
+                                }}
+                                title="Khôi phục lại bản sửa của AI"
+                              >
+                                <Redo2 size={10} /> Khôi phục
+                              </button>
+                            )}
+                          </div>
+                          {isExpanded && (
+                            <div className="pm-ai-diff__body pm-ai-edited-diff" data-testid="ai-edited-inline-diff">
+                              <div className="pm-ai-edited-diff__hd">
+                                <span className="pm-ai-diff__path" title={chg.file}>
+                                  {chg.file}
+                                </span>
+                                {onOpenChangedFile && (
+                                  <button
+                                    type="button"
+                                    className="btn xs ghost"
+                                    onClick={() => onOpenChangedFile(chg)}
+                                    title="Mở tệp và tô sáng các dòng vừa sửa"
+                                  >
+                                    <ExternalLink size={10} /> Mở code
+                                  </button>
+                                )}
+                              </div>
+                              {chg.summary && (
+                                <div className="pm-ai-edited-diff__summary">{chg.summary}</div>
+                              )}
+                              {chg.diff.length > 0 ? (
+                                chg.diff.map((line, lineIdx) => (
+                                  <div key={lineIdx} className={`pm-ai-diff__line is-${line.kind}`}>
+                                    <span className="pm-ai-diff__sign">
+                                      {line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' '}
+                                    </span>
+                                    <code>{line.text || ' '}</code>
+                                  </div>
+                                ))
+                              ) : (
+                                <div className="pm-ai-edited-diff__empty">
+                                  Không có dòng diff chi tiết cho thay đổi này.
+                                </div>
+                              )}
+                            </div>
                           )}
                         </div>
                       )
@@ -520,7 +648,7 @@ export const AiChatTab = ({
 
       {/* Gợi ý nhanh khi hội thoại trống */}
       {messages.length === 0 && (
-        <div className="pm-ai-quick">
+        <div className="pm-ai-quick" style={{ flexWrap: 'wrap' }}>
           {[
             'Tối ưu bố cục phần tử đang chọn',
             'Đổi màu nút theo design tokens',
@@ -574,7 +702,7 @@ export const AiChatTab = ({
 
         {/* Popover cấu hình Ngữ cảnh gọn (thay thế tab Ngữ cảnh cũ cồng kềnh) */}
         {ctxPopoverOpen && (
-          <div className="pm-ai-composer-popover">
+          <div ref={ctxPopoverRef} className="pm-ai-composer-popover">
             <div className="pm-ai-composer-popover__hd">
               <span>
                 <Layers size={11} /> Ngữ cảnh gửi kèm AI ({checkedCtxCount}/{contexts.length})
@@ -585,10 +713,14 @@ export const AiChatTab = ({
                   className="btn xs"
                   disabled={packLoading}
                   onClick={() => {
+                    if (showPackJson && pack) {
+                      setShowPackJson(false)
+                      return
+                    }
                     void onPreviewContext().then(() => setShowPackJson(true))
                   }}
                 >
-                  {packLoading ? 'Đang gói…' : 'Xem gói JSON'}
+                  {packLoading ? 'Đang gói…' : showPackJson && pack ? 'Ẩn gói JSON' : 'Xem gói JSON'}
                 </button>
                 <button type="button" className="pm-ibtn" onClick={() => setCtxPopoverOpen(false)}>
                   <X size={11} />
@@ -617,7 +749,7 @@ export const AiChatTab = ({
 
         {/* Popover chọn @Skill nhanh */}
         {skillPickerOpen && (
-          <div className="pm-ai-composer-popover">
+          <div ref={skillPopoverRef} className="pm-ai-composer-popover">
             <div className="pm-ai-composer-popover__hd">
               <span>
                 <Sparkles size={11} /> Kích hoạt trực tiếp Skill ({enabledSkills.length} đang bật)
@@ -728,7 +860,7 @@ export const AiChatTab = ({
         </div>
 
         <div className="pm-ai-composer__ft">
-          <div className="pm-ai-add-wrap">
+          <div ref={addWrapRef} className="pm-ai-add-wrap">
             <button
               type="button"
               className={`pm-ai-add-btn ${addMenuOpen ? 'is-active' : ''}`}
@@ -821,6 +953,7 @@ export const AiChatTab = ({
           </div>
 
           <button
+            ref={skillBtnRef}
             type="button"
             className={`pm-ai-pill-btn ${skillPickerOpen || activeSkillNames.length > 0 ? 'is-on' : ''}`}
             onClick={() => {
@@ -835,6 +968,7 @@ export const AiChatTab = ({
           </button>
 
           <button
+            ref={ctxBtnRef}
             type="button"
             className={`pm-ai-pill-btn ${ctxPopoverOpen ? 'is-on' : ''}`}
             onClick={() => {

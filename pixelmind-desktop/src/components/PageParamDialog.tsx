@@ -115,7 +115,7 @@ export default function PageParamDialog({
         {/* Danh sách ID mẫu gợi ý */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-1)' }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>
               Mục mẫu có sẵn ({paramsList.length} ID):
             </span>
             <button
@@ -136,7 +136,7 @@ export default function PageParamDialog({
                 padding: 10,
                 borderRadius: 8,
                 background: 'var(--panel-2)',
-                border: '1px solid var(--border-color)',
+                border: '1px solid var(--line)',
               }}
             >
               <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>
@@ -202,7 +202,7 @@ export default function PageParamDialog({
 
         {/* Ô nhập ID tùy chỉnh */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
-          <label htmlFor="custom-param-input" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-1)' }}>
+          <label htmlFor="custom-param-input" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)' }}>
             Hoặc nhập ID / Tham số bất kỳ:
           </label>
           <div style={{ display: 'flex', gap: 8 }}>

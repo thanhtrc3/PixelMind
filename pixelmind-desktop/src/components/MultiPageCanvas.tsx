@@ -1126,6 +1126,14 @@ export default function MultiPageCanvas({
               ? `Đã thêm liên kết tới ${targetRoute} trong mã nguồn`
               : `Đã xoá liên kết tới ${targetRoute} trong mã nguồn`
           )
+          window.dispatchEvent(new CustomEvent('pixelmind:reload-canvas'))
+          if (res.filePath && /\.cshtml$/i.test(res.filePath)) {
+            const tid = window.setTimeout(() => {
+              pendingTimersRef.current.delete(tid)
+              window.dispatchEvent(new CustomEvent('pixelmind:reload-canvas'))
+            }, 1800)
+            pendingTimersRef.current.add(tid)
+          }
           return true
         }
         onNotify?.('warn', res.error || 'Không đồng bộ được mã nguồn')
@@ -1213,6 +1221,8 @@ export default function MultiPageCanvas({
         sendToIframe(parentIframe, 'PM_MPC_UPDATE_HREF', {
           anchorKey: wire.anchorKey,
           elementId: wire.source.elementId,
+          text: wire.source.text,
+          tagName: wire.source.tagName,
           href: '#',
           dataRoute: null,
         })
@@ -1281,6 +1291,11 @@ export default function MultiPageCanvas({
       }
 
       if (e.key === 'Escape') {
+        if (isTyping) {
+          target?.blur()
+          e.stopPropagation()
+          return
+        }
         if (connectDrag) {
           setConnectDrag(null)
           e.stopPropagation()
@@ -1291,12 +1306,12 @@ export default function MultiPageCanvas({
           e.stopPropagation()
           return
         }
-        if (wireProtoTarget && !isTyping) {
+        if (wireProtoTarget) {
           setWireProtoTarget(null)
           e.stopPropagation()
           return
         }
-        if (showEventController && !isTyping) {
+        if (showEventController) {
           setShowEventController(false)
           e.stopPropagation()
           return
@@ -2629,6 +2644,8 @@ export default function MultiPageCanvas({
         sendToIframe(parentIframe, 'PM_MPC_UPDATE_HREF', {
           anchorKey: drag.anchorKey,
           elementId: drag.source.elementId,
+          text: drag.source.text,
+          tagName: drag.source.tagName,
           href: target.route,
           dataRoute: target.route,
         })
@@ -2777,9 +2794,6 @@ export default function MultiPageCanvas({
         </div>
 
         <div className="pm-multi-topbar__actions">
-          <button className="pm-ibtn" onClick={() => fitBounding(visibleWindows)} title="Căn vừa toàn bộ các cửa sổ">
-            <Maximize2 size={13} />
-          </button>
           <button
             className="pm-ibtn"
             onClick={() => applyLayout(layoutMode)}
@@ -3111,14 +3125,16 @@ export default function MultiPageCanvas({
                   left: wire.srcPoint.x,
                   top: wire.srcPoint.y,
                   color: wire.color,
+                  pointerEvents: 'auto',
                 }}
                 title={
                   wire.isClipped
                     ? `Nút bấm mở [${wire.label}] đã cuộn khuất khỏi tầm nhìn (Click chuyển góc nhìn · Chuột phải cấu hình Prototype)`
                     : `Nối từ nút bấm: [${wire.parentWin.title}] -> [${wire.label}] (Click chuyển góc nhìn · Chuột phải cấu hình Prototype)`
                 }
-                onClick={() => {
+                onClick={(e) => {
                   if (isConnectMode) return
+                  e.stopPropagation()
                   flyToWindow(wire.targetWin, undefined, { fromWinId: wire.parentWin.id })
                 }}
                 onPointerDown={(e) => {
@@ -3252,7 +3268,7 @@ export default function MultiPageCanvas({
         <div className="pm-multi-controls" role="group" aria-label="Điều khiển zoom">
           <button
             onClick={() => setView((v) => ({ ...v, zoom: Math.max(0.12, v.zoom * 0.88) }))}
-            title="Thu nhỏ (-)"
+            title="Thu nhỏ"
           >
             <ZoomOut size={13} />
           </button>
@@ -3265,7 +3281,7 @@ export default function MultiPageCanvas({
           </button>
           <button
             onClick={() => setView((v) => ({ ...v, zoom: Math.min(2.0, v.zoom * 1.12) }))}
-            title="Phóng to (+)"
+            title="Phóng to"
           >
             <ZoomIn size={13} />
           </button>

@@ -193,17 +193,17 @@ export default function MockApiDialog({ projectPath, onClose, onShowToast }: Moc
               <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                 {serverState.running ? 'Server đang hoạt động' : 'Server đã dừng'}
               </div>
-              <div style={{ fontSize: 11, color: 'var(--muted, #94a3b8)' }}>
+              <div style={{ fontSize: 11, color: 'var(--text-3)' }}>
                 {serverState.running ? (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    URL: <code style={{ color: '#38bdf8' }}>{serverState.url}</code>
+                    URL: <code style={{ color: 'var(--color-info-text)' }}>{serverState.url}</code>
                     <button
                       className="btn ghost sm"
                       onClick={copyUrl}
                       style={{ padding: '2px 6px', height: 20, fontSize: 10.5 }}
                       title="Sao chép URL"
                     >
-                      {copied ? <Check size={11} color="#22c55e" /> : <Copy size={11} />} {copied ? 'Đã chép' : 'Chép'}
+                      {copied ? <Check size={11} color="var(--color-success-text)" /> : <Copy size={11} />} {copied ? 'Đã chép' : 'Chép'}
                     </button>
                   </span>
                 ) : (
@@ -214,7 +214,7 @@ export default function MockApiDialog({ projectPath, onClose, onShowToast }: Moc
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <label style={{ fontSize: 11.5, color: 'var(--muted, #94a3b8)' }}>Cổng (Port):</label>
+            <label style={{ fontSize: 11.5, color: 'var(--text-3)' }}>Cổng (Port):</label>
             <input
               type="number"
               min={0}
@@ -226,14 +226,14 @@ export default function MockApiDialog({ projectPath, onClose, onShowToast }: Moc
                 width: 80,
                 height: 28,
                 borderRadius: 4,
-                background: 'var(--panel, #0f172a)',
-                color: 'var(--text, #f8fafc)',
-                border: '1px solid var(--line, #334155)',
+                background: 'var(--panel)',
+                color: 'var(--text)',
+                border: '1px solid var(--line)',
                 padding: '0 8px',
                 fontSize: 12,
               }}
             />
-            <span style={{ fontSize: 10.5, color: 'var(--muted, #64748b)' }}>(0 = tự chọn)</span>
+            <span style={{ fontSize: 10.5, color: 'var(--text-3)' }}>(0 = tự chọn)</span>
           </div>
         </div>
 
@@ -246,7 +246,7 @@ export default function MockApiDialog({ projectPath, onClose, onShowToast }: Moc
               borderRadius: 6,
               background: 'rgba(239, 68, 68, 0.1)',
               border: '1px solid rgba(239, 68, 68, 0.3)',
-              color: '#f87171',
+              color: 'var(--color-error-text)',
               fontSize: 11.5,
               display: 'flex',
               gap: 8,
@@ -285,7 +285,7 @@ export default function MockApiDialog({ projectPath, onClose, onShowToast }: Moc
             }}
           >
             {config.routes.length === 0 ? (
-              <div style={{ textAlign: 'center', padding: '24px 0', color: 'var(--muted, #64748b)', fontSize: 12 }}>
+              <div style={{ textAlign: 'center', padding: '24px 0', color: 'var(--text-3)', fontSize: 12 }}>
                 Chưa có route nào. Nhấn “Thêm Route” để bắt đầu.
               </div>
             ) : (
@@ -369,7 +369,7 @@ export default function MockApiDialog({ projectPath, onClose, onShowToast }: Moc
                     className="btn ghost sm"
                     onClick={() => removeRoute(route.id)}
                     title="Xoá route này"
-                    style={{ height: 28, color: '#f87171' }}
+                    style={{ height: 28, color: 'var(--color-error-text)' }}
                   >
                     <Trash2 size={13} />
                   </button>
@@ -401,10 +401,10 @@ export default function MockApiDialog({ projectPath, onClose, onShowToast }: Moc
               }}
             >
               {[...serverState.calls].reverse().map((c, i) => (
-                <div key={i} style={{ display: 'flex', gap: 10, color: c.status >= 400 ? '#f87171' : '#4ade80' }}>
-                  <span style={{ color: 'var(--muted, #64748b)' }}>{new Date(c.at).toLocaleTimeString()}</span>
+                <div key={i} style={{ display: 'flex', gap: 10, color: c.status >= 400 ? 'var(--color-error-text)' : 'var(--color-success-text)' }}>
+                  <span style={{ color: 'var(--text-3)' }}>{new Date(c.at).toLocaleTimeString()}</span>
                   <span style={{ fontWeight: 600 }}>{c.method}</span>
-                  <span style={{ color: 'var(--text, #f8fafc)' }}>{c.path}</span>
+                  <span style={{ color: 'var(--text)' }}>{c.path}</span>
                   <span style={{ marginLeft: 'auto' }}>→ {c.status}</span>
                 </div>
               ))}

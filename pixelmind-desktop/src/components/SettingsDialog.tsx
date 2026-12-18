@@ -12,7 +12,6 @@ import {
   LayoutGrid,
   Palette,
   Pipette,
-  Plug,
   RotateCcw,
   Search,
   Settings as SettingsIcon,
@@ -21,10 +20,8 @@ import {
   Terminal,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react'
 import type { AppInfo, Settings } from '@shared/types'
-import type { AiStatus, AiTestResult } from '@shared/ai'
 import { api } from '../lib/bridge'
 import Modal from './Modal'
 
@@ -34,13 +31,14 @@ interface SettingsDialogProps {
   storePath: string
   projectCount: number
   isDesktop: boolean
-  /** Dự án đang mở — dùng để đọc .env của dự án và kiểm tra kết nối. */
+  /** Dự án đang mở (giữ tuỳ chọn để tương thích ngược). */
   projectPath?: string
   onUpdate: (patch: Partial<Settings>) => void
   onResetSettings: () => void
   onResetAllData?: () => void
   onClearCache?: () => void
   onOpenDataFolder: () => void
+  onShowToast?: (kind: 'ok' | 'err' | 'info', text: string) => void
   onClose: () => void
 }
 
@@ -84,7 +82,6 @@ const SHORTCUT_GROUPS = [
       { name: 'Bật/tắt thanh bên trái (Sidebar)', keys: ['Ctrl', 'B'] },
       { name: 'Bật/tắt bảng nhật ký dưới (Terminal & Log)', keys: ['Ctrl', 'J'] },
       { name: 'Bật/tắt bảng điều khiển phải (Run & Inspector)', keys: ['Ctrl', 'Alt', 'B'] },
-      { name: 'Chuyển sang màn hình làm việc (Workspace)', keys: ['Ctrl', 'Shift', 'W'] },
       { name: 'Chuyển sang danh sách dự án', keys: ['Ctrl', 'Shift', 'O'] },
     ],
   },
@@ -125,24 +122,22 @@ const SettingsDialog = ({
   storePath,
   projectCount,
   isDesktop,
-  projectPath,
   onUpdate,
   onResetSettings,
   onResetAllData,
   onClearCache,
   onOpenDataFolder,
+  onShowToast,
   onClose,
 }: SettingsDialogProps) => {
   const [tab, setTab] = useState<TabId>('general')
   const [copiedStorePath, setCopiedStorePath] = useState(false)
   const [showDangerConfirm, setShowDangerConfirm] = useState(false)
   const [shortcutFilter, setShortcutFilter] = useState('')
-  const [aiStatus, setAiStatus] = useState<AiStatus | null>(null)
-  const [aiTesting, setAiTesting] = useState(false)
-  const [aiTest, setAiTest] = useState<AiTestResult | null>(null)
   const [deployTokenInput, setDeployTokenInput] = useState('')
   const [hasDeployToken, setHasDeployToken] = useState<boolean | null>(null)
   const [deployTokenMsg, setDeployTokenMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  const [importSettingsMsg, setImportSettingsMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const deployProvider = settings.deployProvider || 'vercel'
@@ -190,69 +185,9 @@ const SettingsDialog = ({
     }
   }
 
-  useEffect(() => {
-    if (tab !== 'ai') return
-    let alive = true
-    void api.ai
-      .status(projectPath)
-      .then((next) => {
-        if (alive) setAiStatus(next)
-      })
-      .catch(() => {
-        if (alive) setAiStatus(null)
-      })
-    return () => {
-      alive = false
-    }
-  }, [tab, projectPath])
-
-  const runAiTest = async () => {
-    setAiTesting(true)
-    setAiTest(null)
-    try {
-      const [result, nextStatus] = await Promise.all([
-        api.ai.test(projectPath),
-        api.ai.status(projectPath).catch(() => null),
-      ])
-      setAiTest(result)
-      if (nextStatus) setAiStatus(nextStatus)
-    } catch (error) {
-      setAiTest({
-        ok: false,
-        message: error instanceof Error ? error.message : 'Không kiểm tra được kết nối.',
-        latencyMs: 0,
-      })
-    } finally {
-      setAiTesting(false)
-    }
-  }
-
-  const setProvider = (provider: 'openai' | 'ollama' | 'gemini') => {
-    const current = settings.aiProvider ?? 'openai'
-    if (provider === current) return
-    const next =
-      provider === 'ollama'
-        ? {
-            aiBaseUrl: `${(settings.aiOllamaUrl || 'http://localhost:11434').replace(/\/+$/, '')}/v1`,
-            aiModel: settings.aiOllamaModel || 'qwen2.5-coder',
-          }
-        : provider === 'gemini'
-          ? {
-              aiBaseUrl:
-                settings.aiGeminiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta/openai',
-              aiModel: settings.aiGeminiModel || 'gemini-3.5-flash-lite',
-            }
-          : {
-              aiBaseUrl: settings.aiOpenaiBaseUrl || 'https://api.openai.com/v1',
-              aiModel: settings.aiOpenaiModel || 'gpt-4o-mini',
-            }
-    onUpdate({ aiProvider: provider, ...next })
-    setAiTest(null)
-    void api.ai.status(projectPath).then(setAiStatus).catch(() => undefined)
-  }
-
-  const toggle = (key: keyof Settings) => {
-    onUpdate({ [key]: !settings[key] } as Partial<Settings>)
+  const toggle = (key: keyof Settings, defaultValue = false) => {
+    const current = defaultValue ? settings[key] !== false : Boolean(settings[key])
+    onUpdate({ [key]: !current } as Partial<Settings>)
   }
 
   const handleCopyPath = async () => {
@@ -281,14 +216,31 @@ const SettingsDialog = ({
   const handleImportSettings = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
+    setImportSettingsMsg(null)
     const reader = new FileReader()
     reader.onload = (event) => {
       try {
-        const parsed = JSON.parse(event.target?.result as string) as Partial<Settings>
-        if (typeof parsed === 'object' && parsed !== null) {
-          onUpdate(parsed)
+        const parsed: unknown = JSON.parse(String(event.target?.result ?? ''))
+        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+          const msg = 'Tệp JSON không hợp lệ: cần chứa một đối tượng cấu hình cài đặt.'
+          setImportSettingsMsg({ kind: 'err', text: msg })
+          onShowToast?.('err', msg)
+          return
         }
-      } catch {}
+        onUpdate(parsed as Partial<Settings>)
+        const okMsg = `Đã nhập cài đặt thành công từ “${file.name}”.`
+        setImportSettingsMsg({ kind: 'ok', text: okMsg })
+        onShowToast?.('ok', okMsg)
+      } catch (err) {
+        const msg = `Không thể nhập tệp cài đặt JSON: ${err instanceof Error ? err.message : 'Định dạng không hợp lệ.'}`
+        setImportSettingsMsg({ kind: 'err', text: msg })
+        onShowToast?.('err', msg)
+      }
+    }
+    reader.onerror = () => {
+      const msg = 'Không thể đọc tệp cài đặt đã chọn.'
+      setImportSettingsMsg({ kind: 'err', text: msg })
+      onShowToast?.('err', msg)
     }
     reader.readAsText(file)
     e.target.value = ''
@@ -404,7 +356,7 @@ const SettingsDialog = ({
                 <div className="pm-setting__ctrl">
                   <button
                     className={`pm-switch ${settings.autoSave !== false ? 'on' : ''}`}
-                    onClick={() => toggle('autoSave')}
+                    onClick={() => toggle('autoSave', true)}
                     aria-label="Tự động lưu"
                   />
                 </div>
@@ -441,7 +393,7 @@ const SettingsDialog = ({
                 <div className="pm-setting__ctrl">
                   <button
                     className={`pm-switch ${settings.confirmQuitRunning !== false ? 'on' : ''}`}
-                    onClick={() => toggle('confirmQuitRunning')}
+                    onClick={() => toggle('confirmQuitRunning', true)}
                     aria-label="Xác nhận khi thoát"
                   />
                 </div>
@@ -639,7 +591,7 @@ const SettingsDialog = ({
                 <div className="pm-setting__ctrl">
                   <button
                     className={`pm-switch ${settings.canvasGrid !== false ? 'on' : ''}`}
-                    onClick={() => toggle('canvasGrid')}
+                    onClick={() => toggle('canvasGrid', true)}
                     aria-label="Lưới chấm nền Canvas"
                   />
                 </div>
@@ -653,7 +605,7 @@ const SettingsDialog = ({
                 <div className="pm-setting__ctrl">
                   <button
                     className={`pm-switch ${settings.smartGuides !== false ? 'on' : ''}`}
-                    onClick={() => toggle('smartGuides')}
+                    onClick={() => toggle('smartGuides', true)}
                     aria-label="Thước đo thông minh"
                   />
                 </div>
@@ -667,7 +619,7 @@ const SettingsDialog = ({
                 <div className="pm-setting__ctrl">
                   <button
                     className={`pm-switch ${settings.hoverOutline !== false ? 'on' : ''}`}
-                    onClick={() => toggle('hoverOutline')}
+                    onClick={() => toggle('hoverOutline', true)}
                     aria-label="Viền bao định vị"
                   />
                 </div>
@@ -681,7 +633,7 @@ const SettingsDialog = ({
                 <div className="pm-setting__ctrl">
                   <button
                     className={`pm-switch ${settings.syncCanvasToTree !== false ? 'on' : ''}`}
-                    onClick={() => toggle('syncCanvasToTree')}
+                    onClick={() => toggle('syncCanvasToTree', true)}
                     aria-label="Đồng bộ vị trí cây"
                   />
                 </div>
@@ -760,7 +712,7 @@ const SettingsDialog = ({
                 <div className="pm-setting__ctrl">
                   <button
                     className={`pm-switch ${settings.clearConsoleOnRun !== false ? 'on' : ''}`}
-                    onClick={() => toggle('clearConsoleOnRun')}
+                    onClick={() => toggle('clearConsoleOnRun', true)}
                     aria-label="Tự động làm sạch log"
                   />
                 </div>
@@ -958,214 +910,28 @@ const SettingsDialog = ({
           )}
 
           {/* ═══════════════════════════════════════════════
-              TAB 5: TRỢ LÝ AI (AI GATEWAY)
+              TAB 5: TRỢ LÝ AI (SINGLE SOURCE OF TRUTH → CẦU NỐI)
               ═══════════════════════════════════════════════ */}
           {tab === 'ai' && (
             <>
-              <h3>Trợ lý AI &amp; AI Gateway</h3>
+              <h3>Trợ lý AI &amp; Cầu nối</h3>
               <p className="pm-desc">
-                PixelMind dùng giao thức OpenAI-compatible cho cả API cloud và Ollama local. Khoá API
-                chỉ được đọc trong main process từ biến môi trường hoặc tệp <code>.env</code> — không
-                lưu vào cài đặt và không bao giờ gửi xuống giao diện.
+                Mọi cấu hình nhà cung cấp AI, khoá API, model và tham số sinh mã được quản lý tập trung tại một nguồn duy nhất để tránh xung đột.
               </p>
 
-              <div className="pm-setting">
-                <div className="pm-setting__txt">
-                  <b>Nhà cung cấp</b>
-                  <span>Mỗi nhà cung cấp lưu riêng Base URL và model tuỳ chỉnh của bạn.</span>
-                </div>
-                <div className="pm-setting__ctrl">
-                  <div className="pm-segmented">
-                    <button
-                      className={(settings.aiProvider ?? 'openai') === 'openai' ? 'on' : ''}
-                      onClick={() => setProvider('openai')}
-                    >
-                      OpenAI-compatible
-                    </button>
-                    <button
-                      className={settings.aiProvider === 'gemini' ? 'on' : ''}
-                      onClick={() => setProvider('gemini')}
-                    >
-                      Google Gemini / AI Studio
-                    </button>
-                    <button
-                      className={settings.aiProvider === 'ollama' ? 'on' : ''}
-                      onClick={() => setProvider('ollama')}
-                    >
-                      Ollama Local
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div className="pm-setting">
-                <div className="pm-setting__txt">
-                  <b>Base URL</b>
-                  <span>Thường kết thúc bằng <code>/v1</code>. Ví dụ Ollama: http://localhost:11434/v1</span>
-                </div>
-                <div className="pm-setting__ctrl">
-                  <input
-                    className="pm-input mono"
-                    style={{ width: 280 }}
-                    value={settings.aiBaseUrl ?? 'https://api.openai.com/v1'}
-                    placeholder="https://api.openai.com/v1"
-                    onChange={(e) => {
-                      onUpdate({ aiBaseUrl: e.target.value })
-                      setAiTest(null)
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="pm-setting">
-                <div className="pm-setting__txt">
-                  <b>Model</b>
-                  <span>Tên model gửi tới endpoint Chat Completions.</span>
-                </div>
-                <div className="pm-setting__ctrl">
-                  <input
-                    className="pm-input mono"
-                    style={{ width: 220 }}
-                    value={settings.aiModel ?? 'gpt-4o-mini'}
-                    placeholder="gpt-4o-mini"
-                    onChange={(e) => {
-                      onUpdate({ aiModel: e.target.value })
-                      setAiTest(null)
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="pm-setting">
-                <div className="pm-setting__txt">
-                  <b>Temperature</b>
-                  <span>0 = ổn định, 2 = sáng tạo. Nên dùng 0.1–0.3 cho sửa mã nguồn.</span>
-                </div>
-                <div className="pm-setting__ctrl" style={{ gap: 8 }}>
-                  <input
-                    type="range"
-                    min={0}
-                    max={2}
-                    step={0.05}
-                    value={settings.aiTemperature ?? 0.2}
-                    onChange={(e) => onUpdate({ aiTemperature: Number(e.target.value) })}
-                    style={{ accentColor: 'var(--accent)', width: 110 }}
-                  />
-                  <span className="pm-range-val">{(settings.aiTemperature ?? 0.2).toFixed(2)}</span>
-                </div>
-              </div>
-
-              <div className="pm-setting">
-                <div className="pm-setting__txt">
-                  <b>Max tokens</b>
-                  <span>Giới hạn độ dài phản hồi của model (256–32768).</span>
-                </div>
-                <div className="pm-setting__ctrl">
-                  <input
-                    className="pm-input"
-                    type="number"
-                    min={256}
-                    max={32768}
-                    step={256}
-                    style={{ width: 120 }}
-                    value={settings.aiMaxTokens ?? 8192}
-                    onChange={(e) => onUpdate({ aiMaxTokens: Number(e.target.value) })}
-                  />
-                </div>
-              </div>
-
-              <div className="pm-guide__card" style={{ marginTop: 14 }}>
+              <div className="pm-guide__card" style={{ marginTop: 10 }}>
                 <b style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Plug size={13} color="var(--accent)" /> Trạng thái khoá API
+                  <Sparkles size={13} color="var(--accent)" /> Thiết lập tại Trợ lý AI → tab Cầu nối
                 </b>
-                <p style={{ margin: '6px 0 0', lineHeight: 1.6 }}>
-                  {aiStatus?.key.present ? (
-                    <>
-                      Đã tìm thấy khoá <code>{aiStatus.key.masked}</code> từ{' '}
-                      <b>
-                        {aiStatus.key.source === 'process-env'
-                          ? 'biến môi trường'
-                          : aiStatus.key.source === 'user-data-env'
-                            ? 'pixelmind.env (userData)'
-                            : '.env của dự án'}
-                      </b>
-                      .
-                      {aiStatus.key.envFile && (
-                        <>
-                          <br />
-                          <span className="mono" style={{ fontSize: 10, color: 'var(--text-3)' }}>
-                            {aiStatus.key.envFile}
-                          </span>
-                        </>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      Chưa có khoá. Đặt <code>PIXELMIND_AI_KEY</code> trong biến môi trường, hoặc tạo
-                      tệp <code>pixelmind.env</code> trong thư mục dữ liệu ứng dụng, hoặc <code>.env</code>{' '}
-                      của dự án (chỉ dùng khi chạy với dự án đang mở).
-                    </>
-                  )}
+                <p style={{ margin: '8px 0 0', lineHeight: 1.6 }}>
+                  Hãy mở bảng <b>Trợ lý AI</b> ở thanh công cụ bên phải và chuyển sang tab <b>Cầu nối</b> để cấu hình đầy đủ:
                 </p>
-                <p style={{ margin: '6px 0 0', lineHeight: 1.6, color: 'var(--text-3)', fontSize: 11 }}>
-                  Thứ tự ưu tiên: biến môi trường → pixelmind.env → .env của dự án. Khoá không được
-                  ghi vào pixelmind-store.json.
-                </p>
+                <ul style={{ margin: '8px 0 0', paddingLeft: 18, lineHeight: 1.7, color: 'var(--text-2)', fontSize: 12 }}>
+                  <li>Chọn nhà cung cấp AI (OpenAI, Google Gemini, Ollama local hoặc endpoint OpenAI-compatible).</li>
+                  <li>Nhập và lưu khoá API an toàn, chọn model mặc định và tinh chỉnh Temperature / Max tokens.</li>
+                  <li>Kiểm tra kết nối trực tiếp và theo dõi trạng thái cầu nối AI theo thời gian thực.</li>
+                </ul>
               </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 }}>
-                <button className="btn primary" onClick={() => void runAiTest()} disabled={aiTesting}>
-                  {aiTesting ? <RotateCcw size={12} className="pm-spin" /> : <Plug size={12} />}
-                  {aiTesting ? 'Đang kiểm tra…' : 'Kiểm tra kết nối'}
-                </button>
-                {aiTest && (
-                  <span
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      fontSize: 11,
-                      fontWeight: 600,
-                      color: aiTest.ok ? '#10b981' : '#ef4444',
-                    }}
-                  >
-                    {aiTest.ok ? <Check size={12} /> : <X size={12} />}
-                    {aiTest.ok ? 'OK' : 'Fail'} · {aiTest.latencyMs}ms
-                  </span>
-                )}
-              </div>
-
-              {aiTest && (
-                <div
-                  style={{
-                    marginTop: 8,
-                    padding: '8px 10px',
-                    borderRadius: 8,
-                    fontSize: 11,
-                    lineHeight: 1.6,
-                    border: `1px solid ${aiTest.ok ? 'rgba(16,185,129,.35)' : 'rgba(239,68,68,.35)'}`,
-                    background: aiTest.ok ? 'rgba(16,185,129,.08)' : 'rgba(239,68,68,.08)',
-                  }}
-                >
-                  {aiTest.message}
-                  {aiTest.models && aiTest.models.length > 0 && (
-                    <div style={{ marginTop: 4, color: 'var(--text-3)' }}>
-                      Model khả dụng: {aiTest.models.slice(0, 8).join(', ')}
-                      {aiTest.models.length > 8 ? '…' : ''}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {aiStatus && !aiStatus.configured && (
-                <div
-                  className="pm-console-warn"
-                  style={{ marginTop: 10, display: 'flex', gap: 6, alignItems: 'flex-start' }}
-                >
-                  <AlertTriangle size={12} />
-                  <span>{aiStatus.error ?? 'AI Gateway chưa sẵn sàng.'}</span>
-                </div>
-              )}
             </>
           )}
 
@@ -1186,7 +952,7 @@ const SettingsDialog = ({
                     onClick={handleCopyPath}
                     title="Sao chép đường dẫn vào clipboard"
                   >
-                    {copiedStorePath ? <Check size={12} color="#10b981" /> : <Copy size={12} />}
+                    {copiedStorePath ? <Check size={12} color="var(--color-success-text)" /> : <Copy size={12} />}
                   </button>
                   <button className="btn" onClick={onOpenDataFolder} title="Mở thư mục trong Windows Explorer">
                     <FolderOpen size={12} /> Mở thư mục
@@ -1206,7 +972,7 @@ const SettingsDialog = ({
               </div>
 
               <h4 style={{ margin: '16px 0 8px', fontSize: 12 }}>Sao lưu & Phục hồi Cài đặt</h4>
-              <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+              <div style={{ display: 'flex', gap: 8, marginBottom: importSettingsMsg ? 8 : 14 }}>
                 <button className="btn" onClick={handleExportSettings}>
                   <Download size={12} /> Xuất cài đặt (JSON)
                 </button>
@@ -1221,6 +987,21 @@ const SettingsDialog = ({
                   onChange={handleImportSettings}
                 />
               </div>
+              {importSettingsMsg && (
+                <div
+                  role={importSettingsMsg.kind === 'err' ? 'alert' : 'status'}
+                  style={{
+                    marginBottom: 14,
+                    fontSize: 11.5,
+                    color:
+                      importSettingsMsg.kind === 'err'
+                        ? 'var(--color-error-text)'
+                        : 'var(--color-success-text)',
+                  }}
+                >
+                  {importSettingsMsg.text}
+                </div>
+              )}
 
               {onClearCache && (
                 <div className="pm-setting">
@@ -1270,7 +1051,7 @@ const SettingsDialog = ({
                   </button>
                 ) : (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: 11, color: '#ef4444', fontWeight: 600 }}>
+                    <span style={{ fontSize: 11, color: 'var(--color-error-text)', fontWeight: 600 }}>
                       Bạn có chắc chắn muốn xóa toàn bộ?
                     </span>
                     <button
@@ -1353,27 +1134,43 @@ const SettingsDialog = ({
                 )}
               </div>
 
-              {filteredShortcuts.map((group) => (
-                <div key={group.title} className="pm-shortcuts-group">
-                  <h5>{group.title}</h5>
-                  <table className="pm-shortcuts" style={{ width: '100%' }}>
-                    <tbody>
-                      {group.items.map((item) => (
-                        <tr key={item.name}>
-                          <td style={{ width: '60%' }}>{item.name}</td>
-                          <td style={{ textAlign: 'right' }}>
-                            {item.keys.map((k) => (
-                              <span key={k} className="pm-kbd" style={{ marginLeft: 3 }}>
-                                {k}
-                              </span>
-                            ))}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+              {filteredShortcuts.length === 0 ? (
+                <div
+                  style={{
+                    padding: '20px 12px',
+                    textAlign: 'center',
+                    fontSize: 12,
+                    color: 'var(--text-3)',
+                    border: '1px dashed var(--line)',
+                    borderRadius: 8,
+                    marginTop: 8,
+                  }}
+                >
+                  Không tìm thấy phím tắt nào khớp với “{shortcutFilter.trim()}”.
                 </div>
-              ))}
+              ) : (
+                filteredShortcuts.map((group) => (
+                  <div key={group.title} className="pm-shortcuts-group">
+                    <h5>{group.title}</h5>
+                    <table className="pm-shortcuts" style={{ width: '100%' }}>
+                      <tbody>
+                        {group.items.map((item) => (
+                          <tr key={item.name}>
+                            <td style={{ width: '60%' }}>{item.name}</td>
+                            <td style={{ textAlign: 'right' }}>
+                              {item.keys.map((k) => (
+                                <span key={k} className="pm-kbd" style={{ marginLeft: 3 }}>
+                                  {k}
+                                </span>
+                              ))}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ))
+              )}
             </>
           )}
         </div>

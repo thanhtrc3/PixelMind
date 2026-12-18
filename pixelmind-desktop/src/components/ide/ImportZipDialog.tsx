@@ -197,7 +197,7 @@ const ImportZipDialog = ({
         </>
       }
     >
-      <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, width: '100%' }}>
+      <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, width: '100%', overflowY: 'auto', maxHeight: '100%', minHeight: 0 }}>
         <label className="pm-form-label">
           Tệp ZIP của dự án
           <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
@@ -359,7 +359,7 @@ const ImportZipDialog = ({
           </div>
         )}
 
-        {errorMsg && (
+        {errorMsg && !(inspection && !inspection.ok) && (
           <div className="pm-template-error" role="alert">
             <ShieldAlert size={13} style={{ verticalAlign: '-2px', marginRight: 4 }} />
             {errorMsg}

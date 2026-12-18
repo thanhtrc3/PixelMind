@@ -335,7 +335,10 @@ export const CssVariablesCard: React.FC<CssVariablesCardProps> = ({
                   type="submit"
                   className="btn primary"
                   style={{ fontSize: 11, padding: '3px 10px' }}
-                  disabled={!newVarName.trim() || !newVarValue.trim()}
+                  disabled={
+                    (newVarName.trim().startsWith('--') ? newVarName.trim().length <= 2 : !newVarName.trim()) ||
+                    !newVarValue.trim()
+                  }
                 >
                   Lưu biến
                 </button>
@@ -529,7 +532,7 @@ export const CssVariablesCard: React.FC<CssVariablesCardProps> = ({
                 </div>
 
                 {filteredTokenList.length === 0 && filteredVariablesList.length === 0 ? (
-                  <div style={{ fontSize: 11.5, color: 'var(--text-3)', padding: '12px 6px', textAlign: 'center', background: '#0f1219', borderRadius: 6 }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-3)', padding: '12px 6px', textAlign: 'center', background: 'var(--bg-inset)', borderRadius: 6 }}>
                     Không có token hoặc biến nào thuộc loại {selectedPropMeta.category === 'color' ? 'màu sắc' : selectedPropMeta.label.split(' ')[0]}.
                     <button
                       type="button"

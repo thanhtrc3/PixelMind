@@ -717,7 +717,6 @@ export const AiBridgesTab = ({
                 if (e.key === 'Enter') void handleSaveCloudSettings()
               }}
               placeholder={PROVIDER_PRESETS[cloudProvider].defaultModel}
-              list="pm-ai-cloud-models"
             />
             {cloudModels.length > 0 && (
               <select
@@ -782,10 +781,10 @@ export const AiBridgesTab = ({
             </div>
           </div>
 
-          <div className="pm-ai-inline-row" style={{ justifyContent: 'space-between', marginTop: 4 }}>
-            <button type="button" className="btn xs" onClick={() => void handleSaveCloudSettings()}>
-              Lưu cấu hình
-            </button>
+          <div className="pm-ai-inline-row" style={{ justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
+            <span className="pm-ai-muted" style={{ fontSize: 10 }}>
+              Tự động lưu
+            </span>
             <button
               type="button"
               className="btn xs primary"

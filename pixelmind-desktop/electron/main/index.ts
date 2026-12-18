@@ -43,6 +43,13 @@ import { readStore, patchStore, patchProject, appendActivity, updateSettings, re
 import { startShareServer, stopShareServer, startShareTunnel, syncShareComments } from './shareServer'
 import { findRelatedSources, pickCandidateByOccurrence } from './elementSources'
 import {
+  addNavigation,
+  detectFlavor,
+  forceUnlinkAttrs,
+  removeNavigation,
+  resolveAspNavTarget,
+} from './navSync'
+import {
   addDevScriptToPkg,
   createIndexHtmlFile,
   detectProject,
@@ -4443,8 +4450,19 @@ function getInspectorScript(isActive: boolean) {
         try {
           var uhEl = (e.data.anchorKey && mpcMatched[e.data.anchorKey]) ? mpcMatched[e.data.anchorKey].el : null;
           if (!uhEl && e.data.elementId) uhEl = document.getElementById(String(e.data.elementId));
+          if (!uhEl && e.data.text) {
+            var wantText = String(e.data.text).trim().toLowerCase();
+            var wantTag = e.data.tagName ? String(e.data.tagName).toLowerCase() : '';
+            var candidates = document.querySelectorAll(wantTag || 'a, button, [role="button"]');
+            for (var ui = 0; ui < candidates.length; ui++) {
+              if ((candidates[ui].textContent || '').trim().toLowerCase() === wantText) {
+                uhEl = candidates[ui];
+                break;
+              }
+            }
+          }
           if (uhEl) {
-            if (e.data.href !== undefined) uhEl.setAttribute('href', String(e.data.href));
+            if (e.data.href !== undefined && uhEl.tagName === 'A') uhEl.setAttribute('href', String(e.data.href));
             if (e.data.dataRoute === null) uhEl.removeAttribute('data-route');
             else if (e.data.dataRoute !== undefined) uhEl.setAttribute('data-route', String(e.data.dataRoute));
           }
@@ -7411,260 +7429,6 @@ function pickSourceTag(
   return bestScore >= 40 ? best : null
 }
 
-interface AttrMatch {
-  fullStart: number
-  fullEnd: number
-  value: string
-}
-
-function findStaticAttr(attrs: string, name: string): AttrMatch | null {
-  const re = new RegExp(`\\b${name}\\s*=\\s*(["'])([\\s\\S]*?)\\1`, 'i')
-  const m = re.exec(attrs)
-  if (!m) return null
-  return { fullStart: m.index, fullEnd: m.index + m[0].length, value: m[2] }
-}
-
-function findBracedAttr(attrs: string, name: string): AttrMatch | null {
-  const re = new RegExp(`\\b${name}\\s*=\\s*\\{`, 'i')
-  const m = re.exec(attrs)
-  if (!m) return null
-  let i = m.index + m[0].length
-  let depth = 1
-  let quote: string | null = null
-  while (i < attrs.length) {
-    const ch = attrs[i]
-    if (quote) {
-      if (ch === quote && attrs[i - 1] !== '\\') quote = null
-    } else if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch
-    } else if (ch === '{') {
-      depth++
-    } else if (ch === '}') {
-      depth--
-      if (depth === 0) {
-        return {
-          fullStart: m.index,
-          fullEnd: i + 1,
-          value: attrs.slice(m.index + m[0].length, i),
-        }
-      }
-    }
-    i++
-  }
-  return null
-}
-
-function setStaticAttr(attrs: string, name: string, value: string): string | null {
-  const found = findStaticAttr(attrs, name)
-  if (!found) return null
-  return `${attrs.slice(0, found.fullStart)}${name}="${value}"${attrs.slice(found.fullEnd)}`
-}
-
-function upsertStaticAttr(attrs: string, name: string, value: string): string {
-  const updated = setStaticAttr(attrs, name, value)
-  if (updated !== null) return updated
-  return `${attrs.trimEnd()} ${name}="${value}"`
-}
-
-function removeStaticAttr(attrs: string, name: string): string {
-  const found = findStaticAttr(attrs, name)
-  if (!found) return attrs
-  return attrs.slice(0, found.fullStart) + attrs.slice(found.fullEnd)
-}
-
-/** Tách route kiểu ASP.NET MVC (/Home/Profile hoặc /Profile) thành controller/action/id. */
-function routeToAspAction(route: string): { controller: string; action: string; id?: string } {
-  const parts = routeCore(route).split('/').filter(Boolean)
-  if (parts.length === 0) return { controller: 'Home', action: 'Index' }
-  if (parts.length === 1) {
-    const single = parts[0]
-    if (single.toLowerCase() === 'home') return { controller: 'Home', action: 'Index' }
-    // Với các route tầng 1 như /Lobby, /Leaderboard, /Profile, /Privacy, /Room -> controller mặc định là Home
-    return { controller: 'Home', action: single }
-  }
-  return { controller: parts[0], action: parts[1], id: parts[2] }
-}
-
-function hasAspNavigation(attrs: string): boolean {
-  return /\basp-(action|controller|area|route-[\w-]+)\s*=/i.test(attrs)
-}
-
-/** Ghi đè điều hướng ASP.NET Tag Helper (asp-controller/asp-action). */
-function setAspNavigation(attrs: string, route: string): string {
-  const { controller, action, id } = routeToAspAction(route)
-  let result = attrs
-  result = removeStaticAttr(result, 'asp-action')
-  result = removeStaticAttr(result, 'asp-controller')
-  result = removeStaticAttr(result, 'asp-area')
-  result = removeStaticAttr(result, 'href')
-  result = result.replace(/\s*asp-route-[\w-]+\s*=\s*(["'])[\s\S]*?\1/gi, '')
-  result = upsertStaticAttr(result, 'asp-area', '')
-  result = upsertStaticAttr(result, 'asp-controller', controller)
-  result = upsertStaticAttr(result, 'asp-action', action)
-  if (id) result = upsertStaticAttr(result, 'asp-route-id', id)
-  return result
-}
-
-/** Xoá điều hướng ASP.NET nếu nó đang trỏ tới route cần ngắt. */
-function removeAspNavigation(attrs: string, route: string): string {
-  const { controller, action } = routeToAspAction(route)
-  const routeParts = routeCore(route).toLowerCase().split('/').filter(Boolean)
-  const targetActionName = routeParts.pop() || action.toLowerCase()
-
-  const aspAction = findStaticAttr(attrs, 'asp-action')
-  if (!aspAction) return attrs
-
-  const currentAction = aspAction.value.trim().toLowerCase()
-  const matchesAction =
-    currentAction === action.toLowerCase() ||
-    currentAction === targetActionName ||
-    (routeParts.length > 0 && routeParts.includes(currentAction))
-
-  if (!matchesAction) return attrs
-
-  const aspController = findStaticAttr(attrs, 'asp-controller')
-  if (aspController && controller && controller.toLowerCase() !== 'home') {
-    if (aspController.value.trim().toLowerCase() !== controller.toLowerCase()) {
-      return attrs
-    }
-  }
-
-  let result = attrs
-  result = removeStaticAttr(result, 'asp-action')
-  result = removeStaticAttr(result, 'asp-controller')
-  result = removeStaticAttr(result, 'asp-area')
-  result = result.replace(/\s*asp-route-[\w-]+\s*=\s*(["'])[\s\S]*?\1/gi, '')
-  // Không để lại href trỏ tới trang cũ
-  const href = findStaticAttr(result, 'href')
-  if (href) result = setStaticAttr(result, 'href', '#') ?? result
-  else result = `${result.trimEnd()} href="#"`
-  return result
-}
-
-function routeCore(route: string): string {
-  const clean = (route || '').split(/[?#]/)[0].trim()
-  return clean.length > 1 ? clean.replace(/\/+$/, '') : '/'
-}
-
-function handlerPointsTo(handler: string, route: string): boolean {
-  const core = routeCore(route).toLowerCase()
-  const lower = handler.toLowerCase()
-  if (core === '/') return lower.includes("'/'") || lower.includes('"/"')
-  const last = core.split('/').filter(Boolean).pop() || ''
-  return lower.includes(core) || (last.length >= 2 && lower.includes(last))
-}
-
-function handlerHasNavigation(handler: string): boolean {
-  return /navigate\s*\(|history\.(push|replace)\s*\(|location\.(href|assign|replace)|router\.(push|replace)|routerLink/i.test(
-    handler
-  )
-}
-
-function replaceRouteInHandler(handler: string, route: string): string | null {
-  const re = /(["'`])(\/[^"'`]*|#[^"'`]*)\1/
-  if (!re.test(handler)) return null
-  return handler.replace(re, (_m, quote: string) => `${quote}${route}${quote}`)
-}
-
-type SourceFlavor = 'jsx' | 'html' | 'vue' | 'svelte' | 'razor'
-
-function detectFlavor(fullPath: string): SourceFlavor {
-  const lower = fullPath.toLowerCase()
-  if (lower.endsWith('.cshtml') || lower.endsWith('.razor')) return 'razor'
-  if (lower.endsWith('.vue')) return 'vue'
-  if (lower.endsWith('.svelte')) return 'svelte'
-  if (lower.endsWith('.tsx') || lower.endsWith('.jsx') || lower.endsWith('.ts') || lower.endsWith('.js')) return 'jsx'
-  return 'html'
-}
-
-function addNavigation(attrs: string, tagName: string, route: string, flavor: SourceFlavor): string {
-  // Dự án ASP.NET MVC/Razor (.cshtml, .razor) hoặc đã có Tag Helper asp-*
-  if (flavor === 'razor' || hasAspNavigation(attrs)) {
-    return setAspNavigation(attrs, route)
-  }
-
-  const lower = tagName.toLowerCase()
-  const preferredAttr =
-    ['link', 'navlink', 'routerlink', 'router-link', 'nuxt-link'].includes(lower)
-      ? 'to'
-      : lower === 'a'
-        ? 'href'
-        : null
-
-  if (preferredAttr) {
-    const set = setStaticAttr(attrs, preferredAttr, route)
-    if (set !== null) return set
-    for (const name of ['href', 'to', 'data-route']) {
-      const existing = setStaticAttr(attrs, name, route)
-      if (existing !== null) return existing
-      const braced = findBracedAttr(attrs, name)
-      if (braced) {
-        return `${attrs.slice(0, braced.fullStart)}${name}="${route}"${attrs.slice(braced.fullEnd)}`
-      }
-    }
-    return `${attrs} ${preferredAttr}="${route}"`
-  }
-
-  // Nút bấm / phần tử không có thuộc tính điều hướng: gắn handler chuyển trang
-  const jsxHandler = flavor === 'jsx' || flavor === 'svelte'
-  const clickAttr = flavor === 'jsx' ? 'onClick' : flavor === 'vue' ? '@click' : flavor === 'svelte' ? 'on:click' : 'onclick'
-
-  const braced = findBracedAttr(attrs, clickAttr)
-  if (braced) {
-    const replaced = replaceRouteInHandler(braced.value, route)
-    const nextValue =
-      replaced !== null ? replaced : `${braced.value.replace(/\s*$/, '')}; window.location.href = '${route}'`
-    return `${attrs.slice(0, braced.fullStart)}${clickAttr}={${nextValue}}${attrs.slice(braced.fullEnd)}`
-  }
-
-  const staticH = findStaticAttr(attrs, clickAttr)
-  if (staticH) {
-    const replaced = replaceRouteInHandler(staticH.value, route)
-    const nextValue =
-      replaced !== null ? replaced : `${staticH.value.replace(/\s*;?\s*$/, '')};window.location.href='${route}'`
-    return `${attrs.slice(0, staticH.fullStart)}${clickAttr}="${nextValue}"${attrs.slice(staticH.fullEnd)}`
-  }
-
-  if (jsxHandler) {
-    return `${attrs} ${clickAttr}={() => { window.location.href = '${route}' }}`
-  }
-  if (flavor === 'vue') {
-    return `${attrs} @click="window.location.href = '${route}'"`
-  }
-  return `${attrs} onclick="window.location.href='${route}'"`
-}
-
-function removeNavigation(attrs: string, route: string): string {
-  let result = attrs
-
-  // Dự án ASP.NET MVC/Razor: gỡ Tag Helper đang trỏ tới trang này
-  result = removeAspNavigation(result, route)
-
-  const handlerNames = ['onClick', 'onclick', '@click', 'on:click', 'v-on:click']
-
-  for (const name of handlerNames) {
-    const braced = findBracedAttr(result, name)
-    if (braced && handlerHasNavigation(braced.value) && handlerPointsTo(braced.value, route)) {
-      result = result.slice(0, braced.fullStart) + result.slice(braced.fullEnd)
-      continue
-    }
-    const staticH = findStaticAttr(result, name)
-    if (staticH && handlerHasNavigation(staticH.value) && handlerPointsTo(staticH.value, route)) {
-      result = result.slice(0, staticH.fullStart) + result.slice(staticH.fullEnd)
-    }
-  }
-
-  for (const name of ['href', 'to', 'data-route']) {
-    const found = findStaticAttr(result, name)
-    if (found && routeCore(found.value).toLowerCase() === routeCore(route).toLowerCase()) {
-      result = `${result.slice(0, found.fullStart)}${name}="#"${result.slice(found.fullEnd)}`
-    }
-  }
-
-  // Dọn khoảng trắng thừa sau khi bỏ thuộc tính
-  return result.replace(/[ \t]{2,}/g, ' ').replace(/\s+$/, '')
-}
-
 ipcMain.handle(
   'inspect:sync-nav',
   async (
@@ -7710,20 +7474,18 @@ ipcMain.handle(
 
       const flavor = detectFlavor(loc.fullPath)
       const attrs = content.slice(tag.attrsStart, tag.attrsEnd)
+      const aspTarget =
+        flavor === 'cshtml' || /\basp-(action|controller|area|page)/i.test(attrs)
+          ? await resolveAspNavTarget(safeProjectPath, payload.targetRoute)
+          : undefined
       const nextAttrs =
         payload.action === 'link'
-          ? addNavigation(attrs, tag.name, payload.targetRoute, flavor)
-          : removeNavigation(attrs, payload.targetRoute)
+          ? addNavigation(attrs, tag.name, payload.targetRoute, flavor, aspTarget)
+          : removeNavigation(attrs, payload.targetRoute, tag.name, aspTarget)
 
       let finalAttrs = nextAttrs
       if (finalAttrs === attrs && payload.action === 'unlink') {
-        // Fallback dứt điểm cho thao tác xoá dây: gỡ mọi liên kết điều hướng dù cú pháp biến thể
-        let forced = removeStaticAttr(attrs, 'asp-action')
-        forced = removeStaticAttr(forced, 'asp-controller')
-        forced = removeStaticAttr(forced, 'asp-area')
-        const href = findStaticAttr(forced, 'href')
-        if (href) forced = setStaticAttr(forced, 'href', '#') ?? forced
-        else forced = `${forced.trimEnd()} href="#"`
+        const forced = forceUnlinkAttrs(attrs, tag.name)
         if (forced !== attrs) {
           finalAttrs = forced
         }

@@ -99,7 +99,7 @@ function getControlIcon(element: ToolboxElement): LucideIcon {
 }
 
 const COMMON_CONTROL_IDS = [
-  'button-primary',
+  'btn-primary',
   'form-input',
   'form-checkbox',
   'form-select',
@@ -109,7 +109,7 @@ const COMMON_CONTROL_IDS = [
   'layout-section',
   'data-card',
   'nav-link',
-  'utility-image',
+  'util-image',
 ]
 
 const VS_SECTIONS: { id: string; label: string; groupKey?: ToolboxGroupId }[] = [
@@ -164,7 +164,7 @@ function projectToDragItem(component: ProjectComponent): ToolboxDragItem {
 
 const ElementCatalogPanel = ({ onShowToast, onNeedPreview }: Pick<ToolboxPanelProps, 'onShowToast' | 'onNeedPreview'>) => {
   const [query, setQuery] = useState('')
-  const [selectedTool, setSelectedTool] = useState<string>('pointer')
+  const [selectedTool, setSelectedTool] = useState<string>('')
   const [openSections, setOpenSections] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = { common: true, layout: true }
     VS_SECTIONS.forEach((s) => {
@@ -176,8 +176,17 @@ const ElementCatalogPanel = ({ onShowToast, onNeedPreview }: Pick<ToolboxPanelPr
 
   useEffect(() => {
     const dismiss = () => setContextMenu(null)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null)
+    }
     window.addEventListener('click', dismiss)
-    return () => window.removeEventListener('click', dismiss)
+    window.addEventListener('blur', dismiss)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', dismiss)
+      window.removeEventListener('blur', dismiss)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [])
 
   const toggleSection = (sectionId: string) => {
@@ -294,18 +303,6 @@ const ElementCatalogPanel = ({ onShowToast, onNeedPreview }: Pick<ToolboxPanelPr
 
               {isOpen && (
                 <div className="pm-toolbox-accordion__items">
-                  {/* Mục 1: Pointer (Con trỏ) chuẩn Visual Studio 2022 */}
-                  <div
-                    className={`pm-toolbox-item ${selectedTool === `pointer_${sec.id}` || (selectedTool === 'pointer' && sec.id === 'common') ? 'is-selected' : ''}`}
-                    onClick={() => setSelectedTool(`pointer_${sec.id}`)}
-                    title="Pointer: Con trỏ chọn phần tử mặc định"
-                  >
-                    <span className="pm-toolbox-item__icon">
-                      <MousePointer2 size={13} />
-                    </span>
-                    <span className="pm-toolbox-item__name">Pointer</span>
-                  </div>
-
                   {sec.elements.map((element) => {
                     const Icon = getControlIcon(element)
                     const isSelected = selectedTool === element.id
@@ -379,8 +376,8 @@ const ElementCatalogPanel = ({ onShowToast, onNeedPreview }: Pick<ToolboxPanelPr
           className="pm-toolbox-context-menu"
           style={{
             position: 'fixed',
-            left: Math.min(window.innerWidth - 220, contextMenu.x),
-            top: Math.min(window.innerHeight - 240, contextMenu.y),
+            left: Math.max(8, Math.min(window.innerWidth - 220, contextMenu.x)),
+            top: Math.max(8, Math.min(window.innerHeight - 240, contextMenu.y)),
             zIndex: 9999,
           }}
           onClick={(e) => e.stopPropagation()}
@@ -411,18 +408,16 @@ const ElementCatalogPanel = ({ onShowToast, onNeedPreview }: Pick<ToolboxPanelPr
             <span>Chèn sau phần tử đang chọn</span>
           </button>
 
-          {contextMenu.element.container && (
-            <button
-              className="pm-toolbox-context-menu__item"
-              onClick={() => {
-                insert(contextMenu.element, 'inside')
-                setContextMenu(null)
-              }}
-            >
-              <ArrowRightToLine size={13} />
-              <span>Chèn vào trong phần tử đang chọn</span>
-            </button>
-          )}
+          <button
+            className="pm-toolbox-context-menu__item"
+            onClick={() => {
+              insert(contextMenu.element, 'inside')
+              setContextMenu(null)
+            }}
+          >
+            <ArrowRightToLine size={13} />
+            <span>Chèn vào trong phần tử đang chọn</span>
+          </button>
 
           <div className="pm-toolbox-context-menu__divider" />
 
@@ -735,7 +730,10 @@ const PartLibraryPanel = ({
           type="button"
           className="btn secondary pm-toolbox-part-btn"
           onClick={() => {
-            window.dispatchEvent(new CustomEvent('pixelmind:start-part-lasso'))
+            onNeedPreview?.()
+            window.setTimeout(() => {
+              window.dispatchEvent(new CustomEvent('pixelmind:start-part-lasso'))
+            }, 120)
           }}
           title="Khoanh vùng nhiều phần tử trên Canvas để lưu thành Part mới"
         >
@@ -808,7 +806,7 @@ const PartLibraryPanel = ({
                   onClick={(event) => event.stopPropagation()}
                   style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, marginBottom: 6 }}
                 >
-                  <span style={{ color: 'var(--muted, #888)' }}>Biến thể:</span>
+                  <span style={{ color: 'var(--text-3)' }}>Biến thể:</span>
                   <select
                     value={variantByPart[part.id] ?? part.variants![0].id}
                     onChange={(event) => setVariantByPart((prev) => ({ ...prev, [part.id]: event.target.value }))}
@@ -868,7 +866,10 @@ const PartLibraryPanel = ({
         onClose={() => setCreateModalOpen(false)}
         onPickFromCanvas={() => {
           setCreateModalOpen(false)
-          window.dispatchEvent(new CustomEvent('pixelmind:start-part-lasso'))
+          onNeedPreview?.()
+          window.setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('pixelmind:start-part-lasso'))
+          }, 120)
         }}
         onSaved={(_part) => {
           void loadCustomParts()
@@ -976,6 +977,13 @@ const ProjectPartsPanel = ({
     (result?.assets.length ?? 0) +
     (result?.routes.length ?? 0)
 
+  const filteredComponents = useMemo(() => filter(result?.components ?? []), [filter, result?.components])
+  const filteredClasses = useMemo(() => filter(result?.classes ?? []), [filter, result?.classes])
+  const filteredAssets = useMemo(() => filter(result?.assets ?? []), [filter, result?.assets])
+  const filteredRoutes = useMemo(() => filter(result?.routes ?? []), [filter, result?.routes])
+  const filteredTotal =
+    filteredComponents.length + filteredClasses.length + filteredAssets.length + filteredRoutes.length
+
   if (!projectPath) {
     return (
       <div className="pm-toolbox-empty">
@@ -1018,30 +1026,36 @@ const ProjectPartsPanel = ({
           <strong>Chưa phát hiện mục nào</strong>
           <span>Dự án chưa có component/partial/class phù hợp để tái sử dụng.</span>
         </div>
+      ) : query.trim() && filteredTotal === 0 ? (
+        <div className="pm-toolbox-empty">
+          <Search size={20} />
+          <strong>Không tìm thấy mục phù hợp</strong>
+          <span>Thử từ khoá khác hoặc xoá bộ lọc tìm kiếm.</span>
+        </div>
       ) : (
         <div className="pm-toolbox-sections">
           <ProjectSection
             title="Component / Partial"
             hint="Tái sử dụng khối giao diện"
-            items={filter(result?.components ?? [])}
+            items={filteredComponents}
             onInsert={insert}
           />
           <ProjectSection
             title="Class CSS"
             hint="Gắn class có sẵn"
-            items={filter(result?.classes ?? [])}
+            items={filteredClasses}
             onInsert={insert}
           />
           <ProjectSection
             title="Tài nguyên"
             hint="Ảnh & icon trong dự án"
-            items={filter(result?.assets ?? [])}
+            items={filteredAssets}
             onInsert={insert}
           />
           <ProjectSection
             title="Route"
             hint="Liên kết tới trang có sẵn"
-            items={filter(result?.routes ?? [])}
+            items={filteredRoutes}
             onInsert={insert}
           />
         </div>
@@ -1060,8 +1074,17 @@ const ToolboxPanel = ({ projectPath, onShowToast, onNeedPreview }: ToolboxPanelP
 
   useEffect(() => {
     const dismiss = () => setIsMenuOpen(false)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMenuOpen(false)
+    }
     window.addEventListener('click', dismiss)
-    return () => window.removeEventListener('click', dismiss)
+    window.addEventListener('blur', dismiss)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', dismiss)
+      window.removeEventListener('blur', dismiss)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [])
 
   const refreshProject = useCallback(() => {
@@ -1137,7 +1160,7 @@ const ToolboxPanel = ({ projectPath, onShowToast, onNeedPreview }: ToolboxPanelP
               e.stopPropagation()
               setIsMenuOpen((v) => !v)
             }}
-            title="Tùy chọn Hộp công cụ (Ctrl+Alt+X)"
+            title="Tùy chọn Hộp công cụ"
           >
             <MoreHorizontal size={13} />
           </button>

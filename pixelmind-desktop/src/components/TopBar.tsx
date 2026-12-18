@@ -3,6 +3,7 @@ import {
   ClipboardList,
   ExternalLink,
   FolderKanban,
+  FolderOpen,
   HelpCircle,
   LayoutDashboard,
   Palette,
@@ -17,7 +18,6 @@ import {
 } from 'lucide-react'
 import type { ProjectRecord, RunState } from '@shared/types'
 import { editorBuffer } from '../lib/editorBuffer'
-import AtomLogo from './AtomLogo'
 import { PanelLeftIcon, PanelBottomIcon, PanelRightIcon } from './PanelIcons'
 
 interface TopBarProps {
@@ -109,12 +109,12 @@ const TopBar = ({
           onClick={() => onViewChange('projects')}
           title={`Dự án: ${project.name}\nĐường dẫn: ${project.path}\nBấm để chuyển về danh sách dự án`}
         >
-          <AtomLogo size={13} className="pm-project-pill__icon" />
+          <FolderOpen size={13} className="pm-project-pill__icon" />
           <b className="pm-project-pill__name">{project.name}</b>
         </button>
       ) : (
         <button className="pm-project-pill" onClick={onOpenFolder} title="Mở thư mục dự án (Ctrl+O)">
-          <AtomLogo size={13} className="pm-project-pill__icon" style={{ opacity: 0.7 }} />
+          <FolderOpen size={13} className="pm-project-pill__icon" style={{ opacity: 0.7 }} />
           <span>Mở dự án…</span>
         </button>
       )}
@@ -184,9 +184,9 @@ const TopBar = ({
             disabled={isSaving}
             title="Lưu tất cả thay đổi vào tệp mã nguồn thật (Ctrl+S)"
             style={{
-              background: 'rgba(16, 185, 129, 0.15)',
-              border: '1px solid #10b981',
-              color: '#34d399',
+              background: 'var(--color-success-muted)',
+              border: '1px solid var(--ok, #10b981)',
+              color: 'var(--color-success-text, #10b981)',
               fontWeight: 700,
               padding: '0 8px',
               width: 'auto',
@@ -194,6 +194,8 @@ const TopBar = ({
               fontSize: 11,
               display: 'inline-flex',
               alignItems: 'center',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
             }}
           >
             <Save size={12} />
@@ -225,7 +227,7 @@ const TopBar = ({
 
         {/* Bảng lệnh nổi bật (Ctrl+K) */}
         <button className="pm-topbar__palette" onClick={onPalette} title="Mở bảng lệnh (Ctrl+K)">
-          <span className="pm-topbar__palette-text">Bảng lệnh (Ctrl+K)…</span>
+          <span className="pm-topbar__palette-text">Bảng lệnh…</span>
           <span className="pm-topbar__palette-keys">
             <kbd>Ctrl</kbd>
             <kbd>K</kbd>
@@ -253,7 +255,7 @@ const TopBar = ({
           <button
             className="pm-ibtn"
             onClick={onTokens}
-            title="Hệ thống thiết kế (Design Tokens)"
+            title="Quản lý Design Tokens…"
           >
             <Palette size={14} />
           </button>

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   FileCode2,
   History,
   Octagon,
@@ -15,6 +16,7 @@ import {
   Wrench,
 } from 'lucide-react'
 import type { AiAuditEntry, AiChange, AiCostStats, AiToolLogEntry } from '@shared/ai'
+import { formatRelativeFileLabel } from '../../lib/workspaceQol'
 
 interface AiAuditTabProps {
   projectId?: string
@@ -25,6 +27,7 @@ interface AiAuditTabProps {
   busyChangeId: string | null
   onUndoChange: (changeId: string, force?: boolean) => Promise<{ conflict?: boolean; conflictMessage?: string }>
   onRedoChange: (changeId: string, force?: boolean) => Promise<{ conflict?: boolean; conflictMessage?: string }>
+  onOpenChangedFile?: (chg: AiChange) => void
   onRefresh: () => void
   onClearAudit: () => void
   onKillSwitch: () => void
@@ -51,6 +54,7 @@ export const AiAuditTab = ({
   busyChangeId,
   onUndoChange,
   onRedoChange,
+  onOpenChangedFile,
   onRefresh,
   onClearAudit,
   onKillSwitch,
@@ -66,6 +70,19 @@ export const AiAuditTab = ({
   } | null>(null)
   const [editingBudget, setEditingBudget] = useState(false)
   const [budgetDraft, setBudgetDraft] = useState(String(costStats?.budgetTokens ?? 1_000_000))
+  const [budgetError, setBudgetError] = useState<string | null>(null)
+
+  const submitBudget = () => {
+    const n = Number(budgetDraft)
+    if (!Number.isFinite(n) || n < 1000) {
+      setBudgetError('Hạn mức tối thiểu là 1.000 token.')
+      return
+    }
+    setBudgetError(null)
+    void onUpdateBudget(Math.round(n))
+      .then(() => setEditingBudget(false))
+      .catch(() => setBudgetError('Không thể cập nhật hạn mức token.'))
+  }
 
   const toggleDiff = (id: string) => {
     setExpandedDiffs((prev) => ({ ...prev, [id]: !prev[id] }))
@@ -122,13 +139,14 @@ export const AiAuditTab = ({
             Token dự án: <b>{(costStats?.totalTokens ?? 0).toLocaleString()}</b> /{' '}
             {(costStats?.budgetTokens ?? 1_000_000).toLocaleString()} ({costStats?.percentageUsed ?? 0}%)
           </span>
-          <div style={{ display: 'flex', gap: 4 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
             {!editingBudget ? (
               <button
                 type="button"
                 className="btn xs ghost"
                 onClick={() => {
                   setBudgetDraft(String(costStats?.budgetTokens ?? 1_000_000))
+                  setBudgetError(null)
                   setEditingBudget(true)
                 }}
               >
@@ -138,21 +156,37 @@ export const AiAuditTab = ({
               <>
                 <input
                   type="number"
+                  min={1000}
+                  step={1000}
                   className="pm-ai-mini-input"
                   value={budgetDraft}
-                  onChange={(e) => setBudgetDraft(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn xs primary"
-                  onClick={() => {
-                    const n = Number(budgetDraft)
-                    if (Number.isFinite(n) && n >= 1000) {
-                      void onUpdateBudget(n).then(() => setEditingBudget(false))
+                  onChange={(e) => {
+                    setBudgetDraft(e.target.value)
+                    if (budgetError) setBudgetError(null)
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      submitBudget()
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setBudgetError(null)
+                      setEditingBudget(false)
                     }
                   }}
-                >
+                />
+                <button type="button" className="btn xs primary" onClick={submitBudget}>
                   Lưu
+                </button>
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  onClick={() => {
+                    setBudgetError(null)
+                    setEditingBudget(false)
+                  }}
+                >
+                  Huỷ
                 </button>
               </>
             )}
@@ -166,6 +200,11 @@ export const AiAuditTab = ({
             </button>
           </div>
         </div>
+        {editingBudget && budgetError && (
+          <div style={{ fontSize: 10, color: 'var(--color-error-text)' }} role="alert">
+            {budgetError}
+          </div>
+        )}
         <div className="pm-ai-progress">
           <span
             style={{
@@ -275,7 +314,7 @@ export const AiAuditTab = ({
               const isExpanded = Boolean(expandedDiffs[chg.id])
               const isBusy = busyChangeId === chg.id
               const isApplied = chg.status === 'applied'
-              const fileName = chg.file.split('/').pop() || chg.file
+              const { name: fileName, parentDir } = formatRelativeFileLabel(chg.file)
               return (
                 <div
                   key={chg.id}
@@ -292,6 +331,7 @@ export const AiAuditTab = ({
                       {isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                       <FileCode2 size={12} />
                       <span className="pm-ai-audit-change__file">{fileName}</span>
+                      {parentDir && <span className="pm-ai-audit-change__dir">{parentDir}</span>}
                     </button>
 
                     <span className="pm-ai-diff__stat">
@@ -311,7 +351,7 @@ export const AiAuditTab = ({
                   </div>
 
                   <div className="pm-ai-audit-change__sub">
-                    <span className="pm-ai-audit-change__summary" title={chg.file}>
+                    <span className="pm-ai-audit-change__summary" title={chg.summary || chg.file}>
                       {chg.summary}
                     </span>
                     <span className="pm-ai-muted">
@@ -341,6 +381,16 @@ export const AiAuditTab = ({
                     >
                       {isExpanded ? 'Ẩn Diff' : 'Xem Diff'}
                     </button>
+                    {onOpenChangedFile && (
+                      <button
+                        type="button"
+                        className="btn xs ghost"
+                        onClick={() => onOpenChangedFile(chg)}
+                        title="Mở tệp trong trình soạn thảo & tô sáng dòng đã sửa"
+                      >
+                        <ExternalLink size={10} /> Mở code
+                      </button>
+                    )}
 
                     {isApplied ? (
                       <button

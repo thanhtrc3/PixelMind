@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   Bell,
   CheckCheck,
@@ -16,6 +16,7 @@ import type {
 import { filterNotifications } from '../../lib/notifications'
 
 interface NotificationCenterProps {
+  open?: boolean
   notifications: AppNotification[]
   onMarkAsRead: (id?: string) => void
   onClearAll: () => void
@@ -24,6 +25,7 @@ interface NotificationCenterProps {
 }
 
 const NotificationCenter = ({
+  open = true,
   notifications,
   onMarkAsRead,
   onClearAll,
@@ -31,6 +33,18 @@ const NotificationCenter = ({
   onCopyText,
 }: NotificationCenterProps) => {
   const [filter, setFilter] = useState<NotificationKind>('all')
+
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [open, onClose])
 
   const filtered = useMemo(
     () => filterNotifications(notifications, filter),

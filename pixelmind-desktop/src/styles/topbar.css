@@ -17,6 +17,8 @@
   border: 1px solid var(--line);
   background: var(--panel-2);
   color: var(--text);
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all var(--duration-fast, 120ms) ease;
 }
 
@@ -28,7 +30,7 @@
 .pm-topbar__run-status.running {
   background: rgba(239, 68, 68, 0.12);
   border-color: rgba(239, 68, 68, 0.35);
-  color: #f87171;
+  color: var(--color-error-text);
 }
 
 .pm-topbar__run-status.running:hover {
@@ -39,7 +41,7 @@
 .pm-topbar__run-status.idle {
   background: rgba(49, 192, 122, 0.12);
   border-color: rgba(49, 192, 122, 0.35);
-  color: #34d399;
+  color: var(--color-success-text);
 }
 
 .pm-topbar__run-status.idle:hover {
@@ -72,6 +74,10 @@
   border-color: var(--line-2);
   color: var(--text-2);
   background: rgba(255, 255, 255, 0.03);
+}
+
+:root[data-theme='light'] .pm-topbar__palette:hover {
+  background: rgba(15, 20, 30, 0.04);
 }
 
 .pm-topbar__palette-text {
@@ -352,6 +358,10 @@
   background: rgba(255, 255, 255, 0.05);
 }
 
+:root[data-theme='light'] .pm-view-btn:hover {
+  background: rgba(15, 20, 30, 0.06);
+}
+
 .pm-view-btn.active {
   background: var(--panel-2);
   color: var(--text);
@@ -381,6 +391,7 @@
   display: flex;
   align-items: center;
   gap: 7px;
+  flex-shrink: 0;
   -webkit-app-region: no-drag;
   padding-right: 8px;
   cursor: default;
@@ -411,6 +422,7 @@
   display: flex;
   align-items: center;
   gap: 1px;
+  flex-shrink: 0;
   -webkit-app-region: no-drag;
 }
 
@@ -425,6 +437,7 @@
   color: var(--text-2);
   font-size: 11.5px;
   font-family: inherit;
+  white-space: nowrap;
   cursor: pointer;
   transition: all 100ms ease;
 }
@@ -441,12 +454,20 @@
 
 .pm-titlebar__center {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
   display: flex;
   justify-content: center;
   align-items: center;
   font-size: 11px;
   color: var(--text-3);
   pointer-events: none;
+}
+
+.pm-titlebar__center span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pm-titlebar__drag {
@@ -458,6 +479,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-shrink: 0;
   -webkit-app-region: no-drag;
   margin-left: auto;
 }
@@ -487,7 +509,7 @@
 .pm-titlebar__autosave.on {
   background: rgba(16, 185, 129, 0.12);
   border-color: rgba(16, 185, 129, 0.38);
-  color: #34d399;
+  color: var(--color-success-text);
 }
 
 .pm-titlebar__autosave.on.is-saving {
@@ -582,12 +604,12 @@
 
 .pm-layout-btn:hover {
   background: var(--panel-3);
-  color: var(--text-1);
+  color: var(--text);
 }
 
 .pm-layout-btn.active {
   color: var(--text);
-  background: var(--panel-4, rgba(255, 255, 255, 0.1));
+  background: var(--panel-3);
 }
 
 .pm-layout-btn:active {

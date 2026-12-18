@@ -562,7 +562,7 @@ try {
 
     const tbBtn = win.locator('[data-testid="canvas-toolbar-unhide-btn"]')
     const cbBtn = win.locator('[data-testid="canvas-crumb-unhide-btn"]')
-    assert((await tbBtn.count()) === 1 && (await tbBtn.isVisible()), `toolbar phải có đúng 1 nút Hiện lại ẩn, thấy ${await tbBtn.count()}`)
+    assert((await tbBtn.count()) === 0, `nút Hiện lại ẩn trùng trên toolbar phải đã được dọn bỏ, thấy ${await tbBtn.count()}`)
     assert(await cbBtn.isVisible(), 'breadcrumb thiếu nút Hiện lại ẩn')
     assert((await cbBtn.innerText()).includes('1'), `số lượng ẩn sai: ${await cbBtn.innerText()}`)
     await win.screenshot({ path: 'tests/evidence/qa-qol-6-hidden.png' })
@@ -574,7 +574,7 @@ try {
       return { attr: el.getAttribute('data-pm-hidden'), display: getComputedStyle(el).display }
     })
     assert(shownState.attr === null && shownState.display !== 'none', `không hiện lại được #hide-me: ${JSON.stringify(shownState)}`)
-    return 'ẩn tạm giữ nguyên file đĩa, toolbar=1 nút, khôi phục OK'
+    return 'ẩn tạm giữ nguyên file đĩa, 1 nút khôi phục trên breadcrumb, khôi phục OK'
   })
 
   await check('6C. Bọc #wrap-target trong <div> mở Diff dialog, ghi vào index.html & Ctrl+Z tháo bọc sạch', async () => {

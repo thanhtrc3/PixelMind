@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Archive,
   BookOpen,
@@ -53,6 +53,7 @@ import { applyThemeVariables } from './lib/theme'
 import { fileName, formatBytes } from './lib/format'
 import { editorBuffer } from './lib/editorBuffer'
 import { LAYOUT_KEYS, persistFlag, readStoredFlag } from './lib/layoutPrefs'
+import { nextTabCycle } from './lib/workspaceQol'
 import {
   parseWorkspaceTabs,
   restoreWorkspaceTabs as restoreSavedWorkspaceTabs,
@@ -146,6 +147,7 @@ const App = () => {
   const [initialMatch, setInitialMatch] = useState<FileSearchRange | null>(null)
   const [tabHighlights, setTabHighlights] = useState<Record<string, { line: number; ranges: CodeLineRange[] }>>({})
   const [openPaths, setOpenPaths] = useState<string[]>([])
+  const closedTabsRef = useRef<string[]>([])
   const fileLoadRequestRef = useRef(0)
   const [recentPaths, setRecentPaths] = useState<string[]>([])
   const [activeTab, setActiveTab] = useState<'file' | 'preview'>('preview')
@@ -259,7 +261,10 @@ const App = () => {
     setNotifications((prev) => prependNotification(prev, newNotif))
   }
 
-  const dismissToast = (id: number) => setToasts((prev) => prev.filter((item) => item.id !== id))
+  const dismissToast = useCallback(
+    (id: number) => setToasts((prev) => prev.filter((item) => item.id !== id)),
+    [],
+  )
 
   useEffect(() => {
     if (!projectId) return
@@ -340,6 +345,15 @@ const App = () => {
     const media = window.matchMedia('(prefers-color-scheme: dark)')
     const handler = (e: MediaQueryListEvent) => {
       document.documentElement.dataset.theme = e.matches ? 'dark' : 'light'
+      const cur = settingsRef.current
+      applyThemeVariables(
+        cur.accent,
+        cur.fontSize,
+        cur.editorFontFamily,
+        cur.editorFontSize,
+        cur.reducedMotion,
+        cur.canvasGrid,
+      )
     }
     media.addEventListener('change', handler)
     return () => media.removeEventListener('change', handler)
@@ -468,6 +482,7 @@ const App = () => {
       setProjectId(opened.id)
       setView('detail')
       setOpenPaths(restoredTabs.paths)
+      closedTabsRef.current = []
       setFile(restoredTabs.file)
       setFileLoading(false)
       setSelectedPath(restoredTabs.selectedPath)
@@ -874,7 +889,15 @@ const App = () => {
       })
   }
 
+  const recordClosedTabs = (paths: string[]) => {
+    for (const p of paths) {
+      if (!p) continue
+      closedTabsRef.current = [...closedTabsRef.current.filter((item) => item !== p), p].slice(-20)
+    }
+  }
+
   const closeTab = (path: string) => {
+    recordClosedTabs([path])
     const next = openPaths.filter((item) => item !== path)
     setOpenPaths(next)
     setTabHighlights((prev) => {
@@ -893,6 +916,74 @@ const App = () => {
       setFile(null)
       setFileLoading(false)
       setActiveTab('preview')
+    }
+  }
+
+  const closeOtherTabs = (keepPath: string) => {
+    const removed = openPaths.filter((p) => p !== keepPath)
+    if (removed.length === 0) return
+    recordClosedTabs(removed)
+    setOpenPaths([keepPath])
+    setTabHighlights((prev) => (prev[keepPath] ? { [keepPath]: prev[keepPath] } : {}))
+    if (selectedPath !== keepPath || activeTab !== 'file') {
+      selectTab(keepPath)
+    }
+  }
+
+  const closeTabsToRight = (anchorPath: string) => {
+    const idx = openPaths.indexOf(anchorPath)
+    if (idx < 0 || idx >= openPaths.length - 1) return
+    const next = openPaths.slice(0, idx + 1)
+    const removed = openPaths.slice(idx + 1)
+    recordClosedTabs(removed)
+    setOpenPaths(next)
+    setTabHighlights((prev) => {
+      const copy = { ...prev }
+      for (const r of removed) delete copy[r]
+      return copy
+    })
+    if (selectedPath && removed.includes(selectedPath)) {
+      selectTab(anchorPath)
+    }
+  }
+
+  const closeAllTabs = () => {
+    if (openPaths.length === 0) return
+    recordClosedTabs(openPaths)
+    setOpenPaths([])
+    setTabHighlights({})
+    fileLoadRequestRef.current += 1
+    setSelectedPath(null)
+    setFile(null)
+    setFileLoading(false)
+    setActiveTab('preview')
+  }
+
+  const reopenClosedTab = async () => {
+    while (closedTabsRef.current.length > 0) {
+      const candidate = closedTabsRef.current.pop()!
+      if (openPaths.includes(candidate)) {
+        selectTab(candidate)
+        return
+      }
+      const name = candidate.split(/[\\/]/).pop() || candidate
+      const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
+      try {
+        await openFile({ path: candidate, name, ext, type: 'file' })
+        return
+      } catch {
+        // Thử tệp đóng trước đó nếu tệp này đã bị xoá khỏi đĩa
+      }
+    }
+    showToast('info', 'Không còn tab nào vừa đóng để mở lại.')
+  }
+
+  const cycleWorkspaceTab = (backwards = false) => {
+    const target = nextTabCycle(activeTab, selectedPath, openPaths, backwards)
+    if (target.tab === 'preview' || !target.path) {
+      setActiveTab('preview')
+    } else {
+      selectTab(target.path)
     }
   }
 
@@ -1159,6 +1250,7 @@ const App = () => {
             setProjectId(opened.id)
             setView('detail')
             setOpenPaths(restoredTabs.paths)
+      closedTabsRef.current = []
             setFile(restoredTabs.file)
             setSelectedPath(restoredTabs.selectedPath)
             setActiveTab(restoredTabs.activeTab)
@@ -1371,10 +1463,7 @@ const App = () => {
       case 'focus-canvas':
         setView('workspace')
         setActiveTab('preview')
-        setIsSidebarOpen(false)
-        setIsBottomPanelOpen(false)
-        setIsRightPanelOpen(false)
-        setAiPanelOpen(false)
+        window.dispatchEvent(new CustomEvent('pm:toggle-focus-canvas'))
         break
       case 'toggle-inspect':
         setView('workspace')
@@ -1383,9 +1472,15 @@ const App = () => {
         break
       case 'save':
         window.dispatchEvent(new CustomEvent('pixelmind:save-active-file'))
-        void editorBuffer.saveAllDirtyFiles().then(() => {
-          showToast('ok', 'Đã lưu tất cả thay đổi vào tệp mã nguồn!')
-        })
+        if (editorBuffer.isDirty()) {
+          void editorBuffer.saveAllDirtyFiles().then((ok) => {
+            if (ok) {
+              showToast('ok', 'Đã lưu tất cả thay đổi vào tệp mã nguồn!')
+            } else {
+              showToast('err', 'Một số thay đổi không thể lưu vào tệp mã nguồn.')
+            }
+          })
+        }
         break
       case 'undo':
         if (editorBuffer.canUndo()) editorBuffer.undo()
@@ -1425,6 +1520,28 @@ const App = () => {
     }
   }
 
+  const closeActiveTab = () => {
+    if (activeTab === 'file' && selectedPath) {
+      closeTab(selectedPath)
+    }
+  }
+
+  const hasBlockingModal = Boolean(
+    dialog ||
+      diagnosisOpen ||
+      addPageOpen ||
+      pendingDelete ||
+      pageToDelete ||
+      pageToDuplicate ||
+      paramChooserPage ||
+      designOpen ||
+      themeOpen ||
+      templateGalleryOpen ||
+      cloneGitOpen ||
+      importZipOpen ||
+      exportZipOpen,
+  )
+
   const actionsRef = useRef({
     openFolder,
     startRun,
@@ -1443,6 +1560,11 @@ const App = () => {
     openDiagnosisDialog,
     openBrowserPreview,
     handleMenuAction,
+    closeActiveTab,
+    reopenClosedTab,
+    cycleWorkspaceTab,
+    view,
+    hasBlockingModal,
   })
   actionsRef.current = {
     openFolder,
@@ -1462,6 +1584,11 @@ const App = () => {
     openDiagnosisDialog,
     openBrowserPreview,
     handleMenuAction,
+    closeActiveTab,
+    reopenClosedTab,
+    cycleWorkspaceTab,
+    view,
+    hasBlockingModal,
   }
 
   useEffect(() => {
@@ -1472,12 +1599,30 @@ const App = () => {
       if (mod && (key === 'k' || key === 'p')) {
         event.preventDefault()
         setDialog((prev) => (prev === 'palette' ? null : 'palette'))
-      } else if (mod && key === 'b') {
+      } else if (mod && key === 'b' && !event.altKey && !event.shiftKey) {
         event.preventDefault()
         setIsSidebarOpen((prev) => !prev)
-      } else if (mod && key === 'j') {
+      } else if (mod && key === 'j' && !event.altKey && !event.shiftKey) {
         event.preventDefault()
         setIsBottomPanelOpen((prev) => !prev)
+      } else if (mod && event.shiftKey && key === 'w') {
+        event.preventDefault()
+        setView((prev) => (prev === 'projects' ? prev : 'workspace'))
+      } else if (mod && !event.shiftKey && !event.altKey && key === 'w') {
+        event.preventDefault()
+        if (actionsRef.current.view === 'workspace' && !actionsRef.current.hasBlockingModal) {
+          actionsRef.current.closeActiveTab()
+        }
+      } else if (mod && event.shiftKey && !event.altKey && key === 't') {
+        event.preventDefault()
+        if (actionsRef.current.view === 'workspace' && !actionsRef.current.hasBlockingModal) {
+          void actionsRef.current.reopenClosedTab()
+        }
+      } else if (event.ctrlKey && !event.altKey && event.key === 'Tab') {
+        if (actionsRef.current.view === 'workspace' && !actionsRef.current.hasBlockingModal) {
+          event.preventDefault()
+          actionsRef.current.cycleWorkspaceTab(event.shiftKey)
+        }
       } else if (mod && event.shiftKey && key === 'e') {
         event.preventDefault()
         setView('workspace')
@@ -1512,6 +1657,7 @@ const App = () => {
         setDialog(null)
         setDiagnosisOpen(false)
         setPendingDelete(null)
+        setNotifCenterOpen(false)
       }
     }
     window.addEventListener('keydown', onKey)
@@ -1689,7 +1835,7 @@ const App = () => {
         label: 'Dừng tiến trình',
         icon: Square,
         keys: 'Shift F5',
-        disabled: !run,
+        disabled: !run || (run.status !== 'running' && run.status !== 'starting'),
         run: () => void stopRun(),
       },
       {
@@ -1702,9 +1848,20 @@ const App = () => {
       },
       {
         id: 'theme',
-        label: settings.theme === 'dark' ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối',
+        label:
+          (settings.theme === 'system'
+            ? document.documentElement.dataset.theme === 'dark'
+            : settings.theme === 'dark')
+            ? 'Chuyển sang giao diện sáng'
+            : 'Chuyển sang giao diện tối',
         icon: SunMoon,
-        run: () => void updateSettings({ theme: settings.theme === 'dark' ? 'light' : 'dark' }),
+        run: () => {
+          const isDarkNow =
+            settings.theme === 'system'
+              ? document.documentElement.dataset.theme === 'dark'
+              : settings.theme === 'dark'
+          void updateSettings({ theme: isDarkNow ? 'light' : 'dark' })
+        },
       },
       {
         id: 'settings',
@@ -1928,6 +2085,8 @@ const App = () => {
               onOpenLog={() => {
                 setView('workspace')
                 setActiveTab('preview')
+                setIsBottomPanelOpen(true)
+                window.setTimeout(() => window.dispatchEvent(new CustomEvent('pm:expand-log')), 0)
               }}
               onOpenExternal={(url) => void api.system.openExternal(url)}
               onOpenDiagnosis={() => setDiagnosisOpen(true)}
@@ -1992,6 +2151,9 @@ const App = () => {
               onActiveTab={setActiveTab}
               tabs={openPaths}
               onCloseTab={closeTab}
+              onCloseOtherTabs={closeOtherTabs}
+              onCloseTabsToRight={closeTabsToRight}
+              onCloseAllTabs={closeAllTabs}
               onSelectTab={selectTab}
               isSidebarOpen={isSidebarOpen}
               onToggleSidebar={() => setIsSidebarOpen((v) => !v)}
@@ -2057,14 +2219,40 @@ const App = () => {
       </div>
 
       <StatusBar
-        project={project}
-        run={run}
-        stats={stats}
-        branch={branch}
+        project={view === 'projects' ? null : project}
+        run={view === 'projects' ? null : run}
+        stats={view === 'projects' ? null : stats}
+        branch={view === 'projects' ? null : branch}
         version={appInfo?.appVersion ?? '0.1.0'}
         isDesktop={isDesktop}
         unreadNotifications={notifications.filter((n) => !n.read).length}
         onToggleNotifications={() => setNotifCenterOpen((prev) => !prev)}
+        onRevealProject={project ? () => void api.fs.openPath(project.path) : undefined}
+        onOpenVersions={
+          project
+            ? () => {
+                setView('workspace')
+                setSidebarTab('versions')
+                setIsSidebarOpen(true)
+              }
+            : undefined
+        }
+        onOpenFiles={
+          project
+            ? () => {
+                setView('workspace')
+                setSidebarTab('files')
+                setIsSidebarOpen(true)
+              }
+            : undefined
+        }
+        onOpenUrl={(url) => void api.system.openExternal(url)}
+        onCopyUrl={(url) => {
+          void navigator.clipboard
+            ?.writeText(url)
+            .then(() => showToast('ok', `Đã sao chép URL: ${url}`))
+            .catch(() => showToast('err', 'Không thể sao chép URL vào bộ nhớ tạm.'))
+        }}
       />
 
       {dialog === 'settings' && (
@@ -2091,6 +2279,7 @@ const App = () => {
               setFile(null)
               setFileLoading(false)
               setOpenPaths([])
+              closedTabsRef.current = []
               setRun(null)
               setLogs([])
               showToast('ok', 'Đã xóa toàn bộ dữ liệu và đưa PixelMind về trạng thái mới cài đặt.')
@@ -2222,17 +2411,19 @@ const App = () => {
       {dialog === 'palette' && (
         <CommandPalette
           commands={commands}
-          recentPaths={recentPaths}
-          treeNodes={tree}
-          rootPath={project?.path}
+          recentPaths={view === 'projects' ? [] : recentPaths}
+          treeNodes={view === 'projects' ? [] : tree}
+          rootPath={view === 'projects' ? undefined : project?.path}
           onOpenFile={(path) => {
             const fileName = path.split(/[\\/]/).pop() || ''
-            const fileExt = fileName.split('.').pop() || ''
+            const fileExt = fileName.includes('.') ? fileName.split('.').pop()!.toLowerCase() : ''
+            setView('workspace')
             void openFile({ path, name: fileName, ext: fileExt, type: 'file' })
           }}
           onOpenContentMatch={(match) => {
-            const fileName = match.file.split('/').pop() || match.file
-            const fileExt = fileName.split('.').pop() || ''
+            const fileName = match.file.split(/[\\/]/).pop() || match.file
+            const fileExt = fileName.includes('.') ? fileName.split('.').pop()!.toLowerCase() : ''
+            setView('workspace')
             void openFile(
               { path: match.fullPath, name: fileName, ext: fileExt, type: 'file' },
               match.line,
@@ -2348,7 +2539,7 @@ const App = () => {
             if (res.success && res.project) {
               const list = await api.projects.list()
               setStoreData((prev) => ({ ...prev, projects: list }))
-              await openProject(res.project, true)
+              await openProject(res.project, false)
               showToast('ok', `✨ Đã khởi tạo dự án "${opts.projectName}" từ template thành công!`)
               return { success: true }
             }
@@ -2374,7 +2565,7 @@ const App = () => {
             if (res.ok && res.project) {
               const list = await api.projects.list()
               setStoreData((prev) => ({ ...prev, projects: list }))
-              await openProject(res.project, true)
+              await openProject(res.project, false)
               showToast('ok', `✨ Đã clone thành công dự án "${res.project.name}" từ Git!`)
               return { success: true }
             }
@@ -2397,7 +2588,7 @@ const App = () => {
             if (res.ok && res.project) {
               const list = await api.projects.list()
               setStoreData((prev) => ({ ...prev, projects: list }))
-              await openProject(res.project, true)
+              await openProject(res.project, false)
               const warningText = res.warnings?.length
                 ? ` (${res.warnings.length} cảnh báo)`
                 : ''

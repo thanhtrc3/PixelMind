@@ -337,7 +337,7 @@ export const MultiViewportStage: React.FC<MultiViewportStageProps> = ({
                       color: 'var(--text-3)',
                       fontSize: 12,
                       gap: 8,
-                      background: '#0b0c10',
+                      background: 'var(--bg-inset)',
                     }}
                   >
                     <FrameIcon size={24} style={{ opacity: 0.5 }} />

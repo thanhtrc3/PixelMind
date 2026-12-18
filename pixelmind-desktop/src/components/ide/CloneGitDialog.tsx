@@ -133,7 +133,7 @@ const CloneGitDialog = ({ onClose, onSelectFolder, onClone }: CloneGitDialogProp
         </>
       }
     >
-      <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, width: '100%' }}>
+      <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, width: '100%', overflowY: 'auto', maxHeight: '100%', minHeight: 0 }}>
         <label className="pm-form-label">
           URL Repository Git (HTTPS hoặc SSH)
           <input
@@ -158,6 +158,7 @@ const CloneGitDialog = ({ onClose, onSelectFolder, onClone }: CloneGitDialogProp
               value={parentDir}
               placeholder="Chọn thư mục chứa dự án..."
               readOnly
+              disabled={busy}
               onClick={handlePickFolder}
             />
             <button

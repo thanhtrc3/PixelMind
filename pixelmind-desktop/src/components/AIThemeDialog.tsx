@@ -372,6 +372,16 @@ Trả về DUY NHẤT một mảng JSON 3 đối tượng (không giải thích,
             { id: 'pure-contrast', name: 'Độ tương phản cao', mood: 'Rõ ràng · chuẩn WCAG', accent: '#2563eb', accent2: '#38bdf8', bg: '#000000', surface: '#121212', text: '#ffffff', muted: '#a3a3a3', font: 'Roboto', radius: 4 },
             { id: 'warm-minimal', name: 'Tối giản Ấm áp', mood: 'Dễ chịu · cân bằng', accent: '#f59e0b', accent2: '#fbbf24', bg: '#171717', surface: '#262626', text: '#f5f5f5', muted: '#a3a3a3', font: 'Be Vietnam Pro', radius: 8 },
           ],
+          'Rực rỡ': [
+            { id: 'sunset-pulse', name: 'Hoàng hôn Rực rỡ', mood: 'Năng lượng · nổi bật', accent: '#f97316', accent2: '#ec4899', bg: '#140b14', surface: '#241326', text: '#fff7ed', muted: '#fdba74', font: 'Plus Jakarta Sans', radius: 14 },
+            { id: 'tropical-volt', name: 'Điện quang Nhiệt đới', mood: 'Tươi mới · hiện đại', accent: '#06b6d4', accent2: '#f43f5e', bg: '#08121c', surface: '#112233', text: '#f0f9ff', muted: '#7dd3fc', font: 'Outfit', radius: 12 },
+            { id: 'festival-glow', name: 'Lễ hội Sắc màu', mood: 'Sáng tạo · cá tính', accent: '#eab308', accent2: '#a855f7', bg: '#120d1d', surface: '#201733', text: '#fefce8', muted: '#d8b4fe', font: 'Be Vietnam Pro', radius: 16 },
+          ],
+          'Dịu mắt': [
+            { id: 'sage-mist', name: 'Rừng Sương sớm', mood: 'Thư thái · cân bằng', accent: '#34d399', accent2: '#6ee7b7', bg: '#101817', surface: '#192624', text: '#ecfdf5', muted: '#94a3b8', font: 'Be Vietnam Pro', radius: 12 },
+            { id: 'warm-paper', name: 'Giấy Kem ấm áp', mood: 'Nhẹ nhàng · dễ đọc', accent: '#4f46e5', accent2: '#6366f1', bg: '#f7f5f0', surface: '#ede9df', text: '#1f2937', muted: '#6b7280', font: 'Inter', radius: 10 },
+            { id: 'calm-ocean', name: 'Xanh lam Thanh bình', mood: 'Dịu nhẹ · tập trung', accent: '#38bdf8', accent2: '#818cf8', bg: '#0f172a', surface: '#1e293b', text: '#e2e8f0', muted: '#94a3b8', font: 'Plus Jakarta Sans', radius: 10 },
+          ],
         }
         generated = moodPalettes[mood] ?? moodPalettes['Hiện đại']
       }
@@ -513,15 +523,20 @@ YÊU CẦU QUAN TRỌNG:
           const cleaned = res.text.replace(/^```json/i, '').replace(/```$/i, '').trim()
           const parsed = JSON.parse(cleaned) as Array<{ id: string; value: string }>
           if (Array.isArray(parsed) && parsed.length > 0) {
-            let matchedCount = 0
-            setFields((prev) =>
-              prev.map((f) => {
-                const match = parsed.find((p) => p.id === f.id && typeof p.value === 'string')
-                if (match) matchedCount += 1
-                return match ? { ...f, value: match.value } : f
-              }),
-            )
+            const matchById = new Map<string, string>()
+            for (const p of parsed) {
+              if (p && typeof p.id === 'string' && typeof p.value === 'string') {
+                matchById.set(p.id, p.value)
+              }
+            }
+            const matchedCount = fields.reduce((acc, f) => acc + (matchById.has(f.id) ? 1 : 0), 0)
             if (matchedCount > 0) {
+              setFields((prev) =>
+                prev.map((f) => {
+                  const nextVal = matchById.get(f.id)
+                  return nextVal !== undefined ? { ...f, value: nextVal } : f
+                }),
+              )
               onShowToast('ok', `✨ Đã sinh nội dung mới theo giọng "${toneLabel}"!`)
               return
             }
@@ -579,12 +594,23 @@ YÊU CẦU QUAN TRỌNG:
         }
       }
 
+      const hasChangedFields = fields.some((f) => f.value !== f.original)
       if (syncCount > 0) {
         onShowToast('ok', `✨ Đã ghi thành công ${syncCount} trường nội dung vào mã nguồn qua syncCode!`)
+        onClose()
+      } else if (!hasChangedFields) {
+        onShowToast('info', 'Chưa có trường nội dung nào thay đổi để áp dụng.')
+      } else if (!targetPath) {
+        onShowToast(
+          'info',
+          'Không tìm thấy tệp trang chính (Index.cshtml, App.tsx, index.html…) để ghi tự động — chưa có tệp nào bị thay đổi.',
+        )
       } else {
-        onShowToast('info', 'Đã lưu nội dung vào bộ đệm giao diện.')
+        onShowToast(
+          'info',
+          'Không tìm thấy đoạn văn bản gốc khớp trong mã nguồn để thay thế tự động — chưa có tệp nào bị thay đổi.',
+        )
       }
-      onClose()
     } catch (err) {
       onShowToast('err', `Lỗi áp dụng nội dung: ${(err as Error).message}`)
     } finally {
@@ -601,7 +627,7 @@ YÊU CẦU QUAN TRỌNG:
 
   return (
     <Modal
-      title="AI tạo Theme & Nội dung (Chặng 6)"
+      title="AI tạo Theme & Nội dung"
       subtitle={
         projectName
           ? `${projectName} · Sinh design tokens chuẩn WCAG & nội dung thật không phá layout`
@@ -620,7 +646,7 @@ YÊU CẦU QUAN TRỌNG:
                 <span>·</span>
                 <span
                   style={{
-                    color: isWcagPass ? '#22c55e' : '#ef4444',
+                    color: isWcagPass ? 'var(--color-success-text)' : 'var(--color-error-text)',
                     fontWeight: 600,
                   }}
                 >
@@ -699,7 +725,7 @@ YÊU CẦU QUAN TRỌNG:
                       }
                       title={locks[item.id] ? 'Đang khoá: AI sẽ không thay đổi giá trị này' : 'Bấm để khoá'}
                     >
-                      {locks[item.id] ? <Lock size={10} style={{ color: '#a855f7' }} /> : <Unlock size={10} />}
+                      {locks[item.id] ? <Lock size={10} style={{ color: 'var(--accent-text)' }} /> : <Unlock size={10} />}
                       {item.label}
                     </button>
                   ))}
@@ -715,7 +741,7 @@ YÊU CẦU QUAN TRỌNG:
                     padding: '8px 10px',
                     borderRadius: 6,
                     fontSize: 11,
-                    color: '#f87171',
+                    color: 'var(--color-error-text)',
                     lineHeight: 1.4,
                   }}
                 >
@@ -729,7 +755,7 @@ YÊU CẦU QUAN TRỌNG:
                     style={{
                       marginTop: 6,
                       width: '100%',
-                      background: '#ef4444',
+                      background: 'var(--color-error, #ef4444)',
                       color: '#fff',
                       border: 'none',
                       fontSize: 10,
@@ -849,12 +875,12 @@ YÊU CẦU QUAN TRỌNG:
                       <span
                         className="pm-ai-content__len"
                         style={{
-                          color: isOverLimit ? '#ef4444' : 'var(--text-3)',
+                          color: isOverLimit ? 'var(--color-error-text)' : 'var(--text-3)',
                           fontWeight: isOverLimit ? 600 : 400,
                         }}
                       >
                         {field.value.length}/{field.maxLength} ký tự
-                        {isDirty && <span style={{ color: '#a855f7', marginLeft: 4 }}>*đã sửa</span>}
+                        {isDirty && <span style={{ color: 'var(--accent-text)', marginLeft: 4 }}>*đã sửa</span>}
                       </span>
                     </div>
                     <textarea
@@ -862,7 +888,7 @@ YÊU CẦU QUAN TRỌNG:
                       rows={field.maxLength > 70 ? 3 : 2}
                       value={field.value}
                       style={{
-                        borderColor: isOverLimit ? '#ef4444' : undefined,
+                        borderColor: isOverLimit ? 'var(--color-error, #ef4444)' : undefined,
                       }}
                       onChange={(event) =>
                         setFields((prev) =>
@@ -876,7 +902,7 @@ YÊU CẦU QUAN TRỌNG:
                       <div
                         style={{
                           fontSize: 10,
-                          color: '#ef4444',
+                          color: 'var(--color-error-text)',
                           display: 'flex',
                           alignItems: 'center',
                           gap: 4,

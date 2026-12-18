@@ -310,9 +310,9 @@
   padding: 5px 7px;
   font-size: 10.5px;
   line-height: 1.45;
-  color: var(--color-danger-text, #f87171);
-  background: color-mix(in srgb, var(--color-danger-text, #f87171) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-danger-text, #f87171) 35%, transparent);
+  color: var(--color-error-text);
+  background: color-mix(in srgb, var(--color-error-text) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-error-text) 35%, transparent);
   border-radius: 5px;
 }
 
@@ -444,7 +444,7 @@
 }
 
 .pm-search-filter-clear:hover {
-  color: var(--color-danger-text, #f87171);
+  color: var(--color-error-text);
   background: rgba(248, 113, 113, 0.1);
 }
 
@@ -487,6 +487,9 @@
 .pm-search-file-name {
   font-weight: 600;
   color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pm-search-file-dir {
@@ -495,6 +498,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
   flex: 1;
 }
 
@@ -672,8 +676,8 @@
 }
 
 .pm-page-card__btn:hover {
-  background: var(--panel-4, rgba(255, 255, 255, 0.1));
-  color: var(--text-1);
+  background: var(--panel-3);
+  color: var(--text);
 }
 
 .pm-page-card__btn.danger:hover {
@@ -754,8 +758,8 @@
 }
 
 .pm-page-node__toggle:hover {
-  background: var(--panel-4, rgba(255, 255, 255, 0.1));
-  color: var(--text-1);
+  background: var(--panel-3);
+  color: var(--text);
 }
 
 .pm-page-node__toggle.collapsed {
@@ -773,7 +777,7 @@
 .pm-page-node__title {
   font-size: calc(11.5px * var(--font-scale, 1));
   font-weight: 600;
-  color: var(--text-1);
+  color: var(--text);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -803,9 +807,9 @@
   font-weight: 600;
   padding: 0 5px;
   border-radius: 4px;
-  background: var(--panel-4, rgba(255, 255, 255, 0.08));
+  background: var(--panel-3);
   color: var(--text-3);
-  font-family: var(--font-sans, inherit);
+  font-family: var(--sans, inherit);
 }
 
 /* Nút thao tác chỉ nổi đè ở mép phải khi hover để không chiếm chỗ chữ khi sidebar hẹp */
@@ -1207,6 +1211,7 @@
   position: absolute;
   top: 0;
   left: 0;
+  z-index: 2;
   overflow: visible;
   pointer-events: none;
 }
@@ -1234,7 +1239,7 @@
 }
 
 .pm-gitgraph-row:hover {
-  background: var(--panel-2);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 
 .pm-gitgraph-row.active {
@@ -1302,6 +1307,22 @@
   color: var(--text);
 }
 
+[data-theme='light'] .pm-gitgraph-ref.branch {
+  color: #1d4ed8;
+}
+
+[data-theme='light'] .pm-gitgraph-ref.current {
+  color: #1e40af;
+}
+
+[data-theme='light'] .pm-gitgraph-ref.remote {
+  color: #6d28d9;
+}
+
+[data-theme='light'] .pm-gitgraph-ref.tag {
+  color: #b45309;
+}
+
 .pm-gitgraph-row__meta {
   display: flex;
   align-items: center;
@@ -1360,14 +1381,14 @@
   width: 320px;
   max-width: calc(100vw - 24px);
   padding: 14px 16px;
-  background: #181920;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: var(--panel);
+  border: 1px solid var(--line);
   border-radius: 10px;
-  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.75), 0 2px 10px rgba(0, 0, 0, 0.5);
+  box-shadow: var(--shadow-lg);
   animation: pm-git-popover-in 0.12s ease-out;
   display: flex;
   flex-direction: column;
-  color: #f1f5f9;
+  color: var(--text);
 }
 
 @keyframes pm-git-popover-in {
@@ -1393,14 +1414,14 @@
   font-size: 13px;
   font-weight: 700;
   line-height: 1.45;
-  color: #ffffff;
+  color: var(--text);
   word-break: break-word;
 }
 
 .pm-git-popover-card__close {
   background: transparent;
   border: none;
-  color: #8e95a5;
+  color: var(--text-3);
   cursor: pointer;
   padding: 3px;
   border-radius: 4px;
@@ -1412,8 +1433,8 @@
 }
 
 .pm-git-popover-card__close:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  background: var(--panel-2);
 }
 
 .pm-git-popover-card__grid {
@@ -1427,18 +1448,18 @@
 }
 
 .pm-git-popover-card__label {
-  color: #8e95a5;
+  color: var(--text-3);
   font-weight: 500;
 }
 
 .pm-git-popover-card__val {
-  color: #e2e8f0;
+  color: var(--text);
   word-break: break-word;
 }
 
 .pm-git-popover-card__val.mono {
   font-family: var(--font-mono, 'Consolas', 'Fira Code', monospace);
-  color: #cbd5e1;
+  color: var(--text-2);
 }
 
 .pm-git-popover-card__body {
@@ -1447,9 +1468,9 @@
   margin: 0 0 14px 0;
   padding: 8px 10px;
   border-radius: 6px;
-  background: rgba(0, 0, 0, 0.35);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  color: #cbd5e1;
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  color: var(--text-2);
   font-size: 11px;
   font-family: var(--font-mono, 'Consolas', monospace);
   line-height: 1.45;
@@ -1466,7 +1487,7 @@
   border-radius: 6px;
   background: rgba(239, 68, 68, 0.12);
   border: 1px solid rgba(239, 68, 68, 0.38);
-  color: #ff7e72;
+  color: var(--color-error-text);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
@@ -1474,8 +1495,8 @@
 }
 
 .pm-git-popover-card__btn-rollback:hover {
-  background: rgba(239, 68, 68, 0.24);
-  border-color: rgba(239, 68, 68, 0.65);
+  background: #dc2626;
+  border-color: #dc2626;
   color: #ffffff;
 }
 
@@ -1536,7 +1557,7 @@
 }
 
 .pm-rollback-warning code {
-  color: #fca5a5;
+  color: var(--color-error-text);
 }
 
 .pm-select--sm {
@@ -2299,16 +2320,16 @@
 
 .pm-file-context-menu__item:hover {
   background: color-mix(in srgb, var(--accent, #6d5df5) 20%, transparent);
-  color: #ffffff;
+  color: var(--text);
 }
 
 .pm-file-context-menu__item--danger {
-  color: #f87171;
+  color: var(--color-error-text);
 }
 
 .pm-file-context-menu__item--danger:hover {
   background: rgba(239, 68, 68, 0.18);
-  color: #fca5a5;
+  color: var(--color-error-text);
 }
 
 .pm-file-context-menu__divider {
@@ -2338,7 +2359,7 @@
   padding: 0 7px;
   border: 1px solid var(--line);
   border-radius: 4px;
-  background: var(--bg-card, var(--panel));
+  background: var(--panel);
   color: var(--text);
   font-size: 11.5px;
   font-weight: 600;
@@ -2426,7 +2447,7 @@
   padding: 7px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  background: var(--bg-subtle, rgba(0, 0, 0, 0.1));
+  background: var(--panel-2);
   min-width: 0;
 }
 
@@ -2724,7 +2745,7 @@
 }
 
 .pm-git-row-btn:hover {
-  background: var(--bg-card);
+  background: var(--panel);
   color: var(--text);
 }
 
@@ -2775,5 +2796,5 @@
   border-radius: 6px;
   font-size: 10.5px;
   color: var(--text-3);
-  background: var(--bg-subtle, transparent);
+  background: var(--panel-2);
 }

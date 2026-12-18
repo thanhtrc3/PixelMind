@@ -19,12 +19,13 @@ import {
 } from 'lucide-react'
 import type { RunLog, RunState, TerminalSession, TerminalShell } from '@shared/types'
 import { api } from '../lib/bridge'
-import { parseRunError } from '../lib/errorParser'
+import { parseRunError, type ParsedError } from '../lib/errorParser'
 import VisualErrorCard from './VisualErrorCard'
 
 interface LogPanelProps {
   logs: RunLog[]
   run?: RunState | null
+  parsedError?: ParsedError | null
   projectId?: string
   projectPath?: string
   onClear: () => void
@@ -68,12 +69,17 @@ const QUICK_COMMANDS = ['git status', 'npm run build', 'npm run typecheck', 'ls'
 function readXTermTheme() {
   const isLight =
     typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'light'
+  const cssBg =
+    typeof document !== 'undefined'
+      ? getComputedStyle(document.documentElement).getPropertyValue('--bg-inset').trim()
+      : ''
   if (isLight) {
+    const bg = cssBg || '#fbfcfe'
     return {
-      background: '#f8fafc',
+      background: bg,
       foreground: '#0f172a',
       cursor: '#4f46e5',
-      cursorAccent: '#f8fafc',
+      cursorAccent: bg,
       selectionBackground: 'rgba(79, 70, 229, 0.2)',
       black: '#1e293b',
       red: '#dc2626',
@@ -82,7 +88,7 @@ function readXTermTheme() {
       blue: '#2563eb',
       magenta: '#9333ea',
       cyan: '#0891b2',
-      white: '#e2e8f0',
+      white: '#475569',
       brightBlack: '#64748b',
       brightRed: '#ef4444',
       brightGreen: '#22c55e',
@@ -90,14 +96,15 @@ function readXTermTheme() {
       brightBlue: '#3b82f6',
       brightMagenta: '#a855f7',
       brightCyan: '#06b6d4',
-      brightWhite: '#ffffff',
+      brightWhite: '#1e293b',
     }
   }
+  const bg = cssBg || '#0a0b0e'
   return {
-    background: '#0b0f17',
+    background: bg,
     foreground: '#e2e8f0',
     cursor: '#8b7cf6',
-    cursorAccent: '#0b0f17',
+    cursorAccent: bg,
     selectionBackground: 'rgba(139, 124, 246, 0.28)',
     black: '#1e293b',
     red: '#f87171',
@@ -121,6 +128,7 @@ function readXTermTheme() {
 const LogPanel = ({
   logs,
   run,
+  parsedError: parsedErrorProp,
   projectId,
   projectPath,
   onClear,
@@ -158,8 +166,15 @@ const LogPanel = ({
   const pendingOutputRef = useRef<Map<string, string[]>>(new Map())
   const terminalIdsRef = useRef<Set<string>>(new Set())
   const autoSpawnedRef = useRef(false)
+  const fontSizeRef = useRef(fontSize)
+  const prevProjectPathRef = useRef<string | undefined>(projectPath)
 
-  const parsedError = useMemo(() => parseRunError(logs, run), [logs, run])
+  fontSizeRef.current = fontSize
+
+  const parsedError = useMemo(
+    () => (parsedErrorProp !== undefined ? parsedErrorProp : parseRunError(logs, run)),
+    [parsedErrorProp, logs, run],
+  )
 
   const filteredLogs = useMemo(() => {
     const q = logQuery.trim().toLowerCase()
@@ -220,16 +235,6 @@ const LogPanel = ({
     return () => observer.disconnect()
   }, [])
 
-  // Đồng bộ cỡ chữ trình soạn thảo / terminal cho mọi phiên XTerm đang mở
-  useEffect(() => {
-    xtermsRef.current.forEach(({ term, fit }) => {
-      term.options.fontSize = fontSize
-      try {
-        fit.fit()
-      } catch {}
-    })
-  }, [fontSize])
-
   // Dọn dẹp toàn bộ phiên PTY do panel này tạo khi unmount
   useEffect(() => {
     return () => {
@@ -243,6 +248,26 @@ const LogPanel = ({
       pendingOutputRef.current.clear()
     }
   }, [])
+
+  // Đóng và đặt lại các phiên Terminal khi chuyển sang dự án khác
+  useEffect(() => {
+    if (!projectPath) return
+    const prev = prevProjectPathRef.current
+    prevProjectPathRef.current = projectPath
+    if (!prev || prev === projectPath) return
+
+    const ids = [...terminalIdsRef.current]
+    ids.forEach((id) => {
+      void api.terminal.kill(id)
+    })
+    terminalIdsRef.current.clear()
+    xtermsRef.current.forEach(({ term }) => term.dispose())
+    xtermsRef.current.clear()
+    pendingOutputRef.current.clear()
+    autoSpawnedRef.current = false
+    setTerminals([])
+    setActiveTerminalId(null)
+  }, [projectPath])
 
   const fitAndResizeSession = useCallback(
     (sessionId: string) => {
@@ -262,6 +287,23 @@ const LogPanel = ({
     [activeTab, isCollapsed],
   )
 
+  // Đồng bộ cỡ chữ trình soạn thảo / terminal cho mọi phiên XTerm đang mở
+  useEffect(() => {
+    xtermsRef.current.forEach((inst, sessionId) => {
+      inst.term.options.fontSize = fontSize
+      if (
+        isCollapsed ||
+        activeTab !== 'terminal' ||
+        !inst.container ||
+        inst.container.clientWidth === 0 ||
+        inst.container.clientHeight === 0
+      ) {
+        return
+      }
+      fitAndResizeSession(sessionId)
+    })
+  }, [fontSize, isCollapsed, activeTab, fitAndResizeSession])
+
   // Gắn container DOM vào instance xterm của từng tab
   const attachTerminalContainer = useCallback(
     (sessionId: string, el: HTMLDivElement | null) => {
@@ -272,7 +314,7 @@ const LogPanel = ({
         const term = new XTerm({
           cursorBlink: true,
           cursorStyle: 'bar',
-          fontSize,
+          fontSize: fontSizeRef.current,
           lineHeight: 1.38,
           scrollback: 3000,
           fontFamily: "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
@@ -329,8 +371,15 @@ const LogPanel = ({
         })
       } else if (inst.container !== el) {
         inst.container = el
-        el.innerHTML = ''
-        inst.term.open(el)
+        if (inst.term.element) {
+          if (inst.term.element.parentElement !== el) {
+            el.innerHTML = ''
+            el.appendChild(inst.term.element)
+          }
+        } else {
+          el.innerHTML = ''
+          inst.term.open(el)
+        }
         window.requestAnimationFrame(() => fitAndResizeSession(sessionId))
       }
     },
@@ -420,15 +469,17 @@ const LogPanel = ({
   const restartTerminalSession = useCallback(
     async (sessionId: string) => {
       const target = terminals.find((t) => t.session.id === sessionId)
+      const shellName = target?.session.shell.toLowerCase() ?? ''
+      const nextShell: TerminalShell = shellName.includes('pwsh')
+        ? 'pwsh'
+        : shellName.includes('cmd')
+          ? 'cmd'
+          : shellName.includes('bash')
+            ? 'bash'
+            : selectedShell
       closeTerminalSession(sessionId)
       autoSpawnedRef.current = true
-      await createTerminalSession(
-        target?.session.shell.toLowerCase().includes('cmd')
-          ? 'cmd'
-          : target?.session.shell.toLowerCase().includes('bash')
-            ? 'bash'
-            : selectedShell,
-      )
+      await createTerminalSession(nextShell)
     },
     [closeTerminalSession, createTerminalSession, selectedShell, terminals],
   )

@@ -138,9 +138,11 @@ const ProjectDetail = ({
         </div>
 
         <div className="pm-row" style={{ flex: 'none' }}>
-          <button className="btn" onClick={onOpenDiagnosis} title="Báo cáo kiểm tra và đề xuất cho thư mục này">
-            <ShieldAlert size={13} /> Kiểm tra dự án {issuesCount > 0 && `(${issuesCount})`}
-          </button>
+          {!(diagnosis && diagnosis.hasIssues) && (
+            <button className="btn" onClick={onOpenDiagnosis} title="Báo cáo kiểm tra và đề xuất cho thư mục này">
+              <ShieldAlert size={13} /> Kiểm tra dự án
+            </button>
+          )}
           <button className="btn" onClick={onOpenFolder}>
             <FolderOpen size={13} /> Mở thư mục
           </button>
@@ -293,7 +295,6 @@ const ProjectDetail = ({
             {meta.pages.length} trang
           </span>
           <span className="pm-grow" />
-          <span className="pm-hint">Ảnh mẫu không bắt buộc</span>
           <button className="btn sm primary" onClick={onAddPage}>
             <Plus size={12} /> Thêm trang
           </button>
@@ -323,7 +324,7 @@ const ProjectDetail = ({
                 <th style={{ width: '13%' }}>Ảnh mẫu</th>
                 <th style={{ width: '15%' }}>Phần mềm</th>
                 <th style={{ width: '12%' }}>Khung</th>
-                <th style={{ width: 40 }} />
+                <th style={{ width: 72 }} />
               </tr>
             </thead>
             <tbody>
@@ -335,7 +336,7 @@ const ProjectDetail = ({
                   style={{ cursor: 'pointer' }}
                 >
                   <td className="pm-mono">
-                    <span style={{ color: 'var(--color-primary, #60a5fa)', fontWeight: 600 }}>{page.route}</span>
+                    <span style={{ color: 'var(--accent-text)', fontWeight: 600 }}>{page.route}</span>
                   </td>
                   <td>
                     {page.title}
@@ -349,28 +350,29 @@ const ProjectDetail = ({
                   <td className="pm-muted">{page.software}</td>
                   <td className="pm-muted pm-mono">{page.frame}</td>
                   <td>
-                    <button
-                      className="pm-ibtn"
-                      title="Xem trước trang này"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        if (onOpenPage) onOpenPage(page.route)
-                        else onWorkspace()
-                      }}
-                      style={{ marginRight: 4 }}
-                    >
-                      <ExternalLink size={12} />
-                    </button>
-                    <button
-                      className="pm-ibtn danger"
-                      title="Xoá trang khỏi danh sách"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        onRemovePage(page)
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}>
+                      <button
+                        className="pm-ibtn"
+                        title="Xem trước trang này"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          if (onOpenPage) onOpenPage(page.route)
+                          else onWorkspace()
+                        }}
+                      >
+                        <ExternalLink size={12} />
+                      </button>
+                      <button
+                        className="pm-ibtn danger"
+                        title="Xoá trang khỏi danh sách"
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          onRemovePage(page)
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -393,9 +395,11 @@ const ProjectDetail = ({
             <FolderGit2 size={13} />
             <b>Phiên bản</b>
             <span className="pm-grow" />
-            <button className="btn sm ghost" onClick={() => setAllVersions((value) => !value)}>
-              {allVersions ? 'Thu gọn' : 'Xem tất cả'}
-            </button>
+            {meta.versions.length > 3 && (
+              <button className="btn sm ghost" onClick={() => setAllVersions((value) => !value)}>
+                {allVersions ? 'Thu gọn' : 'Xem tất cả'}
+              </button>
+            )}
           </div>
           {visibleVersions.length === 0 ? (
             <div className="pm-box__empty">
@@ -468,7 +472,7 @@ const ProjectDetail = ({
               <span className="v">{meta.repo || '—'}</span>
             </div>
             <div className="pm-kv">
-              <span className="k">Người dùng tên</span>
+              <span className="k">Chủ sở hữu</span>
               <span className="v">{meta.owner}</span>
             </div>
           </div>
@@ -481,9 +485,11 @@ const ProjectDetail = ({
           <Activity size={13} />
           <b>Hoạt động gần đây</b>
           <span className="pm-grow" />
-          <button className="btn sm ghost" onClick={() => setAllActivity((value) => !value)}>
-            {allActivity ? 'Thu gọn' : 'Xem tất cả'}
-          </button>
+          {meta.activity.length > 5 && (
+            <button className="btn sm ghost" onClick={() => setAllActivity((value) => !value)}>
+              {allActivity ? 'Thu gọn' : 'Xem tất cả'}
+            </button>
+          )}
           <button className="btn sm" onClick={onOpenLog}>
             Mở nhật ký
           </button>

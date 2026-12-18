@@ -131,24 +131,32 @@ const ProjectView = ({
               : 'Chọn một thư mục chứa mã nguồn hoặc tạo nhanh dự án mới từ Template.'}
           </p>
           <div className="pm-empty__actions">
-            {onNewProject && (
-              <button className="btn primary" onClick={onNewProject} disabled={busy}>
-                <Plus size={13} /> Khởi tạo từ Template
+            {projects.length > 0 ? (
+              <button className="btn primary" onClick={() => setQuery('')}>
+                Xoá bộ lọc
               </button>
+            ) : (
+              <>
+                {onNewProject && (
+                  <button className="btn primary" onClick={onNewProject} disabled={busy}>
+                    <Plus size={13} /> Khởi tạo từ Template
+                  </button>
+                )}
+                {onCloneGit && (
+                  <button className="btn" onClick={onCloneGit} disabled={busy}>
+                    <GitFork size={13} /> Clone từ Git
+                  </button>
+                )}
+                {onImportZip && (
+                  <button className="btn" onClick={onImportZip} disabled={busy}>
+                    <FileArchive size={13} /> Nhập từ ZIP
+                  </button>
+                )}
+                <button className="btn" onClick={onOpenFolder} disabled={busy}>
+                  <FolderOpen size={13} /> Mở thư mục có sẵn
+                </button>
+              </>
             )}
-            {onCloneGit && (
-              <button className="btn" onClick={onCloneGit} disabled={busy}>
-                <GitFork size={13} /> Clone từ Git
-              </button>
-            )}
-            {onImportZip && (
-              <button className="btn" onClick={onImportZip} disabled={busy}>
-                <FileArchive size={13} /> Nhập từ ZIP
-              </button>
-            )}
-            <button className="btn" onClick={onOpenFolder} disabled={busy}>
-              <FolderOpen size={13} /> Mở thư mục có sẵn
-            </button>
           </div>
         </div>
       ) : (
@@ -162,7 +170,6 @@ const ProjectView = ({
                 <div className="pm-grow">
                   <div className="pm-pcard__name">
                     <span>{project.name}</span>
-                    {project.favorite && <Star size={11} fill="currentColor" style={{ color: 'var(--warn)' }} />}
                   </div>
                   <div className="pm-pcard__path" title={project.path}>
                     {shortPath(project.path, home)}

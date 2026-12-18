@@ -67,18 +67,20 @@ const FileTree = ({
   /* Tự mở các thư mục cha của tệp đang chọn */
   useEffect(() => {
     if (!selectedPath) return
+    const normSelected = normalizeSlash(selectedPath).toLowerCase()
     setExpanded((prev) => {
       const next = new Set(prev)
-      const walk = (list: FileNode[], ancestors: string[]) => {
+      const walk = (list: FileNode[]) => {
         for (const node of list) {
           if (node.type !== 'dir') continue
-          if (selectedPath.startsWith(node.path)) {
+          const normDir = normalizeSlash(node.path).replace(/\/+$/, '').toLowerCase()
+          if (normSelected === normDir || normSelected.startsWith(`${normDir}/`)) {
             next.add(node.path)
-            walk(node.children ?? [], [...ancestors, node.path])
+            walk(node.children ?? [])
           }
         }
       }
-      walk(nodes, [])
+      walk(nodes)
       return next
     })
   }, [selectedPath, nodes])
@@ -140,6 +142,7 @@ const FileTree = ({
 
   const handleTreeBackgroundContextMenu = (e: React.MouseEvent) => {
     e.preventDefault()
+    e.stopPropagation()
     setContextMenu({
       x: e.clientX,
       y: e.clientY,
@@ -244,8 +247,8 @@ const FileTree = ({
         <div
           className="pm-file-context-menu"
           style={{
-            left: Math.min(window.innerWidth - 240, contextMenu.x),
-            top: Math.min(window.innerHeight - 320, contextMenu.y),
+            left: Math.max(8, Math.min(window.innerWidth - 240, contextMenu.x)),
+            top: Math.max(8, Math.min(window.innerHeight - 320, contextMenu.y)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -271,7 +274,6 @@ const FileTree = ({
               >
                 <ExternalLink size={13} />
                 <span>Mở trong File Explorer</span>
-                <span className="pm-file-context-menu__shortcut">Shift+Alt+R</span>
               </button>
 
               <div className="pm-file-context-menu__divider" />
@@ -308,7 +310,6 @@ const FileTree = ({
               >
                 <Copy size={13} />
                 <span>Sao chép đường dẫn</span>
-                <span className="pm-file-context-menu__shortcut">Shift+Alt+C</span>
               </button>
               <button
                 className="pm-file-context-menu__item"
@@ -357,7 +358,6 @@ const FileTree = ({
               >
                 <ExternalLink size={13} />
                 <span>Mở trong File Explorer</span>
-                <span className="pm-file-context-menu__shortcut">Shift+Alt+R</span>
               </button>
 
               <div className="pm-file-context-menu__divider" />
@@ -394,7 +394,6 @@ const FileTree = ({
               >
                 <Copy size={13} />
                 <span>Sao chép đường dẫn</span>
-                <span className="pm-file-context-menu__shortcut">Shift+Alt+C</span>
               </button>
               <button
                 className="pm-file-context-menu__item"

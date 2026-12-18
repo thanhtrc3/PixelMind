@@ -54,19 +54,21 @@ export const FloatingToolWindow: React.FC<FloatingToolWindowProps> = ({
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation()
+        e.stopImmediatePropagation()
         onClose()
       }
     }
     window.addEventListener('resize', handleResize)
-    window.addEventListener('keydown', handleKey)
+    window.addEventListener('keydown', handleKey, true)
     return () => {
       window.removeEventListener('resize', handleResize)
-      window.removeEventListener('keydown', handleKey)
+      window.removeEventListener('keydown', handleKey, true)
     }
   }, [open, onClose])
 
   useEffect(() => {
     if (!dragMode) return
+    document.body.classList.add('pm-dragging-propwin')
     const onMove = (e: MouseEvent) => {
       const { startX, startY, startRect } = dragRef.current
       const dx = e.clientX - startX
@@ -80,9 +82,12 @@ export const FloatingToolWindow: React.FC<FloatingToolWindowProps> = ({
     const onUp = () => setDragMode(null)
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)
+    window.addEventListener('blur', onUp)
     return () => {
+      document.body.classList.remove('pm-dragging-propwin')
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('blur', onUp)
     }
   }, [dragMode])
 

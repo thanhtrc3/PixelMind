@@ -466,7 +466,7 @@ export const WorkspaceSidebar = ({
       file,
       fullPath: matches[0].fullPath,
       name: file.split(/[\\/]/).pop() || file,
-      ext: (file.split('.').pop() || '').toLowerCase(),
+      ext: file.includes('.') ? (file.split('.').pop() || '').toLowerCase() : '',
       matches,
     }))
   }, [contentMatches])
@@ -859,34 +859,45 @@ export const WorkspaceSidebar = ({
     if (!selectedElement) return
     const iframe = (document.querySelector('iframe.canvas__iframe') ||
       document.querySelector('.canvas__frame iframe')) as HTMLIFrameElement | null
-    if (iframe?.contentWindow) {
-      iframe.contentWindow.postMessage(
-        {
-          type: 'PM_APPLY_STYLE',
-          payload: {
-            target: {
-              tagName: selectedElement.tagName,
-              id: selectedElement.id,
-              className: selectedElement.className,
-              domPath: (selectedElement as any).domPath,
-              uid: selectedElement.uid,
-              selector: selectedElement.selector,
-            },
-            styles: {
-              backgroundColor: '',
-              color: '',
-              borderColor: '',
-              fontSize: '',
-              padding: '',
-              margin: '',
-              gap: '',
-              borderRadius: '',
-            },
-          },
-        },
-        '*'
-      )
+    if (!iframe?.contentWindow) {
+      onShowToast('info', 'Canvas chưa sẵn sàng — hãy mở tab Xem trước trước khi đặt lại style.')
+      return
     }
+    const resetStyles: Record<string, string> = {
+      backgroundColor: '',
+      color: '',
+      borderColor: '',
+      fontSize: '',
+      padding: '',
+      margin: '',
+      gap: '',
+      borderRadius: '',
+    }
+    window.dispatchEvent(
+      new CustomEvent('pm:apply-token-style', {
+        detail: {
+          styles: resetStyles,
+          tokenName: 'Đặt lại mặc định',
+        },
+      }),
+    )
+    iframe.contentWindow.postMessage(
+      {
+        type: 'PM_APPLY_STYLE',
+        payload: {
+          target: {
+            tagName: selectedElement.tagName,
+            id: selectedElement.id,
+            className: selectedElement.className,
+            domPath: (selectedElement as any).domPath,
+            uid: selectedElement.uid,
+            selector: selectedElement.selector,
+          },
+          styles: resetStyles,
+        },
+      },
+      '*'
+    )
     onShowToast('info', `✨ Đã đặt lại style mặc định cho <${selectedElement.tagName.toLowerCase()}>`)
   }
 
@@ -1045,12 +1056,14 @@ export const WorkspaceSidebar = ({
   const handleSelectLayer = (layer: LayerNode) => {
     setSelectedLayerId(layer.id)
     const iframe = document.querySelector('iframe.canvas__iframe') as HTMLIFrameElement | null
-    if (iframe?.contentWindow) {
-      iframe.contentWindow.postMessage(
-        { type: 'PM_SELECT_BY_UID', uid: layer.uid || layer.id, selector: layer.selector },
-        '*'
-      )
+    if (!iframe?.contentWindow) {
+      onShowToast('info', 'Canvas chưa sẵn sàng — hãy mở tab Xem trước và chạy dự án.')
+      return
     }
+    iframe.contentWindow.postMessage(
+      { type: 'PM_SELECT_BY_UID', uid: layer.uid || layer.id, selector: layer.selector },
+      '*'
+    )
     onShowToast('info', `Đã chọn phần tử “${layer.label}” (${layer.tag})`)
   }
 
@@ -1067,9 +1080,11 @@ export const WorkspaceSidebar = ({
   const handleMoveDomNode = (action: 'up' | 'down' | 'outdent' | 'indent') => {
     if (!selectedLayerId) return
     const iframe = document.querySelector('iframe.canvas__iframe') as HTMLIFrameElement | null
-    if (iframe?.contentWindow) {
-      iframe.contentWindow.postMessage({ type: 'PM_MOVE_DOM_NODE', action, uid: selectedLayerId }, '*')
+    if (!iframe?.contentWindow) {
+      onShowToast('info', 'Canvas chưa sẵn sàng — hãy mở tab Xem trước để di chuyển phần tử.')
+      return
     }
+    iframe.contentWindow.postMessage({ type: 'PM_MOVE_DOM_NODE', action, uid: selectedLayerId }, '*')
     const labels: Record<string, string> = {
       up: 'Di chuyển lên',
       down: 'Di chuyển xuống',
@@ -1082,9 +1097,11 @@ export const WorkspaceSidebar = ({
   const handleResetPosition = () => {
     if (!selectedLayerId) return
     const iframe = document.querySelector('iframe.canvas__iframe') as HTMLIFrameElement | null
-    if (iframe?.contentWindow) {
-      iframe.contentWindow.postMessage({ type: 'PM_RESET_POSITION', uid: selectedLayerId }, '*')
+    if (!iframe?.contentWindow) {
+      onShowToast('info', 'Canvas chưa sẵn sàng — hãy mở tab Xem trước để đặt lại vị trí.')
+      return
     }
+    iframe.contentWindow.postMessage({ type: 'PM_RESET_POSITION', uid: selectedLayerId }, '*')
     onShowToast('ok', 'Đã đặt lại phần tử về vị trí tự nhiên trong khung cha!')
   }
 
@@ -1567,7 +1584,7 @@ export const WorkspaceSidebar = ({
             {dynamic && page?.sampleParams && page.sampleParams.length > 0 && (
               <div
                 className="pm-page-card__badge"
-                style={{ background: 'rgba(234, 179, 8, 0.12)', color: '#eab308' }}
+                style={{ background: 'var(--color-warning-muted)', color: 'var(--color-warning-text, #eab308)' }}
               >
                 <Hash size={9} /> {page.sampleParams.length} ID mẫu
               </div>
@@ -1690,7 +1707,7 @@ export const WorkspaceSidebar = ({
         <button
           className={`pm-ws-tab-btn ${activeTab === 'design' ? 'active' : ''}`}
           onClick={() => onActiveTabChange('design')}
-          title="Hệ thống thiết kế (Design Tokens)"
+          title="Bảng Design Tokens"
         >
           <Palette size={16} />
         </button>
@@ -1721,7 +1738,7 @@ export const WorkspaceSidebar = ({
         {activeTab === 'files' && (
           <>
             <div className="pm-ws-hd">
-              <span className="pm-ws-hd__title">
+              <span className="pm-ws-hd__title" title="Tệp mã nguồn">
                 <FolderTree size={13} /> Tệp mã nguồn
               </span>
               <div className="pm-ws-hd__actions">
@@ -1922,7 +1939,7 @@ export const WorkspaceSidebar = ({
                       giới hạn phần mở rộng/thư mục hoặc loại trừ tệp sinh tự động.
                     </div>
                   ) : searchQueryError ? (
-                    <div className="pm-hint" style={{ padding: '20px 14px', lineHeight: 1.6, color: 'var(--color-danger-text, #f87171)' }}>
+                    <div className="pm-hint" style={{ padding: '20px 14px', lineHeight: 1.6, color: 'var(--color-error-text)' }}>
                       {searchQueryError}
                     </div>
                   ) : groupedContentMatches.length === 0 ? (
@@ -2222,7 +2239,7 @@ export const WorkspaceSidebar = ({
         {activeTab === 'pages' && (
           <>
             <div className="pm-ws-hd">
-              <span className="pm-ws-hd__title">
+              <span className="pm-ws-hd__title" title="Trang dự án">
                 <FileText size={13} /> Trang dự án
               </span>
               <div className="pm-ws-hd__actions">
@@ -2292,13 +2309,15 @@ export const WorkspaceSidebar = ({
                 )}
               </div>
 
-              <button
-                className="btn secondary"
-                onClick={onAddPage}
-                style={{ marginTop: 8, width: '100%', fontSize: 11.5, gap: 5 }}
-              >
-                <Plus size={12} /> Thêm trang mới…
-              </button>
+              {routeTree.length === 0 && !pagesSearch && (
+                <button
+                  className="btn secondary"
+                  onClick={onAddPage}
+                  style={{ marginTop: 8, width: '100%', fontSize: 11.5, gap: 5 }}
+                >
+                  <Plus size={12} /> Thêm trang mới…
+                </button>
+              )}
             </div>
           </>
         )}
@@ -2307,7 +2326,7 @@ export const WorkspaceSidebar = ({
         {activeTab === 'assets' && (
           <>
             <div className="pm-ws-hd">
-              <span className="pm-ws-hd__title">
+              <span className="pm-ws-hd__title" title="Tài nguyên & Ảnh mẫu">
                 <ImageIcon size={13} /> Tài nguyên & Ảnh mẫu
               </span>
               <div className="pm-ws-hd__actions">
@@ -2394,7 +2413,7 @@ export const WorkspaceSidebar = ({
                     Chưa có ảnh nào trong dự án.
                   </p>
                   <p className="pm-muted" style={{ fontSize: 10.5 }}>
-                    Bấm “Thêm ảnh từ máy tính” để thêm ảnh vào thư mục assets/ và dùng làm ảnh mẫu.
+                    Bấm “Thêm ảnh” để thêm ảnh vào thư mục assets/ và dùng làm ảnh mẫu.
                   </p>
                 </div>
               ) : (
@@ -2460,7 +2479,7 @@ export const WorkspaceSidebar = ({
         {activeTab === 'versions' && (
           <>
             <div className="pm-ws-hd">
-              <span className="pm-ws-hd__title">
+              <span className="pm-ws-hd__title" title="Lịch sử phiên bản">
                 <History size={13} /> Lịch sử phiên bản
               </span>
             </div>
@@ -2481,7 +2500,7 @@ export const WorkspaceSidebar = ({
         {activeTab === 'design' && (
           <>
             <div className="pm-ws-hd">
-              <span className="pm-ws-hd__title">
+              <span className="pm-ws-hd__title" title="Hệ thống thiết kế">
                 <Palette size={13} /> Hệ thống thiết kế
               </span>
               <div className="pm-ws-hd__actions">
@@ -3072,7 +3091,7 @@ export const WorkspaceSidebar = ({
                                 </div>
                                 <div className="pm-token-metric-code">
                                   <code>var({varName})</code>
-                                  <span style={{ marginLeft: 'auto', fontSize: '9.5px', color: '#94a3b8' }}>
+                                  <span style={{ marginLeft: 'auto', fontSize: '9.5px', color: 'var(--text-3)' }}>
                                     {bp.description || 'Responsive'}
                                   </span>
                                 </div>
@@ -3106,7 +3125,7 @@ export const WorkspaceSidebar = ({
                                 title={`Biến ${varName}: ${v.value}\nNhấp để sao chép var(${varName})`}
                               >
                                 <div className="pm-token-metric-header">
-                                  <span className="pm-token-metric-name" style={{ color: '#38bdf8' }}>
+                                  <span className="pm-token-metric-name" style={{ color: 'var(--accent-text)' }}>
                                     {varName}
                                   </span>
                                   <span className="pm-token-metric-val">{v.value}</span>
@@ -3133,7 +3152,7 @@ export const WorkspaceSidebar = ({
                                 </div>
                                 <div className="pm-token-metric-code">
                                   <code>var({varName})</code>
-                                  <span style={{ marginLeft: 'auto', fontSize: '9.5px', color: '#94a3b8' }}>
+                                  <span style={{ marginLeft: 'auto', fontSize: '9.5px', color: 'var(--text-3)' }}>
                                     {v.category || 'other'}
                                   </span>
                                 </div>

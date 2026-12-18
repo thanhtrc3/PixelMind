@@ -135,18 +135,18 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ color: 'var(--muted, #64748b)' }}>Nền tảng:</span>
-            <b style={{ color: 'var(--text, #f8fafc)', textTransform: 'capitalize' }}>{provider}</b>
+            <span style={{ color: 'var(--text-3)' }}>Nền tảng:</span>
+            <b style={{ color: 'var(--text)', textTransform: 'capitalize' }}>{provider}</b>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ color: 'var(--muted, #64748b)' }}>Lệnh thực thi:</span>
-            <code style={{ fontSize: 11, color: command ? 'var(--accent, #6d5df5)' : 'var(--muted, #64748b)' }}>
+            <span style={{ color: 'var(--text-3)' }}>Lệnh thực thi:</span>
+            <code style={{ fontSize: 11, color: command ? 'var(--accent)' : 'var(--text-3)' }}>
               {command || '(chưa cấu hình)'}
             </code>
           </div>
           {project.meta?.deployUrl && (
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line, #1e293b)', paddingTop: 6 }}>
-              <span style={{ color: 'var(--muted, #64748b)' }}>Lần triển khai trước:</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--line)', paddingTop: 6 }}>
+              <span style={{ color: 'var(--text-3)' }}>Lần triển khai trước:</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <a
                   href={project.meta.deployUrl}
@@ -154,12 +154,12 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
                     e.preventDefault()
                     handleOpenExternal(project.meta.deployUrl!)
                   }}
-                  style={{ color: '#38bdf8', textDecoration: 'underline', fontSize: 11.5 }}
+                  style={{ color: 'var(--color-info-text)', textDecoration: 'underline', fontSize: 11.5 }}
                 >
                   {project.meta.deployUrl}
                 </a>
                 {project.meta.deployAt && (
-                  <span style={{ color: 'var(--muted, #64748b)', fontSize: 10.5 }}>
+                  <span style={{ color: 'var(--text-3)', fontSize: 10.5 }}>
                     ({new Date(project.meta.deployAt).toLocaleDateString()})
                   </span>
                 )}
@@ -177,7 +177,7 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
               borderRadius: 6,
               background: 'rgba(234, 179, 8, 0.1)',
               border: '1px solid rgba(234, 179, 8, 0.3)',
-              color: '#fbbf24',
+              color: 'var(--color-warning-text)',
               fontSize: 12,
               display: 'flex',
               gap: 8,
@@ -200,7 +200,7 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
               borderRadius: 6,
               background: 'rgba(239, 68, 68, 0.1)',
               border: '1px solid rgba(239, 68, 68, 0.3)',
-              color: '#f87171',
+              color: 'var(--color-error-text)',
               fontSize: 12,
               display: 'flex',
               gap: 8,
@@ -228,18 +228,18 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
               gap: 8,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#4ade80', fontSize: 12.5, fontWeight: 600 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--color-success-text)', fontSize: 12.5, fontWeight: 600 }}>
               <Check size={16} /> Triển khai thành công!
             </div>
             {activeUrl ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: 'var(--panel-2, #0f172a)', padding: '6px 10px', borderRadius: 6, border: '1px solid var(--line, #1e293b)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: 'var(--panel-2)', padding: '6px 10px', borderRadius: 6, border: '1px solid var(--line)' }}>
                 <a
                   href={activeUrl}
                   onClick={(e) => {
                     e.preventDefault()
                     handleOpenExternal(activeUrl)
                   }}
-                  style={{ color: '#38bdf8', textDecoration: 'underline', fontSize: 12.5, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                  style={{ color: 'var(--color-info-text)', textDecoration: 'underline', fontSize: 12.5, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
                 >
                   {activeUrl}
                 </a>
@@ -249,7 +249,7 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
                   title="Sao chép URL"
                   style={{ padding: '4px 8px', fontSize: 11 }}
                 >
-                  {copied ? <Check size={12} color="#4ade80" /> : <Copy size={12} />} Sao chép
+                  {copied ? <Check size={12} color="var(--color-success-text)" /> : <Copy size={12} />} Sao chép
                 </button>
                 <button
                   className="pm-btn pm-btn--ghost"
@@ -261,7 +261,7 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
                 </button>
               </div>
             ) : (
-              <div style={{ fontSize: 11.5, color: 'var(--muted, #64748b)' }}>
+              <div style={{ fontSize: 11.5, color: 'var(--text-3)' }}>
                 Không tìm thấy URL trong output của lệnh deploy. Kiểm tra nhật ký bên dưới.
               </div>
             )}
@@ -270,7 +270,7 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
 
         {/* Nhật ký Deploy */}
         <div>
-          <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text, #f8fafc)', marginBottom: 6, display: 'flex', justifyContent: 'space-between' }}>
+          <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text)', marginBottom: 6, display: 'flex', justifyContent: 'space-between' }}>
             <span>Nhật ký triển khai ({logs.length} dòng)</span>
             {logs.length > 0 && (
               <button
@@ -290,25 +290,30 @@ export default function DeployDialog({ project, settings, onClose, onShowToast }
               padding: 10,
               height: 220,
               overflowY: 'auto',
-              background: '#0a0d14',
+              background: 'var(--bg-inset)',
               borderRadius: 6,
-              border: '1px solid var(--line, #1e293b)',
+              border: '1px solid var(--line)',
               fontFamily: 'Consolas, "JetBrains Mono", monospace',
               fontSize: 11,
               lineHeight: 1.5,
-              color: '#cbd5e1',
+              color: 'var(--text-2)',
               whiteSpace: 'pre-wrap',
               wordBreak: 'break-all',
             }}
           >
             {logs.length === 0 ? (
-              <span style={{ color: '#475569' }}>Chưa có nhật ký. Bấm &quot;Triển khai ngay&quot; để bắt đầu.</span>
+              <span style={{ color: 'var(--text-3)' }}>Chưa có nhật ký. Bấm &quot;Triển khai ngay&quot; để bắt đầu.</span>
             ) : (
               logs.map((l, i) => (
                 <span
                   key={i}
                   style={{
-                    color: l.stream === 'stderr' ? '#f87171' : l.stream === 'system' ? '#38bdf8' : '#e2e8f0',
+                    color:
+                      l.stream === 'stderr'
+                        ? 'var(--color-error-text)'
+                        : l.stream === 'system'
+                          ? 'var(--color-info-text)'
+                          : 'var(--text)',
                   }}
                 >
                   {l.text}

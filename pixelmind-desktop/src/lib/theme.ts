@@ -31,15 +31,18 @@ export function applyThemeVariables(
   canvasGrid?: boolean,
 ) {
   const root = document.documentElement
+  const isLight = root.dataset.theme === 'light'
   const [r, g, b] = hexToRgb(accent)
+  const hoverAccent = isLight ? mix(accent, 0, 0.14) : mix(accent, 255, 0.24)
+  const softAlpha = isLight ? 0.12 : 0.14
 
   root.style.setProperty('--accent', accent)
   root.style.setProperty('--accent-strong', mix(accent, 0, 0.16))
-  root.style.setProperty('--accent-2', mix(accent, 255, 0.24))
-  root.style.setProperty('--accent-hover', mix(accent, 255, 0.24))
-  root.style.setProperty('--accent-text', mix(accent, 255, 0.6))
-  root.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, 0.14)`)
-  root.style.setProperty('--accent-muted', `rgba(${r}, ${g}, ${b}, 0.14)`)
+  root.style.setProperty('--accent-2', hoverAccent)
+  root.style.setProperty('--accent-hover', hoverAccent)
+  root.style.setProperty('--accent-text', isLight ? mix(accent, 0, 0.34) : mix(accent, 255, 0.6))
+  root.style.setProperty('--accent-soft', `rgba(${r}, ${g}, ${b}, ${softAlpha})`)
+  root.style.setProperty('--accent-muted', `rgba(${r}, ${g}, ${b}, ${softAlpha})`)
   root.style.setProperty('--accent-muted-2', `rgba(${r}, ${g}, ${b}, 0.22)`)
   root.style.setProperty('--accent-line', `rgba(${r}, ${g}, ${b}, 0.42)`)
   root.style.setProperty('--border-focus', accent)

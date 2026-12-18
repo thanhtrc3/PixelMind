@@ -126,7 +126,7 @@ const ExportZipDialog = ({
         )
       }
     >
-      <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, width: '100%' }}>
+      <div style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14, width: '100%', overflowY: 'auto', maxHeight: '100%', minHeight: 0 }}>
         <div className="pm-archive-summary">
           <div className="pm-archive-summary__head">
             <ShieldCheck size={14} /> Dự án sẽ được đóng gói

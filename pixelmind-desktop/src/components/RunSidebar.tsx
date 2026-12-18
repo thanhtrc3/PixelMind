@@ -127,7 +127,7 @@ const RunSidebar = ({
         <div className="pm-card__hd">
           <Play size={12} /> Chạy dự án
           <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-            {diagnosis && (
+            {diagnosis && onOpenDiagnosis && (
               <button
                 className="pm-ibtn"
                 onClick={onOpenDiagnosis}
@@ -397,7 +397,7 @@ const RunSidebar = ({
           <FolderOpen size={12} /> Hành động nhanh
         </div>
         <div className="pm-card__bd">
-          {onOpenDiagnosis && (
+          {!diagnosis && onOpenDiagnosis && (
             <button className="btn sm" onClick={onOpenDiagnosis}>
               <ShieldAlert size={12} /> Báo cáo kiểm tra dự án
             </button>

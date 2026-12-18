@@ -51,8 +51,15 @@ const DiagnosisDialog = ({
   const issues = diagnosis?.issues ?? []
   const hasErrors = issues.some((i) => i.level === 'error')
   const missingDeps = issues.find((i) => i.type === 'missing_deps')
-  const missingHtml = issues.find((i) => i.actionKind === 'create_index_html')
-  const missingDev = issues.find((i) => i.actionKind === 'add_dev_script')
+  const hasInlineInstall = issues.some((i) => i.actionKind === 'install')
+  const hasActionableFix =
+    Boolean(missingDeps) ||
+    issues.some(
+      (i) =>
+        i.actionKind === 'install' ||
+        (i.actionKind === 'create_index_html' && Boolean(onCreateIndexHtml)) ||
+        (i.actionKind === 'add_dev_script' && Boolean(onAddDevScript)),
+    )
 
   return (
     <Modal
@@ -69,9 +76,9 @@ const DiagnosisDialog = ({
           </button>
           <div className="grow" />
           <button className="btn" onClick={onClose}>
-            {missingDeps || missingHtml || missingDev ? 'Để sau' : 'Đóng'}
+            {hasActionableFix ? 'Để sau' : 'Đóng'}
           </button>
-          {missingDeps && (
+          {missingDeps && !hasInlineInstall && (
             <button className="btn primary" onClick={onInstall} disabled={installing}>
               {installing ? (
                 <>
@@ -92,16 +99,6 @@ const DiagnosisDialog = ({
                       : `Cài đặt ngay (${project.packageManager || 'npm'} install)`}
                 </>
               )}
-            </button>
-          )}
-          {!missingDeps && missingHtml && onCreateIndexHtml && (
-            <button className="btn primary" onClick={onCreateIndexHtml}>
-              <FileCode2 size={13} /> Tạo tệp index.html ngay
-            </button>
-          )}
-          {!missingDeps && !missingHtml && missingDev && onAddDevScript && (
-            <button className="btn primary" onClick={onAddDevScript}>
-              <PlusCircle size={13} /> Thêm script dev ngay
             </button>
           )}
         </>
@@ -156,10 +153,25 @@ const DiagnosisDialog = ({
                     <div className="pm-issue-prompt">
                       <div className="pm-issue-prompt__desc">
                         <span>
-                          👉 <b>{project.packageManager === 'dotnet' ? 'Bạn có muốn PixelMind tự động khôi phục các gói NuGet ngay không?' : 'Bạn có muốn PixelMind tự động cài đặt thư viện ngay không?'}</b>
+                          👉{' '}
+                          <b>
+                            {project.packageManager === 'dotnet'
+                              ? 'Bạn có muốn PixelMind tự động khôi phục các gói NuGet ngay không?'
+                              : project.packageManager === 'flutter'
+                                ? 'Bạn có muốn PixelMind tự động tải các gói Flutter ngay không?'
+                                : 'Bạn có muốn PixelMind tự động cài đặt thư viện ngay không?'}
+                          </b>
                         </span>
                         <p className="pm-hint">
-                          Hệ thống sẽ chạy <code>{project.packageManager === 'dotnet' ? 'dotnet restore' : `${project.packageManager || 'npm'} install`}</code> và hiển thị tiến trình trực tiếp.
+                          Hệ thống sẽ chạy{' '}
+                          <code>
+                            {project.packageManager === 'dotnet'
+                              ? 'dotnet restore'
+                              : project.packageManager === 'flutter'
+                                ? 'flutter pub get'
+                                : `${project.packageManager || 'npm'} install`}
+                          </code>{' '}
+                          và hiển thị tiến trình trực tiếp.
                         </p>
                       </div>
                       <button
@@ -169,14 +181,21 @@ const DiagnosisDialog = ({
                       >
                         {installing ? (
                           <>
-                            <Loader2 size={13} className="pm-spin" /> {project.packageManager === 'dotnet' ? 'Đang khôi phục...' : 'Đang cài đặt thư viện...'}
+                            <Loader2 size={13} className="pm-spin" />{' '}
+                            {project.packageManager === 'dotnet'
+                              ? 'Đang khôi phục...'
+                              : project.packageManager === 'flutter'
+                                ? 'Đang tải gói...'
+                                : 'Đang cài đặt thư viện...'}
                           </>
                         ) : (
                           <>
                             <Zap size={13} />{' '}
                             {project.packageManager === 'dotnet'
                               ? 'Khôi phục ngay (dotnet restore)'
-                              : `Cài đặt ngay (${project.packageManager || 'npm'} install)`}
+                              : project.packageManager === 'flutter'
+                                ? 'Tải ngay (flutter pub get)'
+                                : `Cài đặt ngay (${project.packageManager || 'npm'} install)`}
                           </>
                         )}
                       </button>

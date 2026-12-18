@@ -92,6 +92,15 @@ const iconForExt = (ext: string) => {
   return FileIcon
 }
 
+const toRelPath = (fullPath: string, root: string): string => {
+  const normRoot = root.replace(/\\/g, '/').replace(/\/+$/, '')
+  const normPath = fullPath.replace(/\\/g, '/')
+  if (normRoot && normPath.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) {
+    return normPath.slice(normRoot.length + 1)
+  }
+  return fullPath
+}
+
 const flattenFiles = (
   nodes: FileNode[],
   root = '',
@@ -99,12 +108,7 @@ const flattenFiles = (
 ): Array<{ path: string; name: string; relPath: string; ext: string }> => {
   for (const n of nodes) {
     if (n.type === 'file') {
-      const normRoot = root.replace(/\\/g, '/')
-      const normPath = n.path.replace(/\\/g, '/')
-      const rel = normRoot && normPath.startsWith(normRoot)
-        ? normPath.slice(normRoot.length).replace(/^\//, '')
-        : n.path
-      out.push({ path: n.path, name: n.name, relPath: rel, ext: n.ext })
+      out.push({ path: n.path, name: n.name, relPath: toRelPath(n.path, root), ext: n.ext })
     } else if (n.children) {
       flattenFiles(n.children, root, out)
     }
@@ -206,20 +210,15 @@ const CommandPalette = ({
     if (!q) {
       const results: PaletteEntry[] = []
       if (recentPaths && recentPaths.length > 0) {
-        const rootNorm = (rootPath || '').replace(/\\/g, '/')
         for (const p of recentPaths.slice(0, 8)) {
           const name = p.split(/[\\/]/).pop() || p
           const ext = (name.split('.').pop() || '').toLowerCase()
-          const normP = p.replace(/\\/g, '/')
-          const rel = rootNorm && normP.startsWith(rootNorm)
-            ? normP.slice(rootNorm.length).replace(/^\//, '')
-            : p
           results.push({
             kind: 'file',
             id: `recent-${p}`,
             path: p,
             name,
-            relPath: rel,
+            relPath: toRelPath(p, rootPath),
             ext,
             isRecent: true,
           })
@@ -272,6 +271,7 @@ const CommandPalette = ({
 
   const exec = (item: PaletteEntry | undefined) => {
     if (!item) return
+    if (item.kind === 'command' && item.disabled) return
     onClose()
     if (item.kind === 'file') {
       onOpenFile?.(item.path)
@@ -279,7 +279,6 @@ const CommandPalette = ({
       if (onOpenContentMatch) onOpenContentMatch(item.match)
       else onOpenFile?.(item.match.fullPath)
     } else if (item.kind === 'command') {
-      if (item.disabled) return
       item.run()
     }
   }
@@ -366,7 +365,7 @@ const CommandPalette = ({
                   </span>
                 </div>
               ) : contentError ? (
-                <div className="pm-palette__empty" style={{ color: 'var(--color-danger-text, #f87171)' }}>
+                <div className="pm-palette__empty" style={{ color: 'var(--color-error-text)' }}>
                   <span className="pm-row" style={{ gap: 8, justifyContent: 'center' }}>
                     <TriangleAlert size={13} /> {contentError}
                   </span>

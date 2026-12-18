@@ -26,6 +26,15 @@ import {
   serializeWorkspaceTabs,
 } from '../src/lib/workspaceTabs.ts'
 import {
+  buildAskAiAttachment,
+  disambiguateTabLabels,
+  extractChangedRangesFromDiff,
+  findLinkedTagRanges,
+  formatRelativeFileLabel,
+  nextTabCycle,
+  toRelativeProjectPath,
+} from '../src/lib/workspaceQol.ts'
+import {
   MAX_NOTIFICATIONS,
   countUnread,
   createNotification,
@@ -175,5 +184,113 @@ describe('09. Trạng thái giao diện Workspace: Layout, Cửa sổ, Tab, Thô
     assert.equal(elementClipboard.get()?.tagName, 'button')
     elementClipboard.clear()
     assert.equal(elementClipboard.has(), false)
+  })
+
+  it('workspaceQol phân biệt tab trùng tên, xoay vòng Ctrl+Tab, tách khoảng dòng từ AI diff và tạo đính kèm Hỏi AI', () => {
+    // 1. Phân biệt 2 tab trùng tên ở các cấp thư mục khác nhau (kể cả Windows backslash & khác hoa thường)
+    const root = 'D:\\Code\\Shop'
+    const p1 = 'D:\\Code\\Shop\\Views\\Home\\Index.cshtml'
+    const p2 = 'D:\\Code\\Shop\\Views\\Tets\\Index.cshtml'
+    const p3 = 'D:\\Code\\Shop\\wwwroot\\css\\site.css'
+    const labels = disambiguateTabLabels([p1, p2, p3], root)
+    assert.deepEqual(labels[p1], { name: 'Index.cshtml', dirHint: 'Home' })
+    assert.deepEqual(labels[p2], { name: 'Index.cshtml', dirHint: 'Tets' })
+    assert.deepEqual(labels[p3], { name: 'site.css', dirHint: '' })
+
+    // Cùng tên thư mục cha gần nhất → phải lùi sâu thêm 1 cấp
+    const deepA = 'D:/Code/Shop/Areas/Admin/Home/Index.cshtml'
+    const deepB = 'D:/Code/Shop/Areas/User/Home/Index.cshtml'
+    const deepLabels = disambiguateTabLabels([deepA, deepB], root)
+    assert.deepEqual(deepLabels[deepA], { name: 'Index.cshtml', dirHint: 'Admin/Home' })
+    assert.deepEqual(deepLabels[deepB], { name: 'Index.cshtml', dirHint: 'User/Home' })
+
+    assert.equal(toRelativeProjectPath('d:/code/shop/Views/Home/Index.cshtml', root), 'Views/Home/Index.cshtml')
+    assert.deepEqual(formatRelativeFileLabel('Views/Home/Index.cshtml'), {
+      name: 'Index.cshtml',
+      parentDir: 'Views/Home',
+    })
+    assert.deepEqual(formatRelativeFileLabel('index.html'), { name: 'index.html', parentDir: '' })
+
+    // 2. Xoay vòng Ctrl+Tab / Ctrl+Shift+Tab
+    assert.deepEqual(nextTabCycle('preview', null, []), { tab: 'preview', path: null })
+    assert.deepEqual(nextTabCycle('preview', p2, [p1, p2]), { tab: 'file', path: p2 })
+    assert.deepEqual(nextTabCycle('file', p1, [p1, p2]), { tab: 'file', path: p2 })
+    assert.deepEqual(nextTabCycle('file', p2, [p1, p2]), { tab: 'preview', path: null })
+    assert.deepEqual(nextTabCycle('preview', p1, [p1, p2], true), { tab: 'file', path: p2 })
+    assert.deepEqual(nextTabCycle('file', p1, [p1, p2], true), { tab: 'preview', path: null })
+
+    // 3. Trích xuất khoảng dòng đã sửa từ unified diff AI (hunk + add + del)
+    const ranges = extractChangedRangesFromDiff([
+      { kind: 'hunk', text: '@@ -10,4 +10,5 @@' },
+      { kind: 'ctx', text: '<div>' },
+      { kind: 'del', text: '  <h1>Cũ</h1>' },
+      { kind: 'add', text: '  <h1>Mới 1</h1>' },
+      { kind: 'add', text: '  <p>Mới 2</p>' },
+      { kind: 'ctx', text: '</div>' },
+      { kind: 'hunk', text: '@@ -25,2 +26,1 @@' },
+      { kind: 'del', text: '/* xoá dòng này */' },
+      { kind: 'ctx', text: '.btn {}' },
+    ])
+    assert.deepEqual(ranges, [
+      { startLine: 11, endLine: 12 },
+      { startLine: 26, endLine: 26 },
+    ])
+
+    // 4. Đính kèm đoạn mã "Hỏi AI về đoạn code này"
+    const att = buildAskAiAttachment({
+      filePath: p1,
+      relPath: 'Views/Home/Index.cshtml',
+      startLine: 11,
+      endLine: 14,
+      code: '<h1>Xin chào</h1>',
+      language: 'razor',
+    })
+    assert.equal(att.name, 'Index.cshtml:L11-14')
+    assert.equal(att.path, 'Views/Home/Index.cshtml (L11-14)')
+    assert.ok(att.content.includes('<h1>Xin chào</h1>'))
+
+    // 5. findLinkedTagRanges khớp thẻ mở ↔ thẻ đóng trên Razor (.cshtml), thẻ lồng nhau, comment, void tag và JSX
+    const razorDoc = [
+      '@{ ViewData["Title"] = "Shop"; }',
+      '@* <section>comment bỏ qua</section> *@',
+      '<section class="hero">',
+      '  <div title="a > b">',
+      '    <br>',
+      '    <div class="inner">Hi</div>',
+      '  </div>',
+      '</section>',
+    ].join('\n')
+    const openSecIdx = razorDoc.indexOf('<section class="hero">') + 1
+    const closeSecIdx = razorDoc.lastIndexOf('</section>') + 2
+    const secPair = findLinkedTagRanges(razorDoc, openSecIdx + 3)
+    assert.deepEqual(secPair, [
+      { start: openSecIdx, end: openSecIdx + 'section'.length },
+      { start: closeSecIdx, end: closeSecIdx + 'section'.length },
+    ])
+    // Dò ngược từ thẻ đóng </section> về đúng <section>
+    assert.deepEqual(findLinkedTagRanges(razorDoc, closeSecIdx + 2), secPair)
+    // Thẻ <div> lồng nhau khớp đúng cặp ngoài ↔ ngoài và trong ↔ trong
+    const outerDivOpen = razorDoc.indexOf('<div title="a > b">') + 1
+    const innerDivOpen = razorDoc.indexOf('<div class="inner">') + 1
+    const innerDivClose = razorDoc.indexOf('</div>') + 2
+    const outerDivClose = razorDoc.lastIndexOf('</div>') + 2
+    assert.deepEqual(findLinkedTagRanges(razorDoc, outerDivOpen + 1), [
+      { start: outerDivOpen, end: outerDivOpen + 3 },
+      { start: outerDivClose, end: outerDivClose + 3 },
+    ])
+    assert.deepEqual(findLinkedTagRanges(razorDoc, innerDivOpen + 1), [
+      { start: innerDivOpen, end: innerDivOpen + 3 },
+      { start: innerDivClose, end: innerDivClose + 3 },
+    ])
+    // Void tag (<br>) không trả về cặp
+    assert.equal(findLinkedTagRanges(razorDoc, razorDoc.indexOf('<br>') + 1), null)
+    // JSX component chấm (<Card.Header>...</Card.Header>)
+    const jsxDoc = 'const x = <Card.Header onClick={() => a < b && c > d}><Icon /><span>OK</span></Card.Header>'
+    const jsxOpen = jsxDoc.indexOf('Card.Header')
+    const jsxClose = jsxDoc.lastIndexOf('Card.Header')
+    assert.deepEqual(findLinkedTagRanges(jsxDoc, jsxOpen + 4), [
+      { start: jsxOpen, end: jsxOpen + 'Card.Header'.length },
+      { start: jsxClose, end: jsxClose + 'Card.Header'.length },
+    ])
   })
 })

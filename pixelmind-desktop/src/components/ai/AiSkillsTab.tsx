@@ -225,7 +225,7 @@ export const AiSkillsTab = ({
               className={editing.scope === 'project' ? 'is-active' : ''}
               disabled={!projectPath || Boolean(editing.originalName)}
               onClick={() => setEditing({ ...editing, scope: 'project' })}
-              style={{ flex: 1 }}
+              style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}
             >
               <Folder size={11} /> Dự án cá nhân
             </button>
@@ -234,7 +234,7 @@ export const AiSkillsTab = ({
               className={editing.scope === 'global' ? 'is-active' : ''}
               disabled={Boolean(editing.originalName)}
               onClick={() => setEditing({ ...editing, scope: 'global' })}
-              style={{ flex: 1 }}
+              style={{ flex: 1, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4 }}
             >
               <Globe size={11} /> Toàn cục (Global)
             </button>
@@ -307,7 +307,7 @@ export const AiSkillsTab = ({
           <button
             type="button"
             className="btn xs primary"
-            onClick={() => openNewEditor(projectPath ? 'project' : 'global')}
+            onClick={() => openNewEditor(filter === 'global' ? 'global' : projectPath ? 'project' : 'global')}
             title="Tạo Skill mới cho Dự án hoặc Toàn cục"
           >
             <Plus size={11} /> Tạo Skill
@@ -376,26 +376,15 @@ export const AiSkillsTab = ({
         )}
       </div>
 
-      {/* Thanh hành động phạm vi Global / Project + tuỳ chọn đọc từ Antigravity */}
+      {/* Thanh hành động thư mục Skills */}
       <div className="pm-ai-skill-quickbar">
-        <button
-          type="button"
-          className="btn xs"
-          disabled={!projectPath}
-          onClick={() => openNewEditor('project')}
-        >
-          <Folder size={10} /> + Dự án
-        </button>
-        <button type="button" className="btn xs" onClick={() => openNewEditor('global')}>
-          <Globe size={10} /> + Toàn cục
-        </button>
         <button
           type="button"
           className="btn xs ghost"
           onClick={() => void api.ai.skills.openFolder(projectPath && filter === 'project' ? 'project' : 'global', projectPath)}
           title="Mở thư mục chứa Skills trong Explorer"
         >
-          <FolderOpen size={10} /> Thư mục
+          <FolderOpen size={10} /> Mở thư mục Skills
         </button>
       </div>
 

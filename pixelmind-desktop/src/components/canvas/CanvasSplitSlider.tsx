@@ -199,7 +199,7 @@ export const CanvasSplitSlider = ({
               marginLeft: 4,
               padding: 0,
               pointerEvents: 'auto',
-              color: 'var(--text-3)',
+              color: '#e2e8f0',
             }}
           >
             <X size={11} />

@@ -203,7 +203,7 @@ export default function CloudDialog({
             value={workspaceId}
             onChange={(e) => setWorkspaceId(e.target.value)}
           />
-          <div style={{ fontSize: 11, color: 'var(--muted, #64748b)' }}>
+          <div style={{ fontSize: 11, color: 'var(--text-3)' }}>
             Lấy ID sau khi chạy file SQL <code>docs/sql/2026-11-18-cloud.sql</code> trên Supabase Dashboard.
           </div>
         </div>
@@ -223,11 +223,11 @@ export default function CloudDialog({
             }}
           >
             {report.ok ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#4ade80', fontWeight: 600 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--color-success-text)', fontWeight: 600 }}>
                 <Check size={16} /> Đồng bộ thành công: Đã đẩy {report.pushed.length} · Đã kéo {report.pulled.length} · Bỏ qua {report.skipped.length}
               </div>
             ) : (
-              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: '#f87171' }}>
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 6, color: 'var(--color-error-text)' }}>
                 <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
                 <span>{report.error || 'Đồng bộ thất bại.'}</span>
               </div>
@@ -235,7 +235,7 @@ export default function CloudDialog({
 
             {/* Xung đột nếu có */}
             {report.conflicts.length > 0 && (
-              <div style={{ background: 'rgba(234, 179, 8, 0.1)', border: '1px solid rgba(234, 179, 8, 0.3)', padding: 8, borderRadius: 6, color: '#fbbf24', fontSize: 11.5 }}>
+              <div style={{ background: 'rgba(234, 179, 8, 0.1)', border: '1px solid rgba(234, 179, 8, 0.3)', padding: 8, borderRadius: 6, color: 'var(--color-warning-text)', fontSize: 11.5 }}>
                 <b>Phát hiện xung đột dữ liệu:</b>
                 {report.conflicts.map((c, i) => (
                   <div key={i} style={{ marginTop: 4 }}>
@@ -275,7 +275,7 @@ export default function CloudDialog({
             >
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
                 <thead>
-                  <tr style={{ borderBottom: '1px solid var(--line, #1e293b)', color: 'var(--muted, #64748b)', textAlign: 'left' }}>
+                  <tr style={{ borderBottom: '1px solid var(--line)', color: 'var(--text-3)', textAlign: 'left' }}>
                     <th style={{ padding: '8px 12px' }}>Email</th>
                     <th style={{ padding: '8px 12px', width: 140 }}>Vai trò</th>
                   </tr>
@@ -307,7 +307,7 @@ export default function CloudDialog({
                 </tbody>
               </table>
               {!isOwner && members.length > 0 && (
-                <div style={{ padding: '6px 12px', fontSize: 10.5, color: 'var(--muted, #64748b)', fontStyle: 'italic' }}>
+                <div style={{ padding: '6px 12px', fontSize: 10.5, color: 'var(--text-3)', fontStyle: 'italic' }}>
                   Chỉ Owner mới có quyền thay đổi vai trò hoặc mời thêm thành viên.
                 </div>
               )}

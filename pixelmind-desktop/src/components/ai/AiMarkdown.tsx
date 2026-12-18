@@ -167,11 +167,12 @@ function parseAiMessage(rawText: string): {
 }
 
 export const AiMessageContent = ({ text, isUser }: { text: string; isUser?: boolean }) => {
+  const parsedSource = isUser ? '' : text
+  const { agentBadge, blocks } = useMemo(() => parseAiMessage(parsedSource), [parsedSource])
+
   if (isUser) {
     return <div className="pm-ai-user-text">{renderInline(text)}</div>
   }
-
-  const { agentBadge, blocks } = useMemo(() => parseAiMessage(text), [text])
 
   return (
     <div className="pm-ai-message-content">

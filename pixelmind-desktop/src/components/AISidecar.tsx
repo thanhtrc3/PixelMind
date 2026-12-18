@@ -627,7 +627,7 @@ Hãy trả về DUY NHẤT một khối JSON theo cấu trúc sau:
                 className="btn sm"
                 onClick={handleUndo}
                 title="Hoàn tác xem trước với 1 click"
-                style={{ gap: 4, color: '#f59e0b' }}
+                style={{ gap: 4, color: 'var(--color-warning-text)' }}
               >
                 <RotateCcw size={11} /> Hoàn tác
               </button>

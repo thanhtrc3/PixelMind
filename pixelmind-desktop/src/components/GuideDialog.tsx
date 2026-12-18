@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BookOpen, ExternalLink } from 'lucide-react'
+import { BookOpen } from 'lucide-react'
 import Modal from './Modal'
 
 interface GuideDialogProps {
@@ -57,11 +57,13 @@ const GuideDialog = ({ onClose, isDesktop }: GuideDialogProps) => {
           {section === 'start' && (
             <>
               <h3>Bắt đầu trong 4 bước</h3>
-              <p>PixelMind không tạo dự án mới — nó làm việc trực tiếp trên thư mục mã nguồn bạn đã có.</p>
+              <p>
+                PixelMind hỗ trợ cả mở trực tiếp thư mục mã nguồn bạn đã có lẫn khởi tạo dự án mới từ kho Template có sẵn (hoặc clone từ Git / nhập từ tệp ZIP).
+              </p>
               <ol>
                 <li>
                   Nhấn <b>Mở thư mục</b> ở thanh trên cùng (hoặc <span className="pm-kbd">Ctrl</span>{' '}
-                  <span className="pm-kbd">O</span>).
+                  <span className="pm-kbd">O</span>), hoặc chọn <b>Tạo từ Template</b> để khởi tạo nhanh dự án mới.
                 </li>
                 <li>Chọn thư mục gốc của dự án, nơi có package.json hoặc index.html.</li>
                 <li>Duyệt cây tệp bên trái, nhấn vào tệp để xem nội dung ở giữa.</li>
@@ -198,6 +200,12 @@ const GuideDialog = ({ onClose, isDesktop }: GuideDialogProps) => {
                   </tr>
                 </tbody>
               </table>
+              <div className="pm-guide__card" style={{ marginTop: 12 }}>
+                <b>Tra cứu đầy đủ</b>
+                <p style={{ margin: '6px 0 0' }}>
+                  Danh sách phím tắt đầy đủ kèm ô tìm kiếm nhanh luôn có sẵn trong <b>Cài đặt → Giới thiệu &amp; Phím tắt</b> (<span className="pm-kbd">Ctrl</span> <span className="pm-kbd">,</span>).
+                </p>
+              </div>
             </>
           )}
 
@@ -230,7 +238,7 @@ const GuideDialog = ({ onClose, isDesktop }: GuideDialogProps) => {
                   Mở <b>Cài đặt → Dữ liệu</b> để xem tệp lưu danh sách dự án và mở thư mục dữ liệu bằng một cú nhấp.
                 </p>
                 <p style={{ margin: '6px 0 0' }}>
-                  <ExternalLink size={11} /> Không có kết nối mạng nào được gửi đi từ ứng dụng.
+                  Mã nguồn của bạn luôn lưu cục bộ trên máy; ứng dụng chỉ gửi kết nối mạng khi bạn chủ động dùng Trợ lý AI, đồng bộ Cloud, triển khai (Deploy) hoặc tải phông chữ ngoài.
                 </p>
               </div>
             </>
